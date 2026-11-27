@@ -410,8 +410,9 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
-        // asking (and, asked together with others, theirs).
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        // asking (and, asked together with others, theirs). Nor memory only
+        // the GPU uses ([`gpu_only`]): nothing to ask.
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !gpu_only(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.len() < 2 {
@@ -756,7 +757,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // answers are in the journal.
     let alone: Vec<(usize, usize)> = ranges
         .iter()
-        .filter(|&&(start, end)| start < end && !published(start, end))
+        .filter(|&&(start, end)| start < end && !published(start, end) && !gpu_only(start, end))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .filter(|&(first, last)| !ahead.iter().any(|&(a, b)| a <= first && last <= b))
         .collect();
@@ -874,6 +875,11 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    // Only the GPU uses it: watched, and never written by the title. (No
+    // guard is set, nor the kernel asked.)
+    if gpu_only(start, end) {
+        return Some((next_asking(), Vec::new()));
+    }
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -1045,6 +1051,158 @@ const BLOCK: usize = PAGE;
 pub(crate) fn light() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIGHT_REFRESH").is_none_or(|v| v != "0"))
+}
+
+/// Title memory only the GPU reads and writes ([`title_memory_gpu_only`]): no
+/// guard, no asking of the kernel, no refresh, snapshot, compare, fetch or
+/// landing for it. The host copy is all there is of it.
+static GPU_ONLY: Bits = Bits::new();
+/// Whether [`GPU_ONLY`] holds anything: the hot paths' way out.
+static ANY_GPU_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The ranges made GPU-only, for freeing them by their start.
+static GPU_ONLY_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// `VICTORY_GPU_ONLY=1`: title memory the title reserves for its
+/// render-target aliasing pool is left to the GPU alone (off by default:
+/// measured on one title; with it off every such range is watched and copied
+/// as before). `VICTORY_GPU_ONLY=check`: watched and copied as before, and
+/// every write into it by the title's code or a kernel call is counted
+/// ([`gpu_only_check_line`]): what `=1` would lose.
+fn gpu_only_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_GPU_ONLY").as_deref() {
+        Ok("1") => 1,
+        Ok("check") => 2,
+        _ => 0,
+    })
+}
+
+pub(crate) fn gpu_only_on() -> bool {
+    gpu_only_mode() == 1
+}
+
+/// The pool's blocks under `VICTORY_GPU_ONLY=check` ([`gpu_only_mode`]).
+static GPU_ONLY_CHECK: Bits = Bits::new();
+static ANY_GPU_ONLY_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Under `check`: writes into the pool by the title's code (guard faults)
+/// and by kernel calls or library reads for the title; the first of each,
+/// where and from what code (0 for a kernel call).
+static CHECK_WRITES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static CHECK_FIRST: [[std::sync::atomic::AtomicUsize; 2]; 2] =
+    [const { [const { std::sync::atomic::AtomicUsize::new(0) }; 2] }; 2];
+
+/// Whether a block of `[at, at + len)` is the pool under `check`.
+fn gpu_only_checked(at: usize, len: usize) -> bool {
+    ANY_GPU_ONLY_CHECK.load(std::sync::atomic::Ordering::Acquire)
+        && GPU_ONLY_CHECK.any(at / BLOCK, at.saturating_add(len.max(1)).div_ceil(BLOCK))
+}
+
+/// Under `check`: a write into the pool at `at`, by the title's code at
+/// `code` (`kind` 0) or by a kernel call or library read (`kind` 1). Atomics
+/// only: called from the fault handler.
+fn gpu_only_check_write(kind: usize, at: usize, code: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if CHECK_WRITES[kind].fetch_add(1, Relaxed) == 0 {
+        CHECK_FIRST[kind][0].store(at, Relaxed);
+        CHECK_FIRST[kind][1].store(code, Relaxed);
+    }
+}
+
+/// Under `VICTORY_GPU_ONLY=check`, for the frame meter's window: a warning
+/// when writes into the pool were found since the last, and every 30th call
+/// what has been found so far (none: `=1` loses nothing that was seen).
+pub(crate) fn gpu_only_check_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if gpu_only_mode() != 2 {
+        return;
+    }
+    static SAID: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = [0, 1].map(|k| CHECK_WRITES[k].load(Relaxed));
+    let first = |k: usize| (CHECK_FIRST[k][0].load(Relaxed), CHECK_FIRST[k][1].load(Relaxed));
+    let new = [0, 1].map(|k| SAID[k].swap(n[k], Relaxed) != n[k]);
+    if new[0] || new[1] {
+        tracing::warn!(
+            by_title_code = n[0],
+            first_at = format_args!("{:#x}", first(0).0),
+            first_code = format_args!("{:#x}", first(0).1),
+            by_kernel_or_library = n[1],
+            first_kernel_at = format_args!("{:#x}", first(1).0),
+            "VICTORY_GPU_ONLY=check: writes into the render-target pool (VICTORY_GPU_ONLY=1 would lose them)"
+        );
+    } else if CALLS.fetch_add(1, Relaxed).is_multiple_of(30) {
+        tracing::info!(
+            by_title_code = n[0],
+            by_kernel_or_library = n[1],
+            "VICTORY_GPU_ONLY=check: writes into the render-target pool so far"
+        );
+    }
+}
+
+/// The title reserved `[at, at + len)` for memory only its GPU reads and
+/// writes (`victory_hle`'s `XMemVirtualAlloc`: the title's render-target
+/// aliasing pool, by its protection, kind and flags). With
+/// [`gpu_only_on`], the layer stops watching and copying it from here on.
+pub fn title_memory_gpu_only(at: usize, len: usize) {
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let total = SEEN.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed) + len as u64;
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        mb = len >> 20,
+        total_mb = total >> 20,
+        mode = ["off", "on", "check"][usize::from(gpu_only_mode())],
+        "title memory only the GPU uses (render-target pool; VICTORY_GPU_ONLY=1 leaves it to the GPU, =check counts the writes =1 would lose)"
+    );
+    if len == 0 {
+        return;
+    }
+    if gpu_only_mode() == 2 {
+        // Every block it touches: a write there is what the check is for.
+        for block in at / BLOCK..(at + len).div_ceil(BLOCK) {
+            GPU_ONLY_CHECK.set(block);
+        }
+        ANY_GPU_ONLY_CHECK.store(true, std::sync::atomic::Ordering::Release);
+        return;
+    }
+    if !gpu_only_on() {
+        return;
+    }
+    // Whole blocks only: a block shared with other memory stays watched.
+    let (first, last) = (at.div_ceil(BLOCK), (at + len) / BLOCK);
+    for block in first..last {
+        GPU_ONLY.set(block);
+    }
+    GPU_ONLY_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((at, len));
+    ANY_GPU_ONLY.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether all of `[start, end)` is title memory only the GPU uses
+/// ([`title_memory_gpu_only`]).
+pub(crate) fn gpu_only(start: usize, end: usize) -> bool {
+    ANY_GPU_ONLY.load(std::sync::atomic::Ordering::Acquire) && GPU_ONLY.all(start / BLOCK, end.div_ceil(BLOCK))
+}
+
+/// `[at, at + len)` was freed (`len` 0: the whole reservation at `at`): no
+/// longer GPU-only.
+fn gpu_only_freed(at: usize, len: usize) {
+    if ANY_GPU_ONLY_CHECK.load(std::sync::atomic::Ordering::Acquire) && len != 0 {
+        for block in at / BLOCK..at.saturating_add(len).div_ceil(BLOCK) {
+            GPU_ONLY_CHECK.clear(block);
+        }
+    }
+    if !ANY_GPU_ONLY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut ranges = GPU_ONLY_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let len = if len == 0 {
+        ranges.iter().find(|r| r.0 == at).map_or(0, |r| r.1)
+    } else {
+        len
+    };
+    ranges.retain(|r| !(r.0 >= at && r.0 + r.1 <= at + len));
+    for block in at / BLOCK..(at + len).div_ceil(BLOCK) {
+        GPU_ONLY.clear(block);
+    }
 }
 
 /// A bit per block of the address space, in pieces made when first needed
@@ -2680,6 +2838,9 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    if gpu_only_checked(at, len) {
+        gpu_only_check_write(1, at, 0);
+    }
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -2707,6 +2868,9 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    if gpu_only_checked(at, len) {
+        gpu_only_check_write(1, at, 0);
+    }
     // The kernel's write does not fault into the handler.
     materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -3118,6 +3282,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    gpu_only_freed(at, len);
     crate::shadow::write_combined_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
@@ -3373,6 +3538,9 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        if ours.is_none() && gpu_only_checked(at, 1) {
+            gpu_only_check_write(0, at, r.ExceptionAddress as usize);
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
@@ -5112,6 +5280,60 @@ mod tests {
         });
         assert_eq!(missed, None);
         drop_views(section, &[one, two], 2 * BLOCK);
+    }
+}
+
+#[cfg(test)]
+mod gpu_only_tests {
+    use super::{ANY_GPU_ONLY, BLOCK, GPU_ONLY, GPU_ONLY_RANGES, gpu_only, gpu_only_freed, writes};
+
+    /// A range made GPU-only is that, whole, and nothing around it; `writes`
+    /// answers for it without asking anything; freeing it by its start alone
+    /// ends it. (Addresses far from any other test's.)
+    #[test]
+    fn gpu_only_ranges_are_whole_and_end_when_freed() {
+        let at = 0x7e00_0000_0000usize;
+        let len = 16 * BLOCK;
+        for block in at / BLOCK..(at + len) / BLOCK {
+            GPU_ONLY.set(block);
+        }
+        GPU_ONLY_RANGES.lock().unwrap().push((at, len));
+        ANY_GPU_ONLY.store(true, std::sync::atomic::Ordering::Release);
+        assert!(gpu_only(at, at + len));
+        assert!(gpu_only(at + 100, at + 2 * BLOCK + 5));
+        assert!(!gpu_only(at - 1, at + 10), "a byte before it");
+        assert!(!gpu_only(at + len - 10, at + len + 1), "a byte after it");
+        assert!(!gpu_only(0x7d00_0000_0000, 0x7d00_0000_1000));
+        let (_, written) = writes(at, at + 3 * BLOCK, true).expect("watched");
+        assert!(written.is_empty());
+        gpu_only_freed(at, 0);
+        assert!(!gpu_only(at, at + BLOCK));
+        assert!(GPU_ONLY_RANGES.lock().unwrap().iter().all(|r| r.0 != at));
+    }
+
+    /// Under `check` the pool is only marked: a write into it is counted,
+    /// with the first one's place, and nothing is made GPU-only.
+    #[test]
+    fn check_mode_counts_writes_into_the_pool() {
+        use super::{ANY_GPU_ONLY_CHECK, CHECK_FIRST, CHECK_WRITES, GPU_ONLY_CHECK, gpu_only_check_write, gpu_only_checked};
+        use std::sync::atomic::Ordering::SeqCst;
+        let at = 0x7c00_0000_0000usize;
+        for block in at / BLOCK..at / BLOCK + 4 {
+            GPU_ONLY_CHECK.set(block);
+        }
+        ANY_GPU_ONLY_CHECK.store(true, SeqCst);
+        assert!(gpu_only_checked(at + 5, 8));
+        assert!(gpu_only_checked(at - 4, 8), "a range reaching into it");
+        assert!(!gpu_only_checked(at + 4 * BLOCK, 8));
+        assert!(!gpu_only(at, at + BLOCK), "check marks only");
+        let before = CHECK_WRITES[0].load(SeqCst);
+        gpu_only_check_write(0, at + 16, 0x1234);
+        assert_eq!(CHECK_WRITES[0].load(SeqCst), before + 1);
+        if before == 0 {
+            assert_eq!((CHECK_FIRST[0][0].load(SeqCst), CHECK_FIRST[0][1].load(SeqCst)), (at + 16, 0x1234));
+        }
+        gpu_only_freed(at, 4 * BLOCK);
+        assert!(!gpu_only_checked(at, 4 * BLOCK));
     }
 }
 

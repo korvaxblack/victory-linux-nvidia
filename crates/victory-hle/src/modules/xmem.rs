@@ -106,6 +106,8 @@ pub extern "system" fn XMemVirtualAlloc(
         },
     };
     let asked = protect;
+    // (The kind as the title asked, before it is made the host's below.)
+    let asked_kind = kind;
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
         p => p,
@@ -194,9 +196,24 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
+    // The title's render-target aliasing pool: reserved in pieces
+    // with this protection (write-combined), kind and flags, which no other
+    // call of its 23 asks for together; 64 KiB physical pages are mapped into
+    // it one at a time and shared between the targets and unordered-access
+    // buffers placed there. Only the GPU reads and writes it
+    // (`victory_gpu::title_memory_gpu_only`, `VICTORY_GPU_ONLY`).
+    if !at.is_null() && asked == GPU_ONLY_PROTECTION && asked_kind == GPU_ONLY_KIND && flags == GPU_ONLY_FLAGS {
+        victory_gpu::title_memory_gpu_only(at as usize, size);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }
+
+/// What the title asks for its render-target aliasing pool
+/// ([`XMemVirtualAlloc`]): protection, kind, flags.
+const GPU_ONLY_PROTECTION: u32 = 0x2404;
+const GPU_ONLY_KIND: u32 = 0x2040_2000;
+const GPU_ONLY_FLAGS: u64 = 0x23;
 
 /// What the title asks its memory to be (the console's protection, with the
 /// bits that say how each processor reaches it: 0x200 uncached, 0x400

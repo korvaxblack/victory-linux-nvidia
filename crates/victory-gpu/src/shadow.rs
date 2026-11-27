@@ -107,6 +107,11 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Of title memory only the GPU uses (`crate::watch::gpu_only`, whole):
+    /// the host copy is all there is of it. Nothing is brought up from the
+    /// title, and what shaders write is not snapshotted, compared, fetched
+    /// or put back (as for a copy in place).
+    gpu_only: bool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -721,7 +726,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
-    all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
+    all.retain(|s| s.place.is_none() && !s.gpu_only && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
     let turn = all.partition_point(|s| s.id < next);
@@ -3564,7 +3569,22 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        // Memory only the GPU uses (`crate::watch::gpu_only`): the title has
+        // nothing to bring up; only kept alive with the list, as the step
+        // would have kept it.
+        if self.gpu_only || crate::watch::gpu_only(address as usize, (address + len) as usize) {
+            if list.first_use(1 << 62 | Arc::as_ptr(self) as usize) {
+                list.keep(&self.buffer);
+            }
+            return;
+        }
         list.defer_refresh(self, address as usize, len as usize);
+    }
+
+    /// Whether the copy is of title memory only the GPU uses
+    /// (`crate::watch::gpu_only`, as it was when the copy was made).
+    pub(crate) fn gpu_only(&self) -> bool {
+        self.gpu_only
     }
 
     /// The bytes of the host buffer.
@@ -3609,6 +3629,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            gpu_only: crate::watch::gpu_only(start as usize, (start + len) as usize),
         }
     }
 
@@ -3633,8 +3654,9 @@ impl Shadow {
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
         // inside this one with a copy of its own, a texture in it) is not
-        // told: the card's writes are not seen by write watching.
-        if self.place.is_some() {
+        // told: the card's writes are not seen by write watching. Only the
+        // GPU's memory (`gpu_only`): nothing of it goes back either.
+        if self.place.is_some() || self.gpu_only {
             return;
         }
         // Write-combined title memory, which the title's CPU does not read
@@ -3684,7 +3706,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.gpu_only {
             return;
         }
         let range = (address, address + len);
@@ -3804,7 +3826,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.place.is_some() {
+        if self.place.is_some() || self.gpu_only {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -4008,7 +4030,7 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.gpu_only {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -4399,8 +4421,9 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
-        // In place: the card reads title memory itself.
-        if self.place.is_some() {
+        // In place: the card reads title memory itself. Only the GPU's
+        // memory: the title wrote nothing there.
+        if self.place.is_some() || self.gpu_only || crate::watch::gpu_only(address, address + len) {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -4440,7 +4463,7 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.place.is_some() || self.gpu_only || crate::watch::gpu_only(address, address + len) {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -4867,7 +4890,7 @@ impl Shadow {
     /// is declared written by it, and its sends are taken.
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
         let (from, to) = self.inside(address, bytes.len());
-        if from >= to || self.place.is_some() {
+        if from >= to || self.place.is_some() || self.gpu_only {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
