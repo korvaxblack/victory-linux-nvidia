@@ -1735,8 +1735,15 @@ pub fn upscaler_destroyed(context: usize) {
 /// in every frame listing of 2026-11-26 (stock 3840x2160 output: once a
 /// frame, after the scene's composite into the same texture) and bound from
 /// frame 3 on in the 1440p runs with DLSS; `draw::State::native_frontend_viewport`
-/// (DexNom's) names the same draw.
-const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
+/// (DexNom's) names the same draw. These are the hashes of the title's own
+/// containers. With `VICTORY_PIPELINE_PIECES=1` the stages are containers of
+/// ours with other hashes, so the draw is matched by the program a stage holds
+/// (`Shader::is`, which resolves the title's container of the same program
+/// from the book of earlier runs): `draw::State::native_frontend_viewport` and
+/// `before_target_draw` ask it. A program the book does not know is not
+/// matched (RTX3090 also takes the draw by its shape, with its wide output,
+/// which this tree does not have).
+pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
 /// Whether draws are looked at for the colour without the interface: frame
 /// generation runs on our swap chain and `VICTORY_FRAMEGEN_HUDLESS` is not 0.
@@ -1818,7 +1825,7 @@ pub(crate) fn before_target_draw(
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {
         return;
     }
-    let composite = triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
+    let composite = triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.is(hash)));
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Relaxed);
         static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());

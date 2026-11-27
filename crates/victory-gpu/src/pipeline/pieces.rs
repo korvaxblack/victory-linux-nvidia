@@ -154,8 +154,10 @@ fn compute_container(d: &ComputeDesc) -> Result<Vec<u8>, Refusal> {
     filled(draft, d.code, d.metadata)
 }
 
-/// `VICTORY_PIPELINE_PIECES=1`, read once: the one reading of it (device.rs
-/// asks here before it makes a pipeline from pieces).
+/// `VICTORY_PIPELINE_PIECES=1`, off by default, read once: the one reading of
+/// it, so that `device::unknown_pipeline` and `pipeline::use_pipeline_cache`
+/// see the same answer; the latter starts the index of the pipeline book
+/// (`known::prime`) that lets a pipeline from pieces match the stock hash lists.
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_PIPELINE_PIECES").is_ok_and(|v| v == "1"))

@@ -31,7 +31,7 @@ fn note_defrag(p: &HostPipeline, groups: Option<u64>) {
     let Some(stage) = p.stages.first() else {
         return;
     };
-    if stage.shader.hash != DEFRAG_HASH {
+    if !stage.shader.is(DEFRAG_HASH) {
         return;
     }
     if let Some(groups) = groups {
@@ -396,9 +396,10 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
 const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["089d6271be6650ef", "d4111a6e6ea49d91"];
 
 /// Whether `shader` is a program of the title's decoration bake.
+/// The lists name the title's own containers; a shader made from pieces is
+/// taken for its program (`Shader::is`).
 fn bake_shader(shader: &crate::pipeline::Shader) -> bool {
-    let h = shader.hash.as_str();
-    BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
+    BAKE_PIXEL_SHADERS.iter().chain(&BAKE_GEOMETRY_SHADERS).any(|h| shader.is(h))
 }
 
 /// Whether a draw with the title pipeline `pipeline` bound gets the pass of
@@ -2966,6 +2967,8 @@ impl State {
     /// and structurally detects depth-less 4+ MRT square atlas bakes
     /// (`>= 512x512`) so unseen NPC/head/clothing shader permutations never
     /// bake `neutral()` or `null` stand-ins into permanent ped textures.
+    /// The lists name the title's own containers; a pipeline made from pieces
+    /// is taken for its program (`Shader::is`).
     fn is_bake_draw(&self, p: &HostPipeline) -> bool {
         if p.stages.iter().any(|s| bake_shader(&s.shader)) {
             return true;
@@ -4960,7 +4963,7 @@ impl State {
         }
         if compute {
             for (i, c) in CULL.iter().enumerate() {
-                if p.stages.iter().any(|s| s.shader.hash.as_str() == c.0) {
+                if p.stages.iter().any(|s| s.shader.is(c.0)) {
                     census.2[i] += 1;
                 }
             }
@@ -5473,8 +5476,11 @@ impl State {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
-        if !pipeline.stages.iter().any(|stage| stage.shader.hash == "0602c2384acbb3b2")
-            || !pipeline.stages.iter().any(|stage| stage.shader.hash == "a78d088fa55aa495")
+        // (the title's interface composite: both of its programs, by the
+        // program a stage holds, which a pipeline from pieces has too)
+        if !crate::streamline::INTERFACE_COMPOSITE
+            .iter()
+            .all(|h| pipeline.stages.iter().any(|stage| stage.shader.is(h)))
         {
             return None;
         }
