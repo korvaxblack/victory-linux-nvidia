@@ -1925,6 +1925,16 @@ thread_local! {
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether `native` was made from loose pieces ([`Lower::made_from_pieces`]),
+/// asked before a [`Lower`] exists.
+fn from_pieces(native: &NativeProgram) -> bool {
+    let range = crate::native::VERTEX_BUFFERS >> 8;
+    native
+        .layout
+        .iter()
+        .any(|p| matches!(p.root, RootType::Other(code) if code >> 8 == range))
+}
+
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     // A scalar select uses the condition of the whole guest wave, even
     // when the preceding mask operation has no scalar-dword consumers.
@@ -14660,12 +14670,7 @@ impl<'a> Lower<'a> {
     /// translation is taken only where this holds, so a title's shaders
     /// translate as they did before the pieces existed.
     fn made_from_pieces(&self) -> bool {
-        let range = crate::native::VERTEX_BUFFERS >> 8;
-        self.x
-            .native
-            .layout
-            .iter()
-            .any(|p| matches!(p.root, RootType::Other(code) if code >> 8 == range))
+        from_pieces(self.x.native)
     }
 
     /// Whether layout entry `param` is the table of vertex buffer
