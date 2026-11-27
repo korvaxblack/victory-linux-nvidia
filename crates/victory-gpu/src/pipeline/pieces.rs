@@ -255,6 +255,69 @@ fn refuse_untranslated<'a>(stages: impl Iterator<Item = &'a [u8]>) -> Result<(),
     Ok(())
 }
 
+/// Translates `shaders` now, while the title waits, and refuses the pipeline
+/// when one of them does not translate. A pipeline that is handed out and
+/// only fails later on a worker can never draw, and the title, told it
+/// exists, never falls back to the pipeline it makes when this call fails;
+/// refused here it answers as with the switch off, from the first run on.
+/// The shader cache makes a stage seen before cost a lookup; a new one is
+/// translated here instead of on a worker, once ([`translates`]).
+fn refuse_failed(shaders: &[Arc<Shader>]) -> Result<(), Refusal> {
+    if !refusing() {
+        return Ok(());
+    }
+    shaders.iter().try_for_each(translates)
+}
+
+/// How long the title's thread waits for the translation of one stage
+/// ([`aside`]). Translations take up to about 0.4 s (`make.rs`); one that has
+/// not ended in this time ran away, or ended its thread without a word.
+const TRANSLATE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether `shader` translates, asked on the title's thread: the answer, if it
+/// is known; else the translation is made [`aside`].
+fn translates(shader: &Arc<Shader>) -> Result<(), Refusal> {
+    if let Some(done) = shader.translated.get() {
+        return done.as_ref().map(|_| ()).ok_or("a stage that does not translate");
+    }
+    let shader = shader.clone();
+    aside(move || shader.translated().is_some(), TRANSLATE_WAIT)
+}
+
+/// Runs `translate` on a thread of its own (`victory-pieces`, with a
+/// worker's stack, `VICTORY_PIPELINE_STACK_MB`) and waits for it at most
+/// `wait`. Not on the title's thread itself (RTX3090 did): this is a device
+/// method the title calls, and a panic unwinding out of it ends the process,
+/// where the workers catch theirs (`make.rs`); and under Wine a thread whose
+/// stack runs out ends without a word (`make::watch`), which on the title's
+/// loading thread would hang the title. A panic, a thread that ended, or no
+/// answer in time is a refusal: the title then goes without the pipeline, as
+/// with the switch off. What is still translating after `wait` goes on, and
+/// keeps its answer for the workers.
+fn aside(translate: impl FnOnce() -> bool + Send + 'static, wait: std::time::Duration) -> Result<(), Refusal> {
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    let (answer, answered) = sync_channel(1);
+    let mut thread = std::thread::Builder::new().name("victory-pieces".to_owned());
+    if let Some(bytes) = super::make::stack() {
+        thread = thread.stack_size(bytes);
+    }
+    // (the sender goes with the thread: a panic drops it, and the wait ends)
+    let spawned = thread.spawn(move || {
+        let _ = answer.send(translate());
+    });
+    if spawned.is_err() {
+        return Err("a stage that could not be translated on a thread of its own");
+    }
+    match answered.recv_timeout(wait) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("a stage that does not translate"),
+        Err(RecvTimeoutError::Disconnected) => Err("a stage whose translation panicked"),
+        Err(RecvTimeoutError::Timeout) => {
+            Err("a stage whose translation did not end in time (or ended its thread)")
+        }
+    }
+}
+
 /// Device method 0x218: a compute pipeline from the pieces `desc` names,
 /// or why it is not made.
 pub(crate) fn compute(
@@ -268,6 +331,7 @@ pub(crate) fn compute(
     let container = compute_container(&d)?;
     refuse_untranslated(std::iter::once(container.as_slice()))?;
     let shader = shader_of("compute", Cow::Owned(container));
+    refuse_failed(std::slice::from_ref(&shader))?;
     Ok(hand_out(vec![shader], None, iid, out))
 }
 
@@ -370,6 +434,7 @@ pub(crate) fn graphics(
         .into_iter()
         .map(|(stage, bytes)| shader_of(stage, Cow::Owned(bytes)))
         .collect();
+    refuse_failed(&shaders)?;
     Ok(hand_out(shaders, Some(Box::new(state)), iid, out))
 }
 
@@ -1244,6 +1309,25 @@ mod tests {
         untranslated().write().unwrap().remove(&key);
         assert_eq!(compute((&raw const d).cast(), &iid, &mut out), Ok(S_OK));
         assert!(!out.is_null());
+    }
+
+    /// A translation made aside answers on the title's thread: translated,
+    /// not translated, a panic, and one that takes too long are each an
+    /// answer, never the title's thread unwinding or waiting on.
+    #[test]
+    fn a_translation_aside_answers_whatever_it_does() {
+        let wait = std::time::Duration::from_secs(5);
+        assert_eq!(aside(|| true, wait), Ok(()));
+        assert_eq!(aside(|| false, wait), Err("a stage that does not translate"));
+        assert_eq!(aside(|| panic!("a translator's bug"), wait), Err("a stage whose translation panicked"));
+        let slow = || {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            true
+        };
+        assert_eq!(
+            aside(slow, std::time::Duration::from_millis(50)),
+            Err("a stage whose translation did not end in time (or ended its thread)")
+        );
     }
 
     /// The list on disk is only added to, reads back whole keys, and cuts
