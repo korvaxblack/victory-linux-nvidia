@@ -154,8 +154,8 @@ fn compute_container(d: &ComputeDesc) -> Result<Vec<u8>, Refusal> {
     filled(draft, d.code, d.metadata)
 }
 
-/// `VICTORY_PIPELINE_PIECES=1`, read once (device.rs makes the pipelines
-/// from pieces under the same switch).
+/// `VICTORY_PIPELINE_PIECES=1`, read once: the one reading of it (device.rs
+/// asks here before it makes a pipeline from pieces).
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_PIPELINE_PIECES").is_ok_and(|v| v == "1"))
@@ -318,9 +318,54 @@ fn aside(translate: impl FnOnce() -> bool + Send + 'static, wait: std::time::Dur
     }
 }
 
+/// The kinds of pipeline made from pieces for a `VICTORY_PIPELINE_PIECES_ONLY`
+/// of `only`: (graphics, compute). Unset, empty, `graphics` or anything else:
+/// graphics alone; `compute`: compute alone; `all`: both. (RTX3090 makes both
+/// unless told; here compute waits to be asked, as RTX3090's own launchers
+/// ask for graphics: compute pipelines from pieces gave a grey world there.)
+fn kinds(only: Option<&str>) -> (bool, bool) {
+    match only.map(str::trim) {
+        Some("compute") => (false, true),
+        Some("all") => (true, true),
+        _ => (true, false),
+    }
+}
+
+/// `VICTORY_PIPELINE_PIECES_ONLY` ([`kinds`]), read once: the other kind of
+/// pipeline is refused as with the switch off, so a wrong picture can be put
+/// down to one kind in a run.
+fn kind_refused(kind: &str) -> Result<(), Refusal> {
+    static KINDS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (graphics, compute) = *KINDS.get_or_init(|| {
+        let only = std::env::var("VICTORY_PIPELINE_PIECES_ONLY").ok();
+        let made = kinds(only.as_deref());
+        if only.as_deref().is_some_and(|v| !matches!(v.trim(), "" | "graphics" | "compute" | "all")) {
+            tracing::warn!(?only, "VICTORY_PIPELINE_PIECES_ONLY is graphics, compute or all: graphics alone are made");
+        }
+        tracing::info!(graphics = made.0, compute = made.1, "pipelines made from pieces, by kind");
+        made
+    });
+    let made = if kind == "compute" { compute } else { graphics };
+    if made {
+        Ok(())
+    } else {
+        Err("a kind of pipeline left to the title (VICTORY_PIPELINE_PIECES_ONLY: graphics, compute or all)")
+    }
+}
+
 /// Device method 0x218: a compute pipeline from the pieces `desc` names,
 /// or why it is not made.
 pub(crate) fn compute(
+    desc: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> Result<HRESULT, Refusal> {
+    kind_refused("compute")?;
+    compute_made(desc, iid, out)
+}
+
+/// [`compute`] past the kinds asked for ([`kind_refused`]).
+fn compute_made(
     desc: *const u8,
     iid: *const Iid,
     out: *mut This,
@@ -426,6 +471,7 @@ pub(crate) fn graphics(
     out: *mut This,
 ) -> Result<HRESULT, Refusal> {
     // (what is not there of the words after the stages reads as zero)
+    kind_refused("graphics")?;
     let d: GraphicsDesc = described(desc, 0x68).ok_or("a description that is not there to read")?;
     rooted(d.root)?;
     let (stages, state) = graphics_parts(&d)?;
@@ -869,7 +915,7 @@ mod tests {
         };
         let iid = super::super::PIPELINE_IIDS[0];
         let mut out = std::ptr::null();
-        assert_eq!(compute((&raw const d).cast(), &iid, &mut out), Ok(S_OK));
+        assert_eq!(compute_made((&raw const d).cast(), &iid, &mut out), Ok(S_OK));
         let p = super::super::pipeline(out);
         assert_eq!(p.shaders.len(), 1);
         assert_eq!(p.shaders[0].stage, "compute");
@@ -880,7 +926,7 @@ mod tests {
         assert_eq!(programs[0].stage, victory_shader::HwStage::Cs);
         // The same pieces again share the shader.
         let mut again = std::ptr::null();
-        assert_eq!(compute((&raw const d).cast(), &iid, &mut again), Ok(S_OK));
+        assert_eq!(compute_made((&raw const d).cast(), &iid, &mut again), Ok(S_OK));
         assert!(Arc::ptr_eq(
             &p.shaders[0],
             &super::super::pipeline(again).shaders[0]
@@ -892,7 +938,7 @@ mod tests {
         // What is not a description of this kind makes nothing.
         let mut none = std::ptr::null();
         let mut refused =
-            |d: &ComputeDesc| compute((&raw const *d).cast(), &iid, &mut none).is_err();
+            |d: &ComputeDesc| compute_made((&raw const *d).cast(), &iid, &mut none).is_err();
         d.root = packet.as_ptr() as u64;
         assert!(refused(&d), "a first word that is no root signature");
         d.root = 8;
@@ -1304,11 +1350,36 @@ mod tests {
         let key = crate::shader_cache::untranslated_key(&compute_container(&d).unwrap());
         untranslated().write().unwrap().insert(key);
         let mut out = std::ptr::null();
-        assert!(compute((&raw const d).cast(), &iid, &mut out).is_err());
+        assert!(compute_made((&raw const d).cast(), &iid, &mut out).is_err());
         assert!(out.is_null());
         untranslated().write().unwrap().remove(&key);
-        assert_eq!(compute((&raw const d).cast(), &iid, &mut out), Ok(S_OK));
+        assert_eq!(compute_made((&raw const d).cast(), &iid, &mut out), Ok(S_OK));
         assert!(!out.is_null());
+    }
+
+    /// Unless asked for (`VICTORY_PIPELINE_PIECES_ONLY=compute` or `=all`), a
+    /// compute pipeline is not made from its pieces: refused, no pipeline.
+    #[test]
+    fn compute_is_left_to_the_title_unless_asked_for() {
+        if std::env::var_os("VICTORY_PIPELINE_PIECES_ONLY").is_some() {
+            return; // set for this run: not what this test is about
+        }
+        let mut out = std::ptr::null();
+        let iid = super::super::PIPELINE_IIDS[0];
+        assert!(compute(std::ptr::null(), &iid, &mut out).is_err());
+        assert!(out.is_null());
+    }
+
+    /// Graphics alone unless compute is asked for; anything not understood
+    /// is graphics alone.
+    #[test]
+    fn the_kinds_made_from_pieces() {
+        assert_eq!(kinds(None), (true, false));
+        assert_eq!(kinds(Some("")), (true, false));
+        assert_eq!(kinds(Some("graphics")), (true, false));
+        assert_eq!(kinds(Some("compute")), (false, true));
+        assert_eq!(kinds(Some(" all ")), (true, true));
+        assert_eq!(kinds(Some("both")), (true, false));
     }
 
     /// A translation made aside answers on the title's thread: translated,

@@ -385,9 +385,8 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     // before the switch existed.
     #[cfg(windows)]
     {
-        use std::sync::{Mutex, OnceLock};
-        static PIECES: OnceLock<bool> = OnceLock::new();
-        if *PIECES.get_or_init(|| std::env::var("VICTORY_PIPELINE_PIECES").is_ok_and(|v| v == "1")) {
+        use std::sync::Mutex;
+        if crate::pipeline::pieces::enabled() {
             let made = match SLOT {
                 0x218 => crate::pipeline::pieces::compute(desc, _iid, out),
                 _ => crate::pipeline::pieces::graphics(desc, _iid, out),
