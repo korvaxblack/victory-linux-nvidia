@@ -19,6 +19,8 @@
 #   PREFIX        Wine prefix (default $VL_HOME/prefix-<Proton version>)
 #   NET=1         allow network access (default: none, loopback only, via
 #                 `unshare -rn`; the title's crash reporter sends data out)
+#   After the run, the log's report is written beside it (play-<stamp>.report.txt,
+#   scripts/bench/frames.py report): what to send back, without paths.
 #   FRAMES=1      benchmark logs beside the run's log: VICTORY_FRAMETIME (a line
 #                 a present) and VICTORY_FRAMELOG (a line a second, with Wine's
 #                 memory calls counted: VICTORY_WINE_COUNT=1), read by
@@ -160,4 +162,12 @@ if [ "${NET:-0}" = 1 ]; then
 else
     unshare -rn sh -c 'ip link set lo up 2>/dev/null; exec "$@"' sh "${CMD[@]}" 2>&1 | tee -a "$LOG"
 fi
-exit "${PIPESTATUS[0]}"
+status="${PIPESTATUS[0]}"
+# What to send back: the run's report, without paths (scripts/bench/frames.py report).
+if command -v python3 >/dev/null 2>&1; then
+    REPORT="${LOG%.log}.report.txt"
+    if python3 "$REPO_DIR/scripts/bench/frames.py" report "$LOG" > "$REPORT" 2>&1; then
+        echo "report   $REPORT (paste it as it is)"
+    fi
+fi
+exit "$status"
