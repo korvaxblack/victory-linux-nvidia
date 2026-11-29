@@ -71,7 +71,8 @@ warns at start until each is done.
    - the `pipelines from pieces:` lines (made, refused by reason, totals);
    - each `a pipeline is not made from its pieces: <reason>`;
    - the `a pipeline from pieces has no host pipeline` lines;
-   - `stat -c %s pieces-untranslated.bin` (32 bytes a stage);
+   - the size of `pieces-untranslated.bin`, 32 bytes a stage. It is in the `pipelines` folder beside the shader
+     cache, in the Proton prefix: `find <prefix> -name pieces-untranslated.bin -exec stat -c %s {} +`;
    - the frame line's dropped count, fps, and the loading time.
 3. **C, refusing:** `VICTORY_PIPELINE_PIECES=1 VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1`. The stages that
    failed in B are refused at once, and the title falls back to its own pipelines. Send the same as for B. In
