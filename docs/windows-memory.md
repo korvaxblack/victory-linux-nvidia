@@ -35,7 +35,7 @@ initial test small. The following command uses the title's upscaler and a
 F1 preferences can override launcher options.
 
 ```powershell
-.\target\release\victory.exe play 'D:\Games\MyDump\game_scarlett_master.exe' --series-s --dlss off --no-framegen-ready --fps 30
+.\target\release\victory.exe play 'D:\Games\MyDump\game.exe' --series-s --dlss off --no-framegen-ready --fps 30
 ```
 
 On a card with 4 GB or less, also set `VICTORY_CARD_ROOM_FOR_TARGETS_MB=768`:

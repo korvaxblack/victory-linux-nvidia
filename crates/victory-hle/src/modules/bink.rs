@@ -331,7 +331,7 @@ mod tests {
             // SAFETY: either `f` or a wrapper of the same type.
             unsafe { std::mem::transmute::<usize, Export>(address) }
         };
-        let dll = "Bink2Scarlett.dll";
+        let dll = "Bink2Console.dll";
         // Other DLLs and exports that are not wrapped stay as they are.
         assert_eq!(wrap_with(Mode::Off, "game.dll", "BinkWait", 0x1000), 0x1000);
         assert_eq!(wrap_with(Mode::Off, dll, "BinkGetRects", 0x1000), 0x1000);

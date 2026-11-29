@@ -1,7 +1,7 @@
 //! `victory play`, and `victory` started with no command at all (a double
 //! click): the title with the settings this fork plays with, so that the
-//! program alone, put beside the title's `game_scarlett_master.exe`, is all
-//! there is to start. What `scripts\play-foxhound.ps1` does, built in.
+//! program alone, put beside the title's executable (`game.exe`, or the one
+//! its `MicrosoftGame.config` names), is all there is to start. What `scripts\play-foxhound.ps1` does, built in.
 //!
 //! Nothing is written beside the program or into the title's folder: the
 //! settings the F1 menu saves (`victory-settings.txt`), the logs and NVIDIA's
@@ -35,8 +35,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-/// The title's executable, looked for beside this program.
-const GAME: &str = "game_scarlett_master.exe";
+/// The title's executable, looked for beside this program first. A dump that
+/// keeps the executable's own name is found through its manifest instead
+/// ([`title_exe_in`]), so no title's file name is written here.
+const GAME: &str = "game.exe";
+
+/// The manifest beside the title's executable.
+const MANIFEST: &str = "MicrosoftGame.config";
 
 /// `scripts\get-nvidia-sdks.ps1`, run by Windows PowerShell.
 const FETCH: &str = include_str!("../../../scripts/get-nvidia-sdks.ps1");
@@ -161,7 +166,7 @@ const S_SIZES: [(&str, &str); 5] =
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
-    /// The title's executable. Without it: `game_scarlett_master.exe` beside
+    /// The title's executable. Without it: `game.exe` beside
     /// this program, else in the current folder.
     exe: Option<PathBuf>,
     /// The Series S profile (1280x720 inside: faster, softer).
@@ -851,6 +856,65 @@ fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
     Some(home.join("warmed").join(&hash.as_str()[..16]))
 }
 
+/// The title's executable in `dir` (`""` for the current folder): [`GAME`] if
+/// it is there, else the first executable `dir`'s manifest lists that is.
+fn title_exe_in(dir: &Path) -> Option<PathBuf> {
+    let manifest = std::fs::read_to_string(dir.join(MANIFEST)).unwrap_or_default();
+    std::iter::once(GAME.to_owned())
+        .chain(manifest_executables(&manifest))
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+/// The `Name` of each `<Executable>` in a manifest's text, in order. A name
+/// that is not a plain file name (a folder in it, a drive, `..`) is left
+/// out: the executable sits beside the manifest.
+fn manifest_executables(text: &str) -> Vec<String> {
+    const TAG: &str = "<Executable";
+    let mut names = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(TAG) {
+        rest = &rest[at + TAG.len()..];
+        // `<ExecutableList>` and the like are other elements.
+        if !rest.starts_with(|c: char| c.is_whitespace() || c == '/' || c == '>') {
+            continue;
+        }
+        let tag = &rest[..rest.find('>').unwrap_or(rest.len())];
+        if let Some(name) = attribute(tag, "Name") {
+            let plain = !name.is_empty()
+                && name != "."
+                && name != ".."
+                && !name.contains(['/', '\\', ':']);
+            if plain {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names
+}
+
+/// The value of attribute `name` in the inside of a start tag (`a="1" b='2'`):
+/// the whole name only (`Name` is not the end of `OverrideName`), either quote.
+fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let mut from = 0;
+    while let Some(found) = tag[from..].find(name) {
+        let at = from + found;
+        from = at + name.len();
+        let whole = tag[..at].ends_with(char::is_whitespace);
+        let after = tag[from..].trim_start();
+        let Some(value) = after.strip_prefix('=').map(str::trim_start) else {
+            continue;
+        };
+        let Some(quote) = value.chars().next().filter(|q| *q == '"' || *q == '\'') else {
+            continue;
+        };
+        if whole && let Some(end) = value[1..].find(quote) {
+            return Some(&value[1..1 + end]);
+        }
+    }
+    None
+}
+
 /// What a start needs once its settings are in the environment.
 pub(crate) struct Ready {
     pub(crate) exe: PathBuf,
@@ -865,10 +929,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
     let exe = match &o.exe {
         Some(exe) => exe.clone(),
-        None => [here.join(GAME), PathBuf::from(GAME)].into_iter().find(|p| p.is_file()).with_context(|| {
+        None => title_exe_in(&here).or_else(|| title_exe_in(Path::new(""))).with_context(|| {
             format!(
-                "no {GAME} beside this program ({}): put the program into your own dump's folder, \
-                 or name the title's executable (`victory play <path to {GAME}>`)",
+                "no {GAME}, and no executable named by a {MANIFEST}, beside this program ({}) or in \
+                 the current folder: put the program into your own dump's folder, or name the \
+                 title's executable (`victory play <path to the exe>`)",
                 here.display()
             )
         })?,
@@ -1025,6 +1090,69 @@ pub(crate) fn hold_window() {
 mod tests {
     use super::*;
 
+    /// A manifest of the shape a dump carries: the list, two executables, a
+    /// name with a folder in it (left out), attributes whose names end in
+    /// `Name`, single quotes and a comment.
+    const A_MANIFEST: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<Game configVersion="1">
+  <Identity Name="Publisher.Title" Publisher="CN=Someone" Version="1.0.2.1" />
+  <!-- <Executable Name="commented.exe" /> is still read: harmless, it is not there -->
+  <ExecutableList>
+    <Executable OverrideDisplayName="Not this" Name="title_main.exe"
+                Id="Game" />
+    <Executable Name='second.exe' Id="Other"/>
+    <Executable Name="..\elsewhere.exe" Id="Third" />
+    <Executable Name="" Id="Empty" />
+  </ExecutableList>
+</Game>"#;
+
+    #[test]
+    fn a_manifest_names_its_executables_in_order() {
+        assert_eq!(
+            manifest_executables(A_MANIFEST),
+            ["commented.exe", "title_main.exe", "second.exe"]
+        );
+        assert!(manifest_executables("").is_empty());
+        assert!(manifest_executables("<ExecutableList></ExecutableList>").is_empty());
+        // A tag cut off at the end of the text still gives its name.
+        assert_eq!(manifest_executables(r#"<Executable Name="cut.exe""#), ["cut.exe"]);
+    }
+
+    #[test]
+    fn an_attribute_is_found_by_its_whole_name() {
+        assert_eq!(attribute(r#" OverrideName="a" Name="b""#, "Name"), Some("b"));
+        assert_eq!(attribute(" Name = 'c' ", "Name"), Some("c"));
+        assert_eq!(attribute(r#" Names="d""#, "Name"), None);
+        assert_eq!(attribute(r#" Name=e"#, "Name"), None);
+        assert_eq!(attribute(r#" Name="unclosed"#, "Name"), None);
+    }
+
+    #[test]
+    fn the_title_is_found_by_game_exe_else_by_its_manifest() {
+        let dir = std::env::temp_dir().join(format!("victory-title-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Nothing there.
+        assert_eq!(title_exe_in(&dir), None);
+        // A manifest whose executables are missing is not enough.
+        std::fs::write(dir.join(MANIFEST), A_MANIFEST).unwrap();
+        assert_eq!(title_exe_in(&dir), None);
+        // The second one listed, when it is the only one there.
+        std::fs::write(dir.join("second.exe"), b"MZ").unwrap();
+        assert_eq!(title_exe_in(&dir), Some(dir.join("second.exe")));
+        // The first one listed wins over the second.
+        std::fs::write(dir.join("title_main.exe"), b"MZ").unwrap();
+        assert_eq!(title_exe_in(&dir), Some(dir.join("title_main.exe")));
+        // A folder of the name is not the executable.
+        std::fs::remove_file(dir.join("title_main.exe")).unwrap();
+        std::fs::create_dir(dir.join("title_main.exe")).unwrap();
+        assert_eq!(title_exe_in(&dir), Some(dir.join("second.exe")));
+        // `game.exe` wins over the manifest.
+        std::fs::write(dir.join(GAME), b"MZ").unwrap();
+        assert_eq!(title_exe_in(&dir), Some(dir.join(GAME)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn options() -> Play {
         Play {
             exe: None,
@@ -1049,7 +1177,7 @@ mod tests {
             #[command(flatten)]
             play: Play,
         }
-        let exe = Path::new(r"C:\Games\GTA VI's\game_scarlett_master.exe");
+        let exe = Path::new(r"C:\Games\Dump\game.exe");
         let first = [
             "x", "--series-s", "--dlss", "performance", "--framegen", "2", "--fg-type", "dlss", "--set", "VICTORY_MFG_UNLOCKER=1", "--set",
             "VICTORY_X=a b", "--preload",
@@ -1058,7 +1186,7 @@ mod tests {
         let args = restart_args(&o, exe);
         assert_eq!(
             args,
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
+            r"play 'C:\Games\Dump\game.exe' --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
         );
         // Read back as PowerShell reads it: the same options again, and no preload.
         let mut words: Vec<String> = Vec::new();
@@ -1082,7 +1210,7 @@ mod tests {
         let plain = Line::try_parse_from(["x"]).unwrap().play;
         assert_eq!(
             restart_args(&plain, exe),
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
+            r"play 'C:\Games\Dump\game.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
         );
     }
 
@@ -1090,17 +1218,17 @@ mod tests {
     fn the_verbatim_prefix_goes_and_a_share_keeps_its_server() {
         let plain = |p: &str| without_verbatim_prefix(Path::new(p));
         assert_eq!(
-            plain(r"\\?\C:\Games\GTA6\game_scarlett_master.exe"),
-            Path::new(r"C:\Games\GTA6\game_scarlett_master.exe")
+            plain(r"\\?\C:\Games\Dump\game.exe"),
+            Path::new(r"C:\Games\Dump\game.exe")
         );
         // What `canonicalize` gives a title on a network share or mapped drive: still a share.
         assert_eq!(
-            plain(r"\\?\UNC\nas\games\GTA6\game_scarlett_master.exe"),
-            Path::new(r"\\nas\games\GTA6\game_scarlett_master.exe")
+            plain(r"\\?\UNC\nas\games\Dump\game.exe"),
+            Path::new(r"\\nas\games\Dump\game.exe")
         );
         assert_eq!(
-            plain(r"D:\dump\game_scarlett_master.exe"),
-            Path::new(r"D:\dump\game_scarlett_master.exe")
+            plain(r"D:\dump\game.exe"),
+            Path::new(r"D:\dump\game.exe")
         );
     }
 

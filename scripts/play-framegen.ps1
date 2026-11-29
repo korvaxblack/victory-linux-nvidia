@@ -1,4 +1,4 @@
-# One-click GTA VI on trustno1-coder/VIctory-NVIDIA (foxhound base): DLSS Super Resolution + DLSS frame generation.
+# One-click play on trustno1-coder/VIctory-NVIDIA (foxhound base): DLSS Super Resolution + DLSS frame generation.
 # PLAY_FRAMEGEN.cmd runs this. What it does, in order:
 #   1. finds the game folder (game_dir.txt in the repository folder, else a search of every drive)
 #   2. backs up the saves (%LOCALAPPDATA%\victory\data\7952987A) and checks every file by SHA-256
@@ -24,9 +24,26 @@ $repo = Split-Path $PSScriptRoot -Parent
 $FACE_MESH_RELOCATION_HASH = '02384a60fda6f2d0'
 $HEAT_HAZE_HASH = '731a39171b568298'
 
+# The title's executable in a folder: game.exe, else the first executable its
+# MicrosoftGame.config lists that is there (a dump that keeps the exe's own name).
+function Get-GameExe([string]$d) {
+    if (-not $d) { return $null }
+    $exe = Join-Path $d 'game.exe'
+    if (Test-Path -LiteralPath $exe -PathType Leaf) { return $exe }
+    $cfg = Join-Path $d 'MicrosoftGame.config'
+    if (-not (Test-Path -LiteralPath $cfg -PathType Leaf)) { return $null }
+    try { $xml = [xml](Get-Content -LiteralPath $cfg -Raw) } catch { return $null }
+    foreach ($e in @($xml.Game.ExecutableList.Executable)) {
+        $name = [string]$e.Name
+        if (-not $name -or $name.IndexOfAny([char[]]'/\:') -ge 0 -or $name -eq '..') { continue }
+        $exe = Join-Path $d $name
+        if (Test-Path -LiteralPath $exe -PathType Leaf) { return $exe }
+    }
+    return $null
+}
 # A game folder holds the executable and its data (a lone copy of the exe does not count).
 function Test-GameDir([string]$d) {
-    if (-not $d -or -not (Test-Path (Join-Path $d 'game_scarlett_master.exe'))) { return $false }
+    if (-not (Get-GameExe $d)) { return $false }
     return (Test-Path (Join-Path $d 'shaders.rpf')) -or (Test-Path (Join-Path $d 'MicrosoftGame.config'))
 }
 function Find-GameDir {
@@ -48,7 +65,7 @@ if (-not (Test-GameDir $GameDir)) {
     Write-Host 'Game folder not found. Put its full path on the first line of game_dir.txt in this folder.'
     exit 1
 }
-$gameExe = Join-Path $GameDir 'game_scarlett_master.exe'
+$gameExe = Get-GameExe $GameDir
 
 switch ($Mode) {
     '1' { $opts = @{ FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Quality, frame generation 2x' }
@@ -113,19 +130,19 @@ if ($hagsOff) { Write-Host 'Hardware-accelerated GPU scheduling is off: frame ge
 
 # 4. Start (play-foxhound.ps1 builds target\release\victory.exe the first time).
 if (-not (Test-Path $victory)) { Write-Host 'First start: building the layer, a few minutes ...' }
-Write-Host "Starting GTA VI: $what"
+Write-Host "Starting the title: $what"
 Write-Host 'In the game: F1 settings menu, F3 stats panel. Keep this window open while playing.'
 $env:VICTORY_GAME_DIR = $GameDir
 $ErrorActionPreference = 'Continue'
 # foxhound reads these but play-foxhound.ps1 does not set them: AnyXboxX's worker pools for 16/24+ logical CPUs
-# (measured on an RTX 4070 SUPER: heavy scenes +22-29 %) and Vice-Tay's placed order. GTA6_NO_TUNE=1: leave them out.
+# (measured on an RTX 4070 SUPER: heavy scenes +22-29 %) and Vice-Tay's placed order. GAME_NO_TUNE=1: leave them out.
 $cpus = [Environment]::ProcessorCount
 $more = @{ VICTORY_PLACED_ORDER = '1' }
 if ($cpus -ge 24) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '8' }
 elseif ($cpus -ge 16) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '6' }
 # Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in AnyXboxX's heavy scenes), one more pipeline worker.
 if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4' }
-if ($env:GTA6_NO_TUNE -eq '1') { $more = @{}; Write-Host 'GTA6_NO_TUNE=1: foxhound defaults (no pool or placed-order tuning).' }
+if ($env:GAME_NO_TUNE -eq '1') { $more = @{}; Write-Host 'GAME_NO_TUNE=1: foxhound defaults (no pool or placed-order tuning).' }
 else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
 if ($FaceMeshFix) {
     $more.VICTORY_LEAVE_OUT = $HEAT_HAZE_HASH
@@ -133,10 +150,10 @@ if ($FaceMeshFix) {
 }
 $opts.More = $more
 # RTX 50 cards do multi frame generation: 4x there (the layer asks the driver and gives no more than it does).
-# GTA6_FRAMEGEN_X=2..6 overrides. RTX 40 stays at 2x.
+# GAME_FRAMEGEN_X=2..6 overrides. RTX 40 stays at 2x.
 $gpuName = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name
 if ($opts.FrameGen) {
-    if ($env:GTA6_FRAMEGEN_X -match '^[2-6]$') { $opts.FrameGenX = [int]$env:GTA6_FRAMEGEN_X }
+    if ($env:GAME_FRAMEGEN_X -match '^[2-6]$') { $opts.FrameGenX = [int]$env:GAME_FRAMEGEN_X }
     elseif ($gpuName -match 'RTX\s*50\d\d') { $opts.FrameGenX = 4 }
     $fgx = if ($opts.FrameGenX) { $opts.FrameGenX } else { 2 }
     Write-Host ('GPU: {0}; frame generation {1}x' -f $gpuName, $fgx)
