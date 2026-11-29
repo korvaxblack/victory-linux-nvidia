@@ -4,8 +4,11 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`linux_abi`]: Linux's write tracking for shared mappings, for the layer
+//!   under Wine.
 
 pub mod config;
+pub mod linux_abi;
 pub mod logging;
 pub mod policy;
 
