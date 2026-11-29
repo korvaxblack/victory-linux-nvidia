@@ -1,6 +1,6 @@
 //! `victory play`, and `victory` started with no command at all (a double
 //! click): the title with the settings this fork plays with, so that the
-//! program alone, put beside the title's `game_scarlett_master.exe`, is all
+//! program alone, put beside the title's `game.exe`, is all
 //! there is to start. What `scripts\play-foxhound.ps1` does, built in.
 //!
 //! Nothing is written beside the program or into the title's folder: the
@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 /// The title's executable, looked for beside this program.
-const GAME: &str = "game_scarlett_master.exe";
+const GAME: &str = "game.exe";
 
 /// `scripts\get-nvidia-sdks.ps1`, run by Windows PowerShell.
 const FETCH: &str = include_str!("../../../scripts/get-nvidia-sdks.ps1");
@@ -161,7 +161,7 @@ const S_SIZES: [(&str, &str); 5] =
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
-    /// The title's executable. Without it: `game_scarlett_master.exe` beside
+    /// The title's executable. Without it: `game.exe` beside
     /// this program, else in the current folder.
     exe: Option<PathBuf>,
     /// The Series S profile (1280x720 inside: faster, softer).
@@ -1049,7 +1049,7 @@ mod tests {
             #[command(flatten)]
             play: Play,
         }
-        let exe = Path::new(r"C:\Games\GTA VI's\game_scarlett_master.exe");
+        let exe = Path::new(r"C:\Games\Dump\game.exe");
         let first = [
             "x", "--series-s", "--dlss", "performance", "--framegen", "2", "--fg-type", "dlss", "--set", "VICTORY_MFG_UNLOCKER=1", "--set",
             "VICTORY_X=a b", "--preload",
@@ -1058,7 +1058,7 @@ mod tests {
         let args = restart_args(&o, exe);
         assert_eq!(
             args,
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
+            r"play 'C:\Games\Dump\game.exe' --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
         );
         // Read back as PowerShell reads it: the same options again, and no preload.
         let mut words: Vec<String> = Vec::new();
@@ -1082,7 +1082,7 @@ mod tests {
         let plain = Line::try_parse_from(["x"]).unwrap().play;
         assert_eq!(
             restart_args(&plain, exe),
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
+            r"play 'C:\Games\Dump\game.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
         );
     }
 
@@ -1090,17 +1090,17 @@ mod tests {
     fn the_verbatim_prefix_goes_and_a_share_keeps_its_server() {
         let plain = |p: &str| without_verbatim_prefix(Path::new(p));
         assert_eq!(
-            plain(r"\\?\C:\Games\GTA6\game_scarlett_master.exe"),
-            Path::new(r"C:\Games\GTA6\game_scarlett_master.exe")
+            plain(r"\\?\C:\Games\Dump\game.exe"),
+            Path::new(r"C:\Games\Dump\game.exe")
         );
         // What `canonicalize` gives a title on a network share or mapped drive: still a share.
         assert_eq!(
-            plain(r"\\?\UNC\nas\games\GTA6\game_scarlett_master.exe"),
-            Path::new(r"\\nas\games\GTA6\game_scarlett_master.exe")
+            plain(r"\\?\UNC\nas\games\Dump\game.exe"),
+            Path::new(r"\\nas\games\Dump\game.exe")
         );
         assert_eq!(
-            plain(r"D:\dump\game_scarlett_master.exe"),
-            Path::new(r"D:\dump\game_scarlett_master.exe")
+            plain(r"D:\dump\game.exe"),
+            Path::new(r"D:\dump\game.exe")
         );
     }
 

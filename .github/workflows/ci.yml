@@ -21,6 +21,19 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
+      # The tree names no title, executable, dump folder or publisher (decision 2
+      # in confirmations/DECISIONS.md). This file is the only place the words
+      # are written down, so it is excluded; so is Cargo.lock, which is upstream.
+      - name: No title names
+        shell: bash
+        run: |
+          bad=$(git grep -IniE 'gta[ _.-]?(6|vi)|grand[ _-]theft|scarlett|rockstar' -- . \
+                  ':(exclude).github/workflows/ci.yml' ':(exclude)Cargo.lock' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::title names in the tree; use generic terms (see confirmations/DECISIONS.md)"
+            echo "$bad" | head -40
+            exit 1
+          fi
       # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2

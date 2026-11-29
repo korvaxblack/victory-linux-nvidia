@@ -706,13 +706,13 @@ mod absent_tests {
             "d3d12_xs.dll",
             "XboxBvhBuilder.dll",
             "MSVCP140.dll",
-            "Bink2Scarlett.dll",
+            "Bink2Console.dll",
             "xboxbvhbuilder.dll",
         ];
         let mapped = ["msvcp140.dll"];
         assert_eq!(
             absent_title_dlls(&imported, &mapped, &wanted),
-            ["XboxBvhBuilder.dll", "Bink2Scarlett.dll"]
+            ["XboxBvhBuilder.dll", "Bink2Console.dll"]
         );
     }
 
