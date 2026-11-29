@@ -10330,6 +10330,7 @@ impl Meter {
         }
         crate::watch::gpu_only_check_line();
         if crate::framelog::windows_on() {
+            let vram = host().and_then(|h| h.video_memory());
             crate::framelog::window(
                 now,
                 &crate::framelog::Window {
@@ -10353,8 +10354,9 @@ impl Meter {
                     left_out,
                     pipelines_making: crate::pipeline::making(),
                     ram: panel::process_memory(),
-                    vram: host().and_then(|h| h.video_memory()).unwrap_or_default(),
+                    vram: vram.unwrap_or_default(),
                     wine,
+                    vram_terms: crate::resource::room_terms(vram).map_or([0; 4], |t| [t[2], t[3], t[4], t[7]]),
                 },
             );
         }

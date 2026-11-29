@@ -9,8 +9,10 @@
 //!   (about a second): the spread of the frame times, what the meter
 //!   measured per frame over the window (the submitting thread's split, the
 //!   card's clock, copies, draws), the process's memory and the card's,
-//!   and the kernel calls on memory (`crate::wincount`,
-//!   `VICTORY_WINE_COUNT=1`; zeros without it). The log's lines give these numbers once every five seconds and
+//!   the kernel calls on memory (`crate::wincount`,
+//!   `VICTORY_WINE_COUNT=1`; zeros without it), and the card's memory by
+//!   what the texture queue weighs (texture blocks, card copies, targets,
+//!   texture copies). The log's lines give these numbers once every five seconds and
 //!   only in words; this has every window, in columns ([`COLUMNS`]).
 //!
 //! Off without the variables: a present costs one load of a `OnceLock`.
@@ -219,11 +221,16 @@ pub(crate) struct Window {
     /// Kernel calls on memory over the window, by group (`crate::wincount`,
     /// `VICTORY_WINE_COUNT=1`; zeros without it): calls and milliseconds.
     pub(crate) wine: [(u64, f64); 6],
+    /// What the texture queue's room weighs (`resource::room_terms`), MB: free
+    /// in the texture blocks, kept for card copies of title buffers, kept for
+    /// render targets, and the texture copies' own bytes (zeros without the
+    /// system's numbers).
+    pub(crate) vram_terms: [u64; 4],
 }
 
 /// The columns of `VICTORY_FRAMELOG`, in order. `at_s` is the end of the
 /// window, in seconds since the log's first window began.
-pub(crate) const COLUMNS: [&str; 59] = [
+pub(crate) const COLUMNS: [&str; 63] = [
     "at_s",
     "frames",
     "fps",
@@ -283,6 +290,10 @@ pub(crate) const COLUMNS: [&str; 59] = [
     "alloc_ms",
     "faults_n",
     "faults_ms",
+    "vram_blocks_free_mb",
+    "vram_card_copies_mb",
+    "vram_targets_mb",
+    "vram_textures_mb",
 ];
 
 impl Window {
@@ -359,6 +370,10 @@ impl Window {
             ms(4),
             n(5),
             ms(5),
+            self.vram_terms[0] as f64,
+            self.vram_terms[1] as f64,
+            self.vram_terms[2] as f64,
+            self.vram_terms[3] as f64,
         ]
     }
 
@@ -528,6 +543,7 @@ mod tests {
             vram: [30 << 30, 12 << 30, 16 << 30, 1 << 30],
             pipelines_making: 4,
             wine: [(5000, 25.0), (100, 1.0), (50, 5.0), (10, 0.5), (0, 0.0), (250, 2.5)],
+            vram_terms: [700, 1200, 2048, 6000],
             ..Window::default()
         };
         let mut line = String::new();
@@ -549,6 +565,10 @@ mod tests {
         // Per frame, of the window's 50.
         assert_eq!((get("protect_n"), get("protect_ms"), get("query_n"), get("watch_ms")), ("100", "0.500", "2", "0.100"));
         assert_eq!((get("map_n"), get("alloc_n"), get("faults_n"), get("faults_ms")), ("0.200", "0", "5", "0.050"));
+        assert_eq!(
+            (get("vram_blocks_free_mb"), get("vram_card_copies_mb"), get("vram_targets_mb"), get("vram_textures_mb")),
+            ("700", "1200", "2048", "6000")
+        );
     }
 
     #[test]
