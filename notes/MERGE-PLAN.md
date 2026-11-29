@@ -306,6 +306,11 @@ Do **not** merge the megafork or RDNA4 branches with git. Port their commits as 
     - (b) ReVIctory's split of the 71 over-limit mesh shaders (`notes/ReVIctory.md` §9).
 - **MTrv0 picture fixes** (`7b9bd6fc`, `72ad3345`, `469403d4`): untested ports, conflicts in
   `descriptor/host.rs`/`draw.rs`/`shadow.rs`. Behind switches.
+  - **Outcome (2026-11-29):** `72ad3345` ported behind `VICTORY_TABLED_LEVELS=1` (off). `469403d4` not needed: this
+    tree's `VICTORY_WINDOW_REACH_KB` (2 MiB by default) already reads root views past the 4 MiB line, for the same
+    vehicle symptom. `7b9bd6fc` (refresh stale slots instead of nulling them; 374 lines, 5 conflicts in
+    `descriptor/host.rs`) waits for evidence: this tree's own head rule already narrows what goes stale, and the log
+    counts it (`STALE[0]`, the "slots made stale" figure); port it if black textures show with a high count.
 - **Live textures / null CBV** (`dfb6e021`, `04f30e8d`): rework.
 
 ### Phase 4: submit-thread CPU (the path to 60 fps)
