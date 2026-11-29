@@ -693,5 +693,45 @@ class BuildXwin(unittest.TestCase):
         self.assertNotIn("set -euo", text)
 
 
+class WineTests(unittest.TestCase):
+    def run_tests(self, d, **extra):
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        bin_dir = os.path.join(d, "bin")
+        os.makedirs(bin_dir)
+        # A stand-in for unshare: says it was asked, then runs what follows its flags.
+        os.chmod(write(bin_dir, "unshare", '#!/bin/sh\necho "unshare $1" >> "$CALLS"\nshift\nexec "$@"\n'), 0o755)
+        proton = os.path.join(d, "proton")
+        os.makedirs(os.path.join(proton, "files", "bin"))
+        os.chmod(write(os.path.join(proton, "files", "bin"), "wine", '#!/bin/sh\necho "wine $(basename "$1")" >> "$CALLS"\n'), 0o755)
+        tests = os.path.join(d, "tests")
+        os.makedirs(tests)
+        write(tests, "victory_hle-0123.exe", "")
+        write(tests, "victory_gpu-4567.exe", "")
+        calls = os.path.join(d, "calls.txt")
+        env = clean_env()
+        env.update(PATH=bin_dir + os.pathsep + env.get("PATH", ""), PROTON=proton, VL_HOME=os.path.join(d, "vl"),
+                   CALLS=calls, **extra)
+        done = subprocess.run(["bash", os.path.join(here, "..", "linux", "wine-tests.sh"), tests], env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        with open(calls) as f:
+            return f.read().splitlines()
+
+    def test_the_test_programs_run_with_no_network(self):
+        # Each of the three passes runs three test programs, each inside unshare -rn.
+        with tempfile.TemporaryDirectory() as d:
+            calls = self.run_tests(d)
+        self.assertEqual(len(calls), 18, calls)
+        self.assertEqual(calls[0::2], ["unshare -rn"] * 9)
+        self.assertTrue(all(c.startswith("wine victory_") for c in calls[1::2]), calls)
+
+    def test_net_1_runs_them_with_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            calls = self.run_tests(d, NET="1")
+        self.assertEqual(len(calls), 9, calls)
+        self.assertFalse(any(c.startswith("unshare") for c in calls), calls)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -306,15 +306,48 @@ fn fidelityfx_dir(here: &Path) -> Option<PathBuf> {
     named.into_iter().chain(ours).chain(beside).find(|d| has_fsr(d))
 }
 
-/// The lines `NAME=value` of the menu's file.
-fn parse_menu(text: &str) -> Vec<(String, String)> {
+/// Settings the menu's file (`victory-settings.txt`) may not set: each names a DLL or a folder of
+/// DLLs the program loads, or bytes it writes into the title's code or files. The F1 menu never
+/// writes them; in the environment or with `--set` they work as before. (A line of that file would
+/// otherwise load a DLL at every start, unasked: `notes/SECURITY-SWEEP-2026-11-29.md`.)
+const NOT_FROM_THE_FILE: [&str; 8] = [
+    "VICTORY_MFG_UNLOCKER_DLL",
+    "VICTORY_DXC",
+    "VICTORY_DXIL",
+    "VICTORY_STREAMLINE_DIR",
+    "VICTORY_FIDELITYFX_DIR",
+    "VICTORY_TITLE_PATCH",
+    "VICTORY_WRITE_SITES",
+    "VICTORY_FILE_PATCH",
+];
+
+/// The lines `NAME=value` of the menu's file, as written.
+fn menu_lines(text: &str) -> impl Iterator<Item = (String, String)> + '_ {
     text.lines()
         .filter_map(|l| l.split_once('='))
         .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
         .filter(|(k, _)| {
             k.starts_with("VICTORY_") && k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         })
-        .collect()
+}
+
+/// The lines `NAME=value` of the menu's file, without those it may not set ([`NOT_FROM_THE_FILE`]).
+fn parse_menu(text: &str) -> Vec<(String, String)> {
+    menu_lines(text).filter(|(k, _)| !NOT_FROM_THE_FILE.contains(&k.as_str())).collect()
+}
+
+/// The settings of the menu's file that [`parse_menu`] leaves out, to say so.
+fn refused_in_menu(text: &str) -> Vec<String> {
+    menu_lines(text).map(|(k, _)| k).filter(|k| NOT_FROM_THE_FILE.contains(&k.as_str())).collect()
+}
+
+/// The SHA-256 a fetch script pins in `variable` (a line `$variable = '<64 hex digits>'`).
+fn script_pin<'a>(script: &'a str, variable: &str) -> Option<&'a str> {
+    script.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix(variable)?.trim_start().strip_prefix('=')?.trim();
+        let pin = rest.strip_prefix('\'')?.strip_suffix('\'')?;
+        (pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit())).then_some(pin)
+    })
 }
 
 /// The settings of a start and whether it is the Series S profile: the
@@ -693,9 +726,15 @@ pub(crate) fn load_mfg() {
     let Some(dll) = std::env::var_os("VICTORY_MFG_UNLOCKER_DLL").filter(|v| !v.is_empty()).map(PathBuf::from) else {
         return;
     };
-    match victory_hle::streamline::load_mod("MFG Unlocker (F1, MFG UNLOCKER)", &dll) {
+    // Only the file its fetch script pins (v1.7.2's SHA-256, checked again at every start, not only
+    // when it was downloaded): someone else's DLL, unsigned, and loaded into this process.
+    let Some(pin) = script_pin(FETCH_MFG, "$module") else {
+        println!("MFG Unlocker: no pinned SHA-256 in this build: running without it.");
+        return;
+    };
+    match victory_hle::streamline::load_mod_pinned("MFG Unlocker (F1, MFG UNLOCKER)", &dll, pin) {
         Ok(()) => println!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display()),
-        Err(code) => println!("MFG Unlocker did not load (Windows error {code}): running without it."),
+        Err(why) => println!("{why}: running without it."),
     }
 }
 
@@ -950,7 +989,14 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
-    let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    let menu_text = std::fs::read_to_string(&menu_file).unwrap_or_default();
+    for key in refused_in_menu(&menu_text) {
+        println!(
+            "{key} in {} is not taken: that file may not name DLLs or code to load (set it in the environment or with --set).",
+            menu_file.display()
+        );
+    }
+    let menu = parse_menu(&menu_text);
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     if picked.unwrap_or(o.dlss.as_str()) != "off" && streamline_dir(&here).is_none() {
         offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
@@ -1278,6 +1324,48 @@ mod tests {
         o.framegen_ready = true;
         let (s, _) = settings(&o, &[], None);
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
+    }
+
+    /// The menu's file names no DLL to load and no code to write: those lines are not taken,
+    /// and said; everything else in it is (`NOT_FROM_THE_FILE`).
+    #[test]
+    fn the_settings_file_may_not_name_code_to_load() {
+        let text = "VICTORY_MENU_DLSS=quality\r\nVICTORY_THIN=1\r\nVICTORY_MFG_UNLOCKER_DLL=C:\\x\\evil.dll\r\n\
+                    VICTORY_DXC=C:\\x\r\nVICTORY_STREAMLINE_DIR=C:\\x\r\nVICTORY_TITLE_PATCH=1000:90\r\n";
+        let menu = parse_menu(text);
+        let keys: Vec<&str> = menu.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["VICTORY_MENU_DLSS", "VICTORY_THIN"]);
+        assert_eq!(
+            refused_in_menu(text),
+            ["VICTORY_MFG_UNLOCKER_DLL", "VICTORY_DXC", "VICTORY_STREAMLINE_DIR", "VICTORY_TITLE_PATCH"]
+        );
+        // The file's values are not in the settings a start applies, while what it may set is. (The
+        // launcher sets the Streamline folder itself, from the folder it found: its own value.)
+        let (s, _) = settings(&options(), &menu, Some(Path::new("x")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_MFG_UNLOCKER_DLL"), get("VICTORY_DXC"), get("VICTORY_TITLE_PATCH")), (None, None, None));
+        assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some("x"), "the folder the launcher found, not the file's");
+        assert_eq!(get("VICTORY_THIN"), Some("1"));
+        // (None of them is an item of the F1 menu, `crates/victory-gpu/src/host/menu.rs` `ITEMS`:
+        // the menu writes only those.)
+    }
+
+    /// Every fetch script pins SHA-256s of what it fetches, and MFG Unlocker's DLL pin, checked
+    /// again before every load, is read from its script.
+    #[test]
+    fn every_fetch_script_pins_what_it_fetches() {
+        let sha = |script: &str| {
+            script.split(['\'', '"']).filter(|w| w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit())).count()
+        };
+        for (name, script, at_least) in
+            [("get-nvidia-sdks.ps1", FETCH, 8), ("get-amd-fsr.ps1", FETCH_FSR, 2), ("get-d3d12.ps1", FETCH_D3D12, 2), ("get-mfg-unlocker.ps1", FETCH_MFG, 2)]
+        {
+            assert!(sha(script) >= at_least, "{name}: {} pinned SHA-256s", sha(script));
+        }
+        assert_eq!(script_pin(FETCH_MFG, "$module"), Some("A9B1C01727FA72763BEF8F604E44EC165CE1C98272DE00719572B766A11CF28F"));
+        assert_eq!(script_pin(FETCH_MFG, "$package"), Some("E002D624E3E7BA5CEDAB7211043C096FE8F555C30FF43500235A0686C7893F22"));
+        assert_eq!(script_pin(FETCH_MFG, "$nothing"), None);
+        assert_eq!(script_pin("$module = 'A9B1'", "$module"), None, "not 64 hex digits");
     }
 
     #[test]

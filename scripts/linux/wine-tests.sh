@@ -15,6 +15,8 @@
 #   XWIN_ACCEPT_LICENSE=1 cargo xwin test --no-run -p victory-hle -p victory-gpu \
 #     --target x86_64-pc-windows-msvc
 # A prefix of its own is made under $VL_HOME (default ~/.local/share/victory-linux).
+# The test programs run with no network (unshare -rn: loopback only), as play.sh
+# runs the title; NET=1 runs them with it.
 # Nothing here is title-specific, and no game file is used.
 set -euo pipefail
 
@@ -39,10 +41,20 @@ export WINEDEBUG="${WINEDEBUG:--all}"
 mkdir -p "$WINEPREFIX"
 
 status=0
+# The test programs come from CI's artifact or a build of this checkout: like the
+# title in play.sh, they run with no network (loopback only), unless NET=1. Where
+# user namespaces are off, unshare fails, the run fails, and NET=1 is the way.
+offline() {
+    if [ "${NET:-0}" = 1 ]; then
+        "$@"
+    else
+        unshare -rn sh -c 'ip link set lo up 2>/dev/null; exec "$@"' sh "$@"
+    fi
+}
 run() {
     local label="$1"; shift
     echo "=== $label"
-    if "$@"; then echo "--- $label: passed"; else echo "--- $label: FAILED"; status=1; fi
+    if offline "$@"; then echo "--- $label: passed"; else echo "--- $label: FAILED"; status=1; fi
 }
 # What VICTORY_WRITE_TRACK=scan needs of the host, for the plan's open questions
 # (notes/WRITE-TRACKING-PLAN.md, section 7). The tests of the third pass decide;
