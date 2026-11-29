@@ -14,8 +14,10 @@
       the switches beyond the launcher's defaults and Wine's wait settings, the
       frame line, refused and lost pipelines, pipelines from pieces, the
       readings the next ports wait for, and errors; from the per-second log
-      beside it (RUN.framelog.csv, FRAMES=1), Wine's calls and the waits per
-      frame over the run's 60 s after 10 s. Paths are left out.
+      beside it (RUN.framelog.csv, FRAMES=1), per frame over the run's 60 s
+      after 10 s: Wine's calls on memory, the calls on events and semaphores,
+      the heap's calls, the waits for the write trackers' locks, the refresh
+      asked for, and the waits. Paths are left out.
 
 --skip drops the first S seconds (warm-up; default 10), --seconds keeps the
 S seconds after that (default: all). Definitions:
@@ -36,6 +38,12 @@ MEMORY_COLUMNS = ("ram_resident_mb", "ram_commit_mb", "vram_used_mb", "shared_us
 # Wine's calls the layer counts (VICTORY_WINE_COUNT=1; crates/victory-gpu/src/wincount.rs),
 # a <name>_n and a <name>_ms column each, per frame.
 WINE_CALLS = ("protect", "faults", "watch", "query", "map", "alloc")
+# Counted beside them (framelog.rs `Counted`; the columns after vram_textures_mb).
+# Kernel objects, a <name>_n and a <name>_ms column each: SetEvent and ReleaseSemaphore,
+# ResetEvent. The WaitFor... calls have sync_wait_n alone: a wait's time is the wait's.
+SYNC_CALLS = (("wakes", "sync_wake"), ("resets", "sync_reset"))
+# The write trackers' locks, a <name>_wait_n and a <name>_wait_ms column each, all threads.
+LOCK_WAITS = ("guards", "journal_read", "journal_note", "ranges")
 # Where a frame's time goes and what it waits for, ms per frame (framelog.rs COLUMNS).
 WAIT_COLUMNS = (
     "frame_ms", "preparing_ms", "copy_ms", "ask_ms", "flights_wait_ms", "gpu_wait_ms",
@@ -326,9 +334,44 @@ def report(path, defaults):
     return out
 
 
+def timed(label, n, ms):
+    """`label`'s calls a frame, their ms and what one costs."""
+    each = f", {ms / n * 1000:.0f} us each" if n > 0 else ""
+    return f"{label} {n:.0f} ({ms:.1f} ms{each})"
+
+
+def counted_beside(means, span):
+    """Lines on what VICTORY_WINE_COUNT=1 counts beside Wine's calls on memory, from a
+    framelog's means: each line whose columns the file has."""
+    has = lambda *names: all(name in means for name in names)  # noqa: E731
+    out = []
+    if has("sync_wait_n", *(f"{name}_{kind}" for _, name in SYNC_CALLS for kind in ("n", "ms"))):
+        calls = [timed(label, means[f"{name}_n"], means[f"{name}_ms"]) for label, name in SYNC_CALLS]
+        out.append(
+            f"kernel objects per frame ({span}): " + "; ".join(calls) + f"; waits {means['sync_wait_n']:.0f} (not timed)"
+        )
+    if has("heap_alloc_n", "heap_free_n"):
+        out.append(
+            f"heap calls per frame ({span}): {means['heap_alloc_n']:.0f} allocations, {means['heap_free_n']:.0f} frees"
+        )
+    if has(*(f"{name}_wait_{kind}" for name in LOCK_WAITS for kind in ("n", "ms"))):
+        waits = [f"{name} {means[f'{name}_wait_n']:.0f} ({means[f'{name}_wait_ms']:.2f} ms)" for name in LOCK_WAITS]
+        out.append(f"lock waits per frame, all threads ({span}): " + "; ".join(waits))
+    if has("refresh_asked_mb", "copy_mb"):
+        out.append(
+            f"refresh asked for per frame ({span}): {means['refresh_asked_mb']:.1f} MB, copied {means['copy_mb']:.1f} MB"
+        )
+    if not out:
+        out.append(
+            "kernel objects, heap calls, lock waits, refresh asked for: not in this framelog (a build before these columns)"
+        )
+    return out
+
+
 def per_frame(log_path, skip_s=10.0, seconds=60.0):
     """Lines on the per-second log beside a run's log (play.sh names it RUN.framelog.csv):
-    Wine's calls and the waits, per frame, over the span playtest.sh compares."""
+    Wine's calls, what is counted beside them and the waits, per frame, over the span
+    playtest.sh compares."""
     beside = log_path[: -len(".log")] + ".framelog.csv" if log_path.endswith(".log") else None
     if not beside or not os.path.exists(beside):
         return ["per frame: no framelog beside the log (FRAMES=1 writes it)"]
@@ -347,9 +390,9 @@ def per_frame(log_path, skip_s=10.0, seconds=60.0):
             n, ms = means.get(f"{name}_n"), means.get(f"{name}_ms")
             if n is None or ms is None:
                 continue
-            each = f", {ms / n * 1000:.0f} us each" if n > 0 else ""
-            parts.append(f"{name} {n:.0f} ({ms:.1f} ms{each})")
+            parts.append(timed(name, n, ms))
         out.append(f"Wine calls per frame ({span}): " + "; ".join(parts))
+        out.extend(counted_beside(means, span))
     else:
         out.append(f"Wine calls per frame ({span}): not counted (VICTORY_WINE_COUNT=1, which FRAMES=1 sets)")
     waits = [f"{c[: -len('_ms')]} {means[c]:.1f}" for c in WAIT_COLUMNS if c in means]

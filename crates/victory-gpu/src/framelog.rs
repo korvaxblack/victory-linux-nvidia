@@ -10,10 +10,15 @@
 //!   measured per frame over the window (the submitting thread's split, the
 //!   card's clock, copies, draws), the process's memory and the card's,
 //!   the kernel calls on memory (`crate::wincount`,
-//!   `VICTORY_WINE_COUNT=1`; zeros without it), and the card's memory by
+//!   `VICTORY_WINE_COUNT=1`; zeros without it), the card's memory by
 //!   what the texture queue weighs (texture blocks, card copies, targets,
-//!   texture copies). The log's lines give these numbers once every five seconds and
-//!   only in words; this has every window, in columns ([`COLUMNS`]).
+//!   texture copies), and what `VICTORY_WINE_COUNT=1` counts beside the
+//!   calls on memory ([`Counted`]: kernel objects, the allocator's calls,
+//!   waits for the write trackers' locks, refreshes asked for). The log's
+//!   lines give these numbers once every five seconds and
+//!   only in words; this has every window, in columns ([`COLUMNS`]). A new
+//!   column goes at the end, so a reader of an older file's columns reads a
+//!   newer one too.
 //!
 //! Off without the variables: a present costs one load of a `OnceLock`.
 //! On, a line is formatted into a buffer and the buffer goes to the writing
@@ -182,6 +187,28 @@ impl Spread {
     }
 }
 
+/// What `VICTORY_WINE_COUNT=1` counts beside the kernel calls on memory,
+/// over a window (`crate::wincount::take_counted`; zeros without it).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Counted {
+    /// `SetEvent` and `ReleaseSemaphore`: calls and their milliseconds.
+    pub(crate) wake: (u64, f64),
+    /// `ResetEvent`: calls and their milliseconds.
+    pub(crate) reset: (u64, f64),
+    /// The `WaitFor…` calls (not timed: a wait's time is the wait's).
+    pub(crate) waits: u64,
+    /// Calls of the process's allocator: allocations (a reallocation is
+    /// one), releases.
+    pub(crate) heap: [u64; 2],
+    /// Waits for the write trackers' locks, and their milliseconds
+    /// (`crate::wincount::LOCKS`): the ranges held for an asking, the
+    /// journal to read it, the journal to note in it, the guards.
+    pub(crate) locks: [(u64, f64); 4],
+    /// Bytes the submissions' refreshes were asked to bring up to date
+    /// (`copy_mb` is what they then copied).
+    pub(crate) refresh_asked: u64,
+}
+
 /// What the frame meter measured over one window. Times are ms and sizes
 /// MB per frame unless the name says otherwise.
 #[derive(Clone, Debug, Default)]
@@ -226,11 +253,14 @@ pub(crate) struct Window {
     /// render targets, and the texture copies' own bytes (zeros without the
     /// system's numbers).
     pub(crate) vram_terms: [u64; 4],
+    /// Counted beside the kernel calls on memory, over the window.
+    pub(crate) counted: Counted,
 }
 
 /// The columns of `VICTORY_FRAMELOG`, in order. `at_s` is the end of the
-/// window, in seconds since the log's first window began.
-pub(crate) const COLUMNS: [&str; 63] = [
+/// window, in seconds since the log's first window began. New ones are
+/// added at the end only ([`RELEASED`] in the tests).
+pub(crate) const COLUMNS: [&str; 79] = [
     "at_s",
     "frames",
     "fps",
@@ -294,6 +324,26 @@ pub(crate) const COLUMNS: [&str; 63] = [
     "vram_card_copies_mb",
     "vram_targets_mb",
     "vram_textures_mb",
+    // Kernel objects (`Counted`): calls a frame and, where timed, their ms.
+    "sync_wake_n",
+    "sync_wake_ms",
+    "sync_reset_n",
+    "sync_reset_ms",
+    "sync_wait_n",
+    // The process's allocator: calls a frame.
+    "heap_alloc_n",
+    "heap_free_n",
+    // Waits for the write trackers' locks: waits a frame and their ms, all threads.
+    "ranges_wait_n",
+    "ranges_wait_ms",
+    "journal_read_wait_n",
+    "journal_read_wait_ms",
+    "journal_note_wait_n",
+    "journal_note_wait_ms",
+    "guards_wait_n",
+    "guards_wait_ms",
+    // What the refreshes were asked to bring up to date (`copy_mb`: what they copied).
+    "refresh_asked_mb",
 ];
 
 impl Window {
@@ -310,6 +360,8 @@ impl Window {
         let w = &self.wine;
         let n = |g: usize| w[g].0 as f64 / frames;
         let ms = |g: usize| w[g].1 / frames;
+        let c = &self.counted;
+        let per = |count: u64| count as f64 / frames;
         [
             at_s,
             f64::from(self.frames),
@@ -374,6 +426,23 @@ impl Window {
             self.vram_terms[1] as f64,
             self.vram_terms[2] as f64,
             self.vram_terms[3] as f64,
+            per(c.wake.0),
+            c.wake.1 / frames,
+            per(c.reset.0),
+            c.reset.1 / frames,
+            per(c.waits),
+            per(c.heap[0]),
+            per(c.heap[1]),
+            per(c.locks[0].0),
+            c.locks[0].1 / frames,
+            per(c.locks[1].0),
+            c.locks[1].1 / frames,
+            per(c.locks[2].0),
+            c.locks[2].1 / frames,
+            per(c.locks[3].0),
+            c.locks[3].1 / frames,
+            // As `copy_mb`: millions of bytes.
+            c.refresh_asked as f64 / 1e6 / frames,
         ]
     }
 
@@ -544,6 +613,14 @@ mod tests {
             pipelines_making: 4,
             wine: [(5000, 25.0), (100, 1.0), (50, 5.0), (10, 0.5), (0, 0.0), (250, 2.5)],
             vram_terms: [700, 1200, 2048, 6000],
+            counted: Counted {
+                wake: (21_000, 105.0),
+                reset: (150, 0.5),
+                waits: 40_000,
+                heap: [2_600_000, 2_595_000],
+                locks: [(1_000, 200.0), (150, 5.0), (50, 2.5), (22_500, 2_900.0)],
+                refresh_asked: 196_750_000_000,
+            },
             ..Window::default()
         };
         let mut line = String::new();
@@ -569,6 +646,56 @@ mod tests {
             (get("vram_blocks_free_mb"), get("vram_card_copies_mb"), get("vram_targets_mb"), get("vram_textures_mb")),
             ("700", "1200", "2048", "6000")
         );
+        // Counted beside the calls on memory: per frame too.
+        assert_eq!((get("sync_wake_n"), get("sync_wake_ms"), get("sync_reset_n"), get("sync_reset_ms")), ("420", "2.100", "3", "0.010"));
+        assert_eq!((get("sync_wait_n"), get("heap_alloc_n"), get("heap_free_n")), ("800", "52000", "51900"));
+        assert_eq!((get("ranges_wait_n"), get("ranges_wait_ms")), ("20", "4"));
+        assert_eq!((get("journal_read_wait_n"), get("journal_read_wait_ms")), ("3", "0.100"));
+        assert_eq!((get("journal_note_wait_n"), get("journal_note_wait_ms")), ("1", "0.050"));
+        assert_eq!((get("guards_wait_n"), get("guards_wait_ms")), ("450", "58"));
+        // 196,750 MB over 50 frames (`copy_mb`'s megabytes: millions of bytes).
+        assert_eq!(get("refresh_asked_mb"), "3935");
+    }
+
+    /// The header as builds before these columns wrote it: a reader of
+    /// such a file's columns, by place or by name, reads a newer file too.
+    const RELEASED: &str = "at_s,frames,fps,frame_ms,median_ms,p95_ms,p99_ms,longest_ms,over_50ms,over_100ms,preparing_ms,\
+        gpu_wait_ms,copy_ms,copy_mb,texture_ms,texture_mb,back_ms,back_mb,submit_ms,ask_ms,ask_finding_ms,under_flights_ms,\
+        steps_ms,refresh_ms,copies_fills_ms,snapshots_ms,card_copies_ms,send_ms,lock_wait_ms,plan_ms,flights_wait_ms,heaps_ms,\
+        after_send_ms,card_idle_ms,card_idle_behind_ms,card_stood_ms,card_busy_pct,draws,dropped,indirect,left_out,\
+        pipelines_making,ram_resident_mb,ram_commit_mb,vram_used_mb,vram_budget_mb,shared_used_mb,protect_n,protect_ms,query_n,\
+        query_ms,watch_n,watch_ms,map_n,map_ms,alloc_n,alloc_ms,faults_n,faults_ms,vram_blocks_free_mb,vram_card_copies_mb,\
+        vram_targets_mb,vram_textures_mb";
+
+    #[test]
+    fn new_columns_come_after_the_released_ones() {
+        let header = windows_header();
+        assert_eq!(RELEASED.split(',').count(), 63);
+        let new = header.strip_prefix(RELEASED).expect("the released columns first, as they were");
+        assert_eq!(
+            new,
+            ",sync_wake_n,sync_wake_ms,sync_reset_n,sync_reset_ms,sync_wait_n,heap_alloc_n,heap_free_n,ranges_wait_n,\
+             ranges_wait_ms,journal_read_wait_n,journal_read_wait_ms,journal_note_wait_n,journal_note_wait_ms,guards_wait_n,\
+             guards_wait_ms,refresh_asked_mb"
+        );
+        // The values of a window keep their places too: a window with only the old numbers set.
+        let w = Window { frames: 10, secs: 1.0, vram_terms: [1, 2, 3, 4], ..Window::default() };
+        let mut line = String::new();
+        w.line(1.0, &mut line);
+        let values: Vec<&str> = line.split(',').collect();
+        assert_eq!(values[59..63], ["1", "2", "3", "4"]);
+        assert!(values[63..].iter().all(|v| *v == "0"), "{line}");
+    }
+
+    /// The lock columns are named as the counts are (`crate::wincount::LOCKS`), in their order.
+    #[cfg(windows)]
+    #[test]
+    fn the_lock_columns_are_the_counted_locks() {
+        let at = COLUMNS.iter().position(|c| *c == "ranges_wait_n").unwrap();
+        for (i, lock) in crate::wincount::LOCKS.iter().enumerate() {
+            assert_eq!(COLUMNS[at + 2 * i], format!("{lock}_wait_n"));
+            assert_eq!(COLUMNS[at + 2 * i + 1], format!("{lock}_wait_ms"));
+        }
     }
 
     #[test]

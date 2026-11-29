@@ -266,7 +266,8 @@ fn system_free(_: *mut u8) {}
 
 /// The process's allocator in builds without the counting one
 /// (`crate::copystat`, diagnostics builds): the system's, with the big
-/// blocks asked for directly.
+/// blocks asked for directly. Its calls are counted for the frame log with
+/// `VICTORY_WINE_COUNT=1` (`crate::wincount`; a load each without it).
 #[cfg(not(feature = "diagnostics"))]
 struct Direct;
 
@@ -275,21 +276,29 @@ struct Direct;
 #[cfg(not(feature = "diagnostics"))]
 unsafe impl GlobalAlloc for Direct {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        #[cfg(windows)]
+        crate::wincount::heap_alloc();
         // SAFETY: the caller's contract, passed on.
         unsafe { Mode::current().alloc(layout, false) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        #[cfg(windows)]
+        crate::wincount::heap_alloc();
         // SAFETY: the caller's contract, passed on.
         unsafe { Mode::current().alloc(layout, true) }
     }
 
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        #[cfg(windows)]
+        crate::wincount::heap_free();
         // SAFETY: the caller's contract, passed on (the mode is decided once).
         unsafe { Mode::current().dealloc(at, layout) }
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        #[cfg(windows)]
+        crate::wincount::heap_alloc();
         // SAFETY: the caller's contract, passed on (the mode is decided once).
         unsafe { Mode::current().realloc(at, layout, size) }
     }
