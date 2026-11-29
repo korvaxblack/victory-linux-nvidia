@@ -198,21 +198,27 @@ fn tallies(f: impl FnOnce(&mut [Option<Tally>; 2])) {
 /// those once).
 pub(crate) fn tallied(compute: bool, answer: &Result<HRESULT, Refusal>) -> bool {
     let mut first = false;
-    tallies(|t| {
-        for (i, t) in t.iter_mut().enumerate() {
-            let t = t.get_or_insert_with(Tally::default);
-            match answer {
-                Ok(_) => t.made[usize::from(compute)] += 1,
-                Err(why) => match t.refused.iter_mut().find(|r| r.0 == *why) {
-                    Some(r) => r.1 += 1,
-                    None => {
-                        t.refused.push((why, 1));
-                        first |= i == 1;
-                    }
-                },
-            }
+    tallies(|t| first = tally_into(t, compute, answer));
+    first
+}
+
+/// [`tallied`] into `tallies` (the window, then the totals): whether the
+/// refusal is the first of its reason since the start.
+fn tally_into(tallies: &mut [Option<Tally>; 2], compute: bool, answer: &Result<HRESULT, Refusal>) -> bool {
+    let mut first = false;
+    for (i, t) in tallies.iter_mut().enumerate() {
+        let t = t.get_or_insert_with(Tally::default);
+        match answer {
+            Ok(_) => t.made[usize::from(compute)] += 1,
+            Err(why) => match t.refused.iter_mut().find(|r| r.0 == *why) {
+                Some(r) => r.1 += 1,
+                None => {
+                    t.refused.push((why, 1));
+                    first |= i == 1;
+                }
+            },
         }
-    });
+    }
     first
 }
 
@@ -1554,6 +1560,47 @@ mod tests {
             line_text(&quiet, ([1, 0], 0, 0)),
             "pipelines from pieces: 1 graphics and 0 compute made, 0 refused; since the start 1 + 0 made, 0 refused, 0 with dropped draws"
         );
+    }
+
+    /// Made pipelines count by kind, refusals by reason, in the window and
+    /// in the totals; a reason's first refusal since the start is said once,
+    /// even in a window that starts after it (PR #30).
+    #[test]
+    fn what_is_made_and_refused_is_tallied_by_kind_and_reason() {
+        let mut t: [Option<Tally>; 2] = [None, None];
+        let made = Ok(S_OK);
+        assert!(!tally_into(&mut t, false, &made));
+        assert!(!tally_into(&mut t, false, &made));
+        assert!(!tally_into(&mut t, true, &made));
+        assert!(tally_into(&mut t, false, &Err("a stage that does not translate")), "the first of its reason");
+        assert!(!tally_into(&mut t, true, &Err("a stage that does not translate")), "said once");
+        assert!(tally_into(&mut t, false, &Err("another reason")));
+        for window_or_total in &t {
+            let w = window_or_total.as_ref().expect("tallied");
+            assert_eq!(w.made, [2, 1]);
+            assert_eq!(w.refused, [("a stage that does not translate", 2), ("another reason", 1)]);
+            assert_eq!(w.refusals(), 3);
+        }
+        // The frame line takes the window; the totals go on.
+        let window = t[0].take().expect("a window");
+        assert_eq!(window.refusals(), 3);
+        assert!(!tally_into(&mut t, false, &Err("another reason")), "known since the start");
+        assert_eq!(t[0].as_ref().map(|w| (w.made, w.refusals())), Some(([0, 0], 1)));
+        assert_eq!(t[1].as_ref().map(|w| (w.made, w.refusals())), Some(([2, 1], 4)));
+    }
+
+    /// The line names the four reasons most refused, the most first and equal
+    /// counts by name.
+    #[test]
+    fn the_counter_line_names_the_four_reasons_most_refused() {
+        let window = Tally {
+            made: [0, 0],
+            refused: vec![("e", 1), ("b", 3), ("d", 2), ("a", 3), ("c", 9)],
+            unbuilt: 0,
+        };
+        let line = line_text(&window, ([0, 0], 18, 0));
+        assert!(line.contains("0 compute made, 18 refused (most: 9 c; 3 a; 3 b; 2 d);"), "{line}");
+        assert!(!line.contains("1 e"), "{line}");
     }
 
     /// Graphics alone unless compute is asked for; anything not understood

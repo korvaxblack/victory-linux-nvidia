@@ -10506,7 +10506,7 @@ impl Meter {
                     vram: vram.unwrap_or_default(),
                     wine,
                     counted,
-                    vram_terms: crate::resource::room_terms(vram).map_or([0; 4], |t| [t[2], t[3], t[4], t[7]]),
+                    vram_terms: crate::resource::framelog_vram_terms(crate::resource::room_terms(vram)),
                 },
             );
         }
@@ -12980,6 +12980,58 @@ mod refresh_tests {
             // A longer range was never taken whole.
             assert!(!copy.nothing_new(region, 6 * PAGE));
         }
+    }
+
+    /// Of title memory only the GPU uses (`VICTORY_GPU_ONLY=1`, PR #15) the
+    /// host copy is all there is: a refresh brings nothing up and asks
+    /// nothing, nothing goes back, and a copy at its place does not reach it.
+    /// Beside it a copy of other memory refreshes as ever. A copy made before
+    /// its memory was known to be the GPU's is not refreshed in it either.
+    #[test]
+    fn a_copy_of_memory_only_the_gpu_uses_is_not_brought_up_or_put_back() {
+        let len = 4 * PAGE;
+        let (region, other, late) = (title(len, false), title(len, false), title(len, false));
+        let late_copy = Shadow::unbacked(late as u64, memory(len), len as u64, false);
+        let gpu_only = crate::watch::gpu_only_for_test(region, len);
+        let data = memory(len);
+        let copy = Shadow::unbacked(region as u64, data, len as u64, false);
+        let plain_data = memory(len);
+        let plain = Shadow::unbacked(other as u64, plain_data, len as u64, false);
+        assert!(copy.gpu_only() && !plain.gpu_only() && !late_copy.gpu_only());
+        // SAFETY (all of the test's raw reads and writes): its own memory and copies.
+        let byte = |at: usize| unsafe { *(at as *const u8) };
+        unsafe {
+            std::ptr::write_bytes(region as *mut u8, 7, len);
+            std::ptr::write_bytes(other as *mut u8, 7, len);
+        }
+        // Brought up: other memory as ever; the GPU's not, and known without asking.
+        assert!(plain.update(other, len) > 0, "other memory is brought up as ever");
+        assert_eq!(byte(plain_data as usize), 7);
+        assert_eq!(copy.update(region, len), 0, "nothing brought up");
+        assert!(copy.nothing_new(region, len), "known without asking");
+        assert_eq!((byte(data as usize), byte(data as usize + len - 1)), (0, 0), "the copy keeps the GPU's bytes");
+        // Put back: of the GPU's memory nothing, whatever its copy holds. (Copying
+        // back other memory needs the card's lists, so it is not tried here.)
+        copy.writing(region, len);
+        unsafe { std::ptr::write_bytes(data, 5, 64) };
+        assert_eq!(copy.copy_back_with(region, len, None), 0, "nothing goes back");
+        assert_eq!(byte(region), 7, "title memory there is not written");
+        // A copy at its place does not reach it: of a copy in the card's memory,
+        // where it would land in the CPU's side.
+        let card_data = memory(len);
+        let card_copy = Shadow::unbacked(region as u64, card_data, len as u64, true);
+        assert!(card_copy.gpu_only());
+        card_copy.placed_copy(region + 128, &[9u8; 64]);
+        assert_eq!(byte(card_data as usize + 128), 0, "a copy at its place does not reach it");
+        // The copy is the GPU's as it was when made, also once the range is freed.
+        drop(gpu_only);
+        assert!(!crate::watch::gpu_only(region, region + len));
+        assert_eq!(copy.update(region, len), 0, "still not brought up");
+        // Known the GPU's after its copy was made: not brought up in it either.
+        let _late_gpu_only = crate::watch::gpu_only_for_test(late, len);
+        unsafe { std::ptr::write_bytes(late as *mut u8, 7, len) };
+        assert_eq!(late_copy.update(late, len), 0);
+        assert!(late_copy.nothing_new(late, len));
     }
 
     /// What a refresh is asked to bring up to date is counted for the frame

@@ -1339,13 +1339,38 @@ pub fn title_memory_gpu_only(at: usize, len: usize) {
     if !gpu_only_on() {
         return;
     }
-    // Whole blocks only: a block shared with other memory stays watched.
+    mark_gpu_only(at, len);
+}
+
+/// `[at, at + len)` is memory only the GPU uses from here on: whole blocks
+/// only, as a block shared with other memory stays watched.
+fn mark_gpu_only(at: usize, len: usize) {
     let (first, last) = (at.div_ceil(BLOCK), (at + len) / BLOCK);
     for block in first..last {
         GPU_ONLY.set(block);
     }
     GPU_ONLY_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((at, len));
     ANY_GPU_ONLY.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// For tests of the copies (`crate::host`'s, `crate::shadow`'s): `[at, at +
+/// len)` as [`title_memory_gpu_only`] makes it with `VICTORY_GPU_ONLY=1`,
+/// until the guard is dropped.
+#[cfg(test)]
+pub(crate) fn gpu_only_for_test(at: usize, len: usize) -> GpuOnlyForTest {
+    mark_gpu_only(at, len);
+    GpuOnlyForTest(at)
+}
+
+/// [`gpu_only_for_test`]'s range, freed when dropped.
+#[cfg(test)]
+pub(crate) struct GpuOnlyForTest(usize);
+
+#[cfg(test)]
+impl Drop for GpuOnlyForTest {
+    fn drop(&mut self) {
+        gpu_only_freed(self.0, 0);
+    }
 }
 
 /// Whether all of `[start, end)` is title memory only the GPU uses
