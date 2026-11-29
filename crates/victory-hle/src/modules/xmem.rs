@@ -2723,6 +2723,16 @@ fn one_placeholder_there(base: usize, len: usize) -> bool {
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(base as *const c_void, &mut info, size_of_val(&info)) };
+    // In a reservation that stands for placeholders (`wine_map`,
+    // `VICTORY_WINE_MAP=1`) any reserved range takes a mapping as it is: one
+    // piece of it, reserved from `base` for `len` bytes at least.
+    if let Some(piece) = wine_map::piece(base) {
+        return n != 0
+            && info.State == MEM_RESERVE
+            && info.BaseAddress as usize == base
+            && info.RegionSize >= len
+            && base + len <= piece.0 + piece.1;
+    }
     n != 0
         && info.State == MEM_RESERVE
         && info.AllocationBase as usize == base
@@ -3781,8 +3791,9 @@ mod tests {
         assert_eq!(XMemMapPhysicalPagesScatter([at(0), at(1)].as_ptr(), 2, [pages[0], 1].as_ptr()), 0);
         // All gone, also parts of a larger view.
         assert_eq!(XMemMapPhysicalPages(at(0), 4, std::ptr::null()), at(0));
-        // SAFETY: placeholders of ours, nothing mapped in them.
-        unsafe { VirtualFree(at(0), 4 * PAGE, MEM_RELEASE | 1 /* MEM_COALESCE_PLACEHOLDERS */) };
+        // As the title joins them (its import, which under Wine with
+        // VICTORY_WINE_MAP=1 joins the pieces of a plain reservation).
+        let _ = title_virtual_free(at(0), 4 * PAGE, MEM_RELEASE | 1 /* MEM_COALESCE_PLACEHOLDERS */);
         assert_eq!(XMemMapPhysicalPages(at(0), 4, pages.as_ptr()), at(0));
         assert!(map_aliases(&[(a as u64, 0, (2 * N * PAGE) as u64)]));
         assert!((0..2 * N).all(|k| query(at(k)).host.State == MEM_RESERVE));
@@ -3820,10 +3831,8 @@ mod tests {
             }
             // The title joins what it unmapped: the next view splits it anew.
             if round == 3 {
-                // SAFETY: placeholders of ours, nothing mapped in them.
-                unsafe {
-                    VirtualFree(a, 8 * PAGE, MEM_RELEASE | 1 /* MEM_COALESCE_PLACEHOLDERS */)
-                };
+                // As the title joins them (its import; see above).
+                let _ = title_virtual_free(a, 8 * PAGE, MEM_RELEASE | 1 /* MEM_COALESCE_PLACEHOLDERS */);
             }
         }
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
