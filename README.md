@@ -33,7 +33,7 @@ XWIN_ACCEPT_LICENSE=1 scripts/linux/build-xwin.sh --diag      # victory.exe, bui
 PROTON=<a GE-Proton folder> GAME_EXE=<your title's .exe> DLL_DIR=<vkd3d-proton master + dxgi + d3dcompiler_47> \
     scripts/linux/play.sh --series-s                          # --dry-run shows what it would do
 ```
-`play.sh` applies the launcher's 48 defaults from `apps/victory/src/play.rs`, the Wine and vkd3d-proton settings,
+`play.sh` applies the launcher's tuned defaults from `apps/victory/src/play.rs`, the Wine and vkd3d-proton settings,
 and NVIDIA's DXVK settings. It runs without network by default, and writes a log per run under
 `~/.local/share/victory-linux/logs`. Any variable you set yourself wins.
 
