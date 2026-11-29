@@ -37,6 +37,16 @@ PROTON=<a GE-Proton folder> GAME_EXE=<your title's .exe> DLL_DIR=<vkd3d-proton m
 and NVIDIA's DXVK settings. It runs without network by default, and writes a log per run under
 `~/.local/share/victory-linux/logs`. Any variable you set yourself wins.
 
+**Measuring a run.** `FRAMES=1` writes two CSVs beside the log: every present's time (`VICTORY_FRAMETIME`), and a line
+a second with the frame meter's numbers (`VICTORY_FRAMELOG`: frame-time spread, the submitting thread's split, write-watch
+asks, the card's clock, draws, RAM and VRAM). Read them with `scripts/bench/frames.py`:
+```bash
+scripts/bench/frames.py summary ~/.local/share/victory-linux/logs/play-<stamp>.frametime.csv     # median, p95/p99, 1% lows
+scripts/bench/frames.py compare --a <A runs .frametime.csv> --b <B runs .frametime.csv>          # A/B, with the runs' range
+scripts/bench/frames.py windows ~/.local/share/victory-linux/logs/play-<stamp>.framelog.csv      # per-column means, peaks
+```
+Both variables work on Windows too (any path). They cost one `OnceLock` load a present when unset.
+
 ## Licence
 GPL-3.0, inherited from the base (`LICENSE`). `crates/victory-formats/src/bcpack-tables.bin` holds texture-format
 constant tables, inherited from upstream. It is plain data, and the base documents it as its one asset-policy

@@ -69,6 +69,8 @@ jobs:
           cargo test --locked -p victory-pe -- --skip parses_own_test_binary --skip rva_to_file_offset --skip rejects_iat_outside_image
       - name: Linux scripts parse
         run: for f in scripts/linux/*.sh; do bash -n "$f"; done
+      - name: Benchmark scripts' tests
+        run: python3 -m unittest discover -s scripts/bench -v
       - uses: actions/upload-artifact@v4
         with:
           name: victory-diag-${{ github.sha }}
