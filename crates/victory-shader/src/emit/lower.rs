@@ -14861,6 +14861,29 @@ mod tests {
         assert!(!leaves(0), "the old seed: the test never holds");
     }
 
+    /// God489's case (ai2n-dev `366615a7`): `WaveActiveAnyTrue` choosing a
+    /// value, `s_and_b64` of a mask and EXEC then `s_cselect` on its SCC, in a
+    /// wave64 program. The select reads the console wave's answer, so it
+    /// counts as reading the mask whole and the program does not run as two
+    /// independent host waves of 32 (where one half would read 5 and the other
+    /// 7). This tree covers it through `scc_some`; this keeps it so.
+    #[test]
+    fn a_mask_operations_scc_read_as_a_number_is_the_console_waves() {
+        let words = [
+            0x7D84_00FF,
+            36,          // v_cmp_eq_u32 vcc, 36, v0
+            0x878C_7E6A, // s_and_b64 s[12:13], vcc, exec
+            0x8509_8785, // s_cselect_b32 s9, 5, 7
+            0x7E04_0209, // v_mov_b32 v2, s9
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 256).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let select = p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.name() == "s_cselect_b32").unwrap();
+        assert!(super::reads_mask_as_data(&st, select));
+    }
+
     fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let native = NativeProgram {
