@@ -14,6 +14,9 @@ pub struct KnownBuild {
     pub blake3: &'static str,
     /// Changes to its code made before it is mapped.
     pub patches: &'static [CodePatch],
+    /// Changes that disarm the title's stall watchdog (`WATCHDOG`): made
+    /// whatever the upscaler choice, unless `VICTORY_KEEP_WATCHDOG` is set.
+    pub watchdog: &'static [CodePatch],
 }
 
 /// A change to title code: at `rva`, the bytes `expect` (a short signature
@@ -29,6 +32,36 @@ pub struct CodePatch {
 
 /// `mov eax, 6; ret`: the upscaler a Series X uses.
 const UPSCALER_6: &[u8] = &[0xb8, 0x06, 0x00, 0x00, 0x00, 0xc3];
+
+/// The title's stall watchdog: its thread ends the process on purpose when
+/// the main thread has not advanced for about 30 one-second ticks, which a
+/// first start that waits on pipelines, or frames of seconds under Proton,
+/// can trip (Marvisak/VIctory#630). Two places do it: the handler it calls
+/// (`mov dword ptr [0], imm32`) and, when the handler returns or is unset, a
+/// fallback right after the call (`mov dword ptr [0], 0; int3`). The first
+/// patch jumps the loop over both; the second makes the handler harmless if
+/// something else calls it. From trustno1-coder/VIctory-NVIDIA afd84de1
+/// (dropped from that tree when it moved to the foxhound base; kept by
+/// victory-nvidia-megafork). On by default as in the collaborator's tree,
+/// which disarms the same watchdog at the thread's entry instead.
+const WATCHDOG: &[CodePatch] = &[
+    CodePatch {
+        name: "watchdog: skip the call and the fallback fault",
+        rva: 0x221_5c27,
+        // mov rax, [rip + disp32] (the handler pointer)
+        expect: &[0x48, 0x8b, 0x05, 0x1a, 0x07, 0xfa, 0x04],
+        // jmp +0x18 (to the loop's normal continuation), then NOPs
+        write: &[0xeb, 0x18, 0x90, 0x90, 0x90, 0x90, 0x90],
+    },
+    CodePatch {
+        name: "watchdog: the handler's deliberate fault",
+        rva: 0x23c_f683,
+        // mov dword ptr [0], imm32
+        expect: &[0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d],
+        // an eleven-byte NOP
+        write: &[0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    },
+];
 
 /// Builds we support.
 pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
@@ -60,6 +93,7 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             write: UPSCALER_6,
         },
     ],
+    watchdog: WATCHDOG,
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.
@@ -82,7 +116,7 @@ mod tests {
                 identify(&build.blake3.to_uppercase()).map(|b| b.label),
                 Some(build.label)
             );
-            for patch in build.patches {
+            for patch in build.patches.iter().chain(build.watchdog) {
                 assert!(!patch.write.is_empty(), "{}", patch.name);
                 assert_eq!(patch.expect.len(), patch.write.len(), "{}", patch.name);
             }
