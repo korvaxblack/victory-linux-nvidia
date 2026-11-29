@@ -176,9 +176,9 @@ Do **not** merge the megafork or RDNA4 branches with git. Port their commits as 
 | `VICTORY_CLAMP_SYNC` (switch) | RDNA4 `ad0846c0` | clean | narrower barriers; A/B on NVIDIA |
 | `VICTORY_JOIN_PARTS_DRAWS` (switch) | RDNA4 `25d81d06` | clean | |
 | PlayStation button prompts | RDNA4 `6fe9d73f`, `9c30b492` | Cargo.lock only | DualSense goal; first check whether the Xbox build contains PS glyphs (NV §10 Q6) |
-| Upstream shader fixes | Marvisak #2468, #2306, #2395, #2484, #2462, #2449, #2286, #2301 | hand-port each | NV §9 MAYBE; structurisers diverged |
+| Upstream shader fixes | Marvisak #2468, #2306, #2395, #2484, #2462, #2449, #2286, #2301 | hand-port each | NV §9 MAYBE; structurisers diverged. **Outcome:** #2301 and #2449 ported (phase 1c); #2395 ported (POPS seed); the #2306 bug is absent here (regression test added); #2468 and #2484 have no target here (no `dead_on_edge`; no shader-side dirty bitmap); #2462 superseded by NV `target_format`; #2286 not applicable |
 | `s_wqm_b32/b64` as value op, `v_cvt_pknorm_{i16,u16}_f16` | ai2n `2ccde7f6` | small rework | only if the shader census shows them refused |
-| f16 round-to-nearest-even and denormals; upstream #2493 | Marvisak `77053a0`, `f3578e38` | hand-port from upstream | NV still uses host rounding |
+| f16 round-to-nearest-even and denormals; upstream #2493 | Marvisak `77053a0`, `f3578e38` | hand-port from upstream | NV still uses host rounding. **Scheduled after phase 2:** 842 lines over 9 files; its discard half overlaps the s_wqm port; the rest (f16 RNE, denormal flush in min/max/select, med3, signed zeros, FMA probe) is accuracy, not speed |
 | Vice-Tay shader and Wine fixes | loop-latch canonicalisation `80583441` (conflicts only on the translator version; replaces RDNA4's `SINGLE_LATCH`); fused legacy multiply-add `8f40c451`; composer root signature in code; `#351`; upstream #2154 and #573; placeholder bitset `fcded4eb` (avoids about 13.7k `VirtualQuery`/frame under Wine; pick it or RDNA4 `fa54da36`, not both) | small | `Vice-Tay.md` §9 |
 | FidelityFX jitter-phase-count guard | Kemerd/RTX3090 Hinton `e0850f13` (`fidelityfx.rs` part only) | applies cleanly to NV | fixes a title divide-by-zero crash |
 | `CalculateLOD` coordinates on array textures | Kemerd/RTX3090 swarm `7526692f` | applies cleanly | fixes a DXIL validation failure (refused shaders) |

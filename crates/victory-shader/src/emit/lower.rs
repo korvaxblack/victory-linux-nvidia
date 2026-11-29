@@ -157,6 +157,14 @@ const ORDERED_PS_DONE: u16 = 7;
 const POPS_PACKER: u16 = 25;
 /// The operand `src_pops_exiting_wave_id`.
 const POPS_EXITING: u8 = 239;
+/// What a pixel wave's POPS input SGPR holds here ([`Lower::pops_collision`]): overlap
+/// (bit 31) and packer (bits 28-29) clear, wave id 1 (bits 16-25), collision id 0
+/// (bits 0-9). The title's wait loop tests `wave_id + !collision_id <u exiting +
+/// !collision_id`, `src_pops_exiting_wave_id` being 0: with both ids 0 the left side is
+/// 0xffff_ffff, the test never holds, and a lane that falls into the loop (EXEC clear at
+/// its `s_cbranch_vccnz`) spins to the loop limit. Ids that differ, as the hardware's
+/// always do, leave it at once. (Marvisak/VIctory #2395, `7ac1f54d`.)
+const POPS_SEED: u32 = 1 << 16;
 
 /// Whether pixel float colour outputs are held to the console's HDR range
 /// `[-65024, 65024]` (`VICTORY_HDR_CLAMP=0`: off). From aki-title/aki-runtime
@@ -3275,8 +3283,9 @@ impl<'a> Lower<'a> {
                     // paths only seem to allow it before any save: the lane of a VGPR
                     // nobody wrote, and VGPRs nobody set read as zero.
                     None if n >= crate::ir::PARKED => Val::I32(self.s.m.i32(0)),
-                    // No wave overlaps this one (see `ordered_section`).
-                    None if self.pops_collision(v) => Val::I32(self.s.m.i32(0)),
+                    // No wave overlaps this one (see `ordered_section`), and the
+                    // wait loop leaves at its first test ([`POPS_SEED`]).
+                    None if self.pops_collision(v) => Val::I32(self.s.m.i32(POPS_SEED)),
                     None => Val::Missing("a hardware SGPR input"),
                 },
                 Reg::Scc => Val::Missing("SCC on entry"),
@@ -14828,6 +14837,24 @@ mod tests {
     }
 
     /// Whether a synthetic compute program translates with these input registers.
+    /// [`POPS_SEED`] through the title's POPS wait arithmetic: no overlap, ids that
+    /// differ, and the wait test true at once, where a seed of 0 never ends it.
+    #[test]
+    fn the_pops_seed_leaves_the_wait_loop_at_once() {
+        let fields = |s: u32| (s >> 31, (s >> 28) & 3, (s >> 16) & 0x3FF, s & 0x3FF);
+        // The loop: s5 = wave + !collision; s0 = exiting + !collision; leave when s5 < s0.
+        let leaves = |s: u32| {
+            let (_, _, wave, collision) = fields(s);
+            let exiting = 0u32;
+            wave.wrapping_add(!collision) < exiting.wrapping_add(!collision)
+        };
+        let (overlap, packer, wave, collision) = fields(super::POPS_SEED);
+        assert_eq!((overlap, packer), (0, 0));
+        assert_ne!(wave, collision);
+        assert!(leaves(super::POPS_SEED));
+        assert!(!leaves(0), "the old seed: the test never holds");
+    }
+
     fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let native = NativeProgram {

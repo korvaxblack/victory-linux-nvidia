@@ -1628,6 +1628,44 @@ mod tests {
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
+    /// A pixel program's last loop that leaves through `s_andn2 X, X, exec`
+    /// and its SCC, to an end with no color output (`exp null done vm`)
+    /// that gives EXEC back the mask saved before the loop: the back edge is
+    /// taken by the lanes not done, not by every lane. Upstream took this
+    /// exit for a discard's and ran every lane to the loop limit, 203 ms a
+    /// draw on an RTX 5090 (Marvisak/VIctory #2306); this tree's structure
+    /// never did, and this keeps it so.
+    #[test]
+    fn a_loop_exit_to_a_null_export_is_taken_by_the_lanes_left() {
+        const EXP_NULL_DONE: [u32; 2] = [0xF800_1890, 0x0000_0000];
+        let mut words = vec![
+            0xBE89_037E, // s_mov_b32 s9, exec_lo
+            0xBE88_037E, // s_mov_b32 s8, exec_lo
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xBF82_0001, // s_branch -> body
+            0xBEFE_0308, // header: s_mov_b32 exec_lo, s8
+            0x4A02_0281, // body: v_add_nc_u32 v1, 1, v1
+            0x7DA2_0283, // v_cmpx_lt_u32 exec, 3, v1 (the lanes done)
+            0x8A08_7E08, // s_andn2_b32 s8, s8, exec_lo
+            0xBF85_FFFB, // s_cbranch_scc1 -> header
+            0xBEFE_0309, // s_mov_b32 exec_lo, s9
+        ];
+        words.extend(EXP_NULL_DONE);
+        words.push(S_ENDPGM);
+        let p = build(&words, false);
+        let s = structure(&p).unwrap();
+        let back = p
+            .blocks
+            .iter()
+            .position(|b| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_scc1"))
+            .unwrap();
+        let LaneExit::Branch { when, .. } = s.exits[back] else {
+            panic!("{:?}", s.exits)
+        };
+        assert_ne!(when, Bool::TRUE);
+        assert_ne!(when, Bool::FALSE);
+    }
+
     fn build(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         ir::build(&code, wave64, 256).unwrap()
