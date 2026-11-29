@@ -29,7 +29,7 @@ static CHOSEN: [core::sync::atomic::AtomicUsize; 2] =
 unsafe extern "system" {
     fn GetModuleHandleA(name: *const u8) -> *mut core::ffi::c_void;
     fn LoadLibraryA(name: *const u8) -> *mut core::ffi::c_void;
-    fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> usize;
+    fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *const core::ffi::c_void;
     fn GetEnvironmentVariableA(name: *const u8, buffer: *mut u8, size: u32) -> u32;
 }
 
@@ -44,7 +44,7 @@ fn choose(which: usize) -> usize {
     // names; the buffer holds 4 bytes.
     let runtime = unsafe {
         let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-        let wine = !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()) != 0;
+        let wine = !ntdll.is_null() && !GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_null();
         let mut value = [0u8; 4];
         let n = GetEnvironmentVariableA(c"VICTORY_OWN_MEMCPY".as_ptr().cast(), value.as_mut_ptr(), 4);
         let refused = n == 1 && value[0] == b'0';
@@ -55,7 +55,7 @@ fn choose(which: usize) -> usize {
             if module.is_null() {
                 module = LoadLibraryA(c"vcruntime140.dll".as_ptr().cast());
             }
-            if module.is_null() { 0 } else { GetProcAddress(module, name.as_ptr().cast()) }
+            if module.is_null() { 0 } else { GetProcAddress(module, name.as_ptr().cast()) as usize }
         }
     };
     let chosen = if runtime > 1 { runtime } else { 1 };

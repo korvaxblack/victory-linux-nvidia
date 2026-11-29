@@ -778,6 +778,7 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+pub(crate) use make::on_wine;
 #[cfg(windows)]
 pub(crate) mod samplers;
 
