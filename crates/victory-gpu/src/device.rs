@@ -386,28 +386,21 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     // before the switch existed.
     #[cfg(windows)]
     {
-        use std::sync::Mutex;
         if crate::pipeline::pieces::enabled() {
             let made = match SLOT {
                 0x218 => crate::pipeline::pieces::compute(desc, _iid, out),
                 _ => crate::pipeline::pieces::graphics(desc, _iid, out),
             };
+            // (counted for the frame line, `pieces::line`; each reason logged once)
+            let first = crate::pipeline::pieces::tallied(SLOT == 0x218, &made);
             match made {
                 Ok(answer) => return answer,
-                Err(why) => {
-                    // (a handful of reasons at most: each is a string of
-                    // the parsers', so the list stays short)
-                    static REFUSED: Mutex<Vec<&str>> = Mutex::new(Vec::new());
-                    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-                    if !refused.contains(&why) {
-                        refused.push(why);
-                        tracing::warn!(
-                            slot = format_args!("{:#x}", SLOT),
-                            calls,
-                            "a pipeline is not made from its pieces: {why} (logged once for this reason)"
-                        );
-                    }
-                }
+                Err(why) if first => tracing::warn!(
+                    slot = format_args!("{:#x}", SLOT),
+                    calls,
+                    "a pipeline is not made from its pieces: {why} (logged once for this reason; counted on the frame line)"
+                ),
+                Err(_) => {}
             }
         }
     }

@@ -169,6 +169,91 @@ pub(crate) fn is_pieces(container: &[u8]) -> bool {
         .is_ok_and(|c| c.part(victory_shader::FourCC::PIECES).is_some())
 }
 
+/// What became of the creation calls taken here: pipelines made (graphics,
+/// compute), refused by reason (the parsers' own strings, a few dozen at most),
+/// and pipelines from pieces whose draws were dropped and named
+/// (`pipeline::note_unbuilt`).
+#[derive(Default)]
+struct Tally {
+    made: [u64; 2],
+    refused: Vec<(Refusal, u64)>,
+    unbuilt: u64,
+}
+
+impl Tally {
+    fn refusals(&self) -> u64 {
+        self.refused.iter().map(|r| r.1).sum()
+    }
+}
+
+/// Since the last [`line`], and since the start.
+static TALLY: std::sync::Mutex<[Option<Tally>; 2]> = std::sync::Mutex::new([None, None]);
+
+fn tallies(f: impl FnOnce(&mut [Option<Tally>; 2])) {
+    f(&mut TALLY.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Notes the answer to a creation call of `compute` or graphics, made or
+/// refused; whether it is the first refusal for its reason (device.rs logs
+/// those once).
+pub(crate) fn tallied(compute: bool, answer: &Result<HRESULT, Refusal>) -> bool {
+    let mut first = false;
+    tallies(|t| {
+        for (i, t) in t.iter_mut().enumerate() {
+            let t = t.get_or_insert_with(Tally::default);
+            match answer {
+                Ok(_) => t.made[usize::from(compute)] += 1,
+                Err(why) => match t.refused.iter_mut().find(|r| r.0 == *why) {
+                    Some(r) => r.1 += 1,
+                    None => {
+                        t.refused.push((why, 1));
+                        first |= i == 1;
+                    }
+                },
+            }
+        }
+    });
+    first
+}
+
+/// A pipeline from pieces with dropped draws was named (`pipeline::note_unbuilt`).
+pub(crate) fn unbuilt_named() {
+    tallies(|t| t.iter_mut().for_each(|t| t.get_or_insert_with(Tally::default).unbuilt += 1));
+}
+
+/// With the frame line, while `VICTORY_PIPELINE_PIECES=1` and anything was asked
+/// since the last one: the pipelines made from pieces and refused, the reasons
+/// most refused, and the running totals. Nothing with the switch off.
+pub(crate) fn line() {
+    if !enabled() {
+        return;
+    }
+    let (window, total) = {
+        let mut t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(window) = t[0].take() else {
+            return;
+        };
+        let total = t[1].as_ref().map(|t| (t.made, t.refusals(), t.unbuilt));
+        (window, total.unwrap_or_default())
+    };
+    tracing::info!("{}", line_text(&window, total));
+}
+
+/// [`line`]'s words for `window` and the totals `(made, refused, unbuilt)`.
+fn line_text(window: &Tally, total: ([u64; 2], u64, u64)) -> String {
+    let mut reasons: Vec<&(Refusal, u64)> = window.refused.iter().collect();
+    reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let most: Vec<String> = reasons.iter().take(4).map(|(why, n)| format!("{n} {why}")).collect();
+    let [g, c] = window.made;
+    let ([tg, tc], tr, tu) = total;
+    format!(
+        "pipelines from pieces: {g} graphics and {c} compute made, {} refused{}{}; since the start {tg} + {tc} made, {tr} refused, {tu} with dropped draws",
+        window.refusals(),
+        if most.is_empty() { String::new() } else { format!(" (most: {})", most.join("; ")) },
+        if window.unbuilt > 0 { format!(", {} more with dropped draws", window.unbuilt) } else { String::new() },
+    )
+}
+
 /// The list of containers from pieces that did not translate, kept beside
 /// the library. A stage that does not translate leaves its pipeline with no
 /// host pipeline, and every draw of it is dropped; the title was told the
@@ -345,6 +430,14 @@ fn kind_refused(kind: &str) -> Result<(), Refusal> {
             tracing::warn!(?only, "VICTORY_PIPELINE_PIECES_ONLY is graphics, compute or all: graphics alone are made");
         }
         tracing::info!(graphics = made.0, compute = made.1, "pipelines made from pieces, by kind");
+        if made.1 {
+            // (what the port has not carried over to compute yet: notes/PIECES.md)
+            tracing::warn!(
+                "compute pipelines from pieces: the ray-tracing builder's all-or-none group, the dead \
+                 ray-tracing passes left out by name, the face programs' shared-memory exemption and the \
+                 reflections' wave form still go by the title's own containers, and miss pipelines from pieces"
+            );
+        }
         made
     });
     let made = if kind == "compute" { compute } else { graphics };
@@ -1436,6 +1529,26 @@ mod tests {
         let iid = super::super::PIPELINE_IIDS[0];
         assert!(compute(std::ptr::null(), &iid, &mut out).is_err());
         assert!(out.is_null());
+    }
+
+    /// The counter line: what was made and refused in the window, the reasons
+    /// most refused first, and the totals.
+    #[test]
+    fn the_counter_line_says_what_was_made_and_refused() {
+        let window = Tally {
+            made: [12, 0],
+            refused: vec![("a stage that does not translate", 2), ("a graphics packet with a value at +0xac", 5)],
+            unbuilt: 1,
+        };
+        assert_eq!(
+            line_text(&window, ([40, 0], 9, 3)),
+            "pipelines from pieces: 12 graphics and 0 compute made, 7 refused (most: 5 a graphics packet with a value at +0xac; 2 a stage that does not translate), 1 more with dropped draws; since the start 40 + 0 made, 9 refused, 3 with dropped draws"
+        );
+        let quiet = Tally { made: [1, 0], ..Tally::default() };
+        assert_eq!(
+            line_text(&quiet, ([1, 0], 0, 0)),
+            "pipelines from pieces: 1 graphics and 0 compute made, 0 refused; since the start 1 + 0 made, 0 refused, 0 with dropped draws"
+        );
     }
 
     /// Graphics alone unless compute is asked for; anything not understood
