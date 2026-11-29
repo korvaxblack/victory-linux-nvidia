@@ -20,11 +20,14 @@ per-fork notes. **The next runs to do are in `confirmations/008-claude-test-chec
 | Pipeline workers watched under Wine (no freeze when a build ends its thread) | on under Wine; `VICTORY_PIPELINE_WATCH=0` off | #16 | no |
 | Translator fixes (RTX3090 ops, POPS loop, wave64 `ds_bpermute` on 32-lane hosts, …) | always | #13, #14, #24 | CI only |
 | Textures read through tables get their larger levels | `VICTORY_TABLED_LEVELS=1` | #25 | no |
+| Upstream sync: trustno1/main, 140 commits (its new defaults kept: `VICTORY_CARD_AWAKE`, `VICTORY_AMBIENT_SPECULAR` off) | — | #27 | CI only |
+| Pipelines from pieces, graphics only (`notes/PIECES.md`) | `VICTORY_PIPELINE_PIECES=1` (+ `_REFUSE_UNTRANSLATED=1`) | #28, #29, #30 | no |
 
 - **Plans written before code:** `WINE-MAP-PORT-PLAN.md` (done through step 5), `WRITE-TRACKING-PLAN.md` (the kernel
-  half tested on Linux 6.18: works, every alias scanned, ~0.1 ms per 256 MiB). Being written: pipelines from pieces
-  (the biggest missing-draws fix) and RTX3090's submit package (its fast set took 11.8 → 21.9 fps median on
-  Windows).
+  half tested on Linux 6.18: works, every alias scanned, ~0.1 ms per 256 MiB). Pipelines from pieces: ported (`PIECES.md`). Written,
+  porting next: RTX3090's submit package (its fast set took 11.8 → 21.9 fps median, one table, on an RTX 5090 under
+  Windows; under Proton the same bundle took 3.7-6.2 s a frame on the collaborator's box, so each part is measured
+  alone).
 
 ## Decisions so far
 | Decision | State |
