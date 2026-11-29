@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs victory.exe under a Proton build on Linux, the way `victory play` runs it
-# on Windows: the same 48 tuned defaults, plus the Wine/vkd3d-proton/NVIDIA
+# on Windows: the same tuned defaults, plus the Wine/vkd3d-proton/NVIDIA
 # settings the Linux path needs.
 #
 # Usage:
