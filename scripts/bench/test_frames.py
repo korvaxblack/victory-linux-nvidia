@@ -220,5 +220,75 @@ class Report(unittest.TestCase):
         self.assertEqual(frames.launcher_defaults(os.path.join(self.dir.name, "none.rs")), {})
 
 
+
+FAKE_PLAY = r"""#!/usr/bin/env bash
+# play.sh as the test needs it: a log, frame times and a report under the run's name.
+set -eu
+logs="$VL_HOME/logs"
+mkdir -p "$logs"
+log="$logs/play-$PLAY_STAMP.log"
+{
+    echo "# 2026-11-29T08:00:00+00:00 victory-linux play.sh, abc1234 test build"
+    env | grep -E '^VICTORY_' | sort | sed 's/^/# /'
+} > "$log"
+ms=100
+[ -n "${VICTORY_MESH_LINK:-}" ] && ms=80
+{
+    echo "frame,at_us,frame_us"
+    at=0
+    for i in $(seq 1 1000); do at=$((at + ms * 1000)); echo "$i,$at,$((ms * 1000))"; done
+} > "$logs/play-$PLAY_STAMP.frametime.csv"
+python3 "$FRAMES_PY" report "$log" > "$logs/play-$PLAY_STAMP.report.txt"
+[ -z "${VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED:-}" ] || exit 3
+"""
+
+
+class Playtest(unittest.TestCase):
+    def test_the_runs_go_one_switch_each_and_end_in_one_file(self):
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        script = os.path.join(here, "..", "linux", "playtest.sh")
+        with tempfile.TemporaryDirectory() as d:
+            fake = write(d, "play.sh", FAKE_PLAY)
+            os.chmod(fake, 0o755)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("VICTORY_")}
+            env.update(PLAY_SH=fake, VL_HOME=d, FRAMES_PY=os.path.join(here, "frames.py"))
+            done = subprocess.run(
+                ["bash", script, "meshlink", "refusing"], env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            outs = [f for f in os.listdir(os.path.join(d, "logs")) if f.startswith("playtest-") and f.endswith(".txt")]
+            self.assertEqual(len(outs), 1)
+            with open(os.path.join(d, "logs", outs[0])) as f:
+                text = f.read()
+        self.assertIn("playtest ", text)
+        self.assertIn(": base meshlink refusing", text)
+        sections = text.split("\n== ")[1:]
+        self.assertEqual([s.split(" ", 1)[0] for s in sections], ["base", "meshlink", "refusing"])
+        base, mesh, refusing = sections
+        self.assertIn("VICTORY_ADVISOR_FIRST=0", base)
+        self.assertNotIn("VICTORY_MESH_LINK", base)
+        self.assertIn("VICTORY_MESH_LINK=1", mesh)
+        self.assertNotIn("VICTORY_PIPELINE_PIECES", mesh)
+        self.assertIn("VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1", refusing)
+        self.assertNotIn("VICTORY_MESH_LINK", refusing)
+        # A run that ended badly is said so, and the session goes on.
+        self.assertIn("refusing (VICTORY_PIPELINE_PIECES=1 VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1), exit 3", text)
+        # Each run against the baseline: 100 ms a frame there, 80 with the mesh link.
+        self.assertIn("frame times against the baseline", mesh)
+        self.assertIn("-20.0%", mesh)
+
+    def test_a_switch_set_already_stops_the_session(self):
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        script = os.path.join(here, "..", "linux", "playtest.sh")
+        env = dict(os.environ, VICTORY_MESH_LINK="1")
+        done = subprocess.run(["bash", script, "--dry-run"], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("VICTORY_MESH_LINK is set", done.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
