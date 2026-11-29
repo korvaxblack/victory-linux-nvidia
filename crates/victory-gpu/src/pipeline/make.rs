@@ -57,10 +57,10 @@ pub(crate) struct Pending {
     lost: AtomicBool,
 }
 
+/// Whether a compute shader of the pipeline carries `name`, a pipeline from
+/// pieces by the book's record of its program (`Shader::has_name`).
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
-    shaders
-        .iter()
-        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+    shaders.iter().any(|s| s.stage == "compute" && s.has_name(name))
 }
 
 /// Compute shader classes that only feed or walk ray-tracing structures and
@@ -186,6 +186,9 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
 /// `CS_DefragHeap_ComputeRelocations` (02384a60fda6f2d0), translatable for
 /// 32-lane hosts through host waves that meet by spinning, took 11.85 ms of
 /// the card a frame in the first gameplay area (timing run, 2026-11-26).
+/// The hashes are those of the title's own containers, and a pipeline made
+/// from pieces (`VICTORY_PIPELINE_PIECES=1`) is left out when the title's
+/// container of the same program is named (`Shader::is`).
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
@@ -215,11 +218,11 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     *ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "0"))
         && victory_shader::emit::host_settings()[0] == 32
-        && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
+        && shaders.iter().any(|s| WATER_LIGHT.iter().any(|h| s.is(h)))
 }
 
 fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().iter().any(|h| s.is(h))) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }
     if water_light_left_out(shaders) {
@@ -256,6 +259,19 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
     None
 }
 
+/// The programs of the first scene's producers, by the hashes of the title's
+/// own containers (`Shader::is` also matches them when made from pieces); the
+/// heads' blend-shape map among them ([`scene_input`]).
+const SCENE_INPUT: [&str; 7] = [
+    "970c4fbb3b017c0e",
+    "068c90badc86f1fd",
+    "e4a7e088c7780ce8",
+    "ebe4e53f031f5249",
+    "2cc4c197ee29e291",
+    "369cbe906ea72764",
+    HEAD_BLEND_SHAPE_MAP,
+];
+
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
 /// launch so cutscene lighting, tiling, and bakes never miss their first frame.
 ///
@@ -267,16 +283,10 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
 /// was ready 48 s before that bind there.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| {
-        matches!(
-            s.hash.as_str(),
-            "970c4fbb3b017c0e"
-                | "068c90badc86f1fd"
-                | "e4a7e088c7780ce8"
-                | "ebe4e53f031f5249"
-                | "2cc4c197ee29e291"
-                | "369cbe906ea72764"
-                | HEAD_BLEND_SHAPE_MAP
-        ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+        SCENE_INPUT
+            .iter()
+            .chain(crate::draw::BAKE_PIXEL_SHADERS.iter())
+            .any(|h| s.is(h))
     })
 }
 
@@ -376,7 +386,12 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
                 .shaders
                 .iter()
                 .filter(|s| matches!(s.translated.get(), Some(None)))
-                .map(|s| format!("{} {}", s.stage, s.hash))
+                // (a shader from pieces also names the title's containers of
+                // its program, the hashes the title's own runs report)
+                .map(|s| match s.stands_for() {
+                    [] => format!("{} {}", s.stage, s.hash),
+                    stock => format!("{} {} (for {})", s.stage, s.hash, stock.join(", ")),
+                })
                 .collect();
             Some(if failed.is_empty() {
                 format!("refused {:?}", p.shaders)
@@ -1184,6 +1199,10 @@ mod tests {
                 #[cfg(windows)]
                 ambient: None,
                 #[cfg(windows)]
+                program: None,
+                #[cfg(windows)]
+                stock: OnceLock::new(),
+                #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 masked: false,
@@ -1397,6 +1416,36 @@ mod tests {
         );
     }
 
+    /// The lists that name the title's own containers take a shader made from
+    /// pieces for the program it holds (`Shader::is`, here with the book's
+    /// answer given): the scene's inputs, the heads' blend-shape map among
+    /// them, and the bakes. One that stands for nothing listed is in none; its
+    /// own hash it still is.
+    #[cfg(windows)]
+    #[test]
+    fn the_hash_lists_take_a_shader_from_pieces_for_its_program() {
+        let from_pieces = |stands_for: &[&str]| {
+            Arc::new(Shader {
+                stage: "compute",
+                hash: "aaaaaaaaaaaaaaaa".to_owned(),
+                container: Vec::new(),
+                ambient: None,
+                program: Some([7; 16]),
+                stock: OnceLock::from(stands_for.iter().map(|h| (*h).to_owned()).collect::<Vec<_>>()),
+                translated: OnceLock::new(),
+                masked: false,
+                masked_twin: OnceLock::new(),
+            })
+        };
+        assert!(SCENE_INPUT.contains(&HEAD_BLEND_SHAPE_MAP));
+        assert!(scene_input(&[from_pieces(&[HEAD_BLEND_SHAPE_MAP])]));
+        assert!(scene_input(&[from_pieces(&["0000000000000000", SCENE_INPUT[0]])]));
+        assert!(scene_input(&[from_pieces(&[crate::draw::BAKE_PIXEL_SHADERS[0]])]));
+        assert!(!scene_input(&[from_pieces(&["0000000000000000"])]));
+        assert!(!scene_input(&[from_pieces(&[])]));
+        assert!(from_pieces(&[HEAD_BLEND_SHAPE_MAP]).is("aaaaaaaaaaaaaaaa"));
+    }
+
     #[test]
     fn dead_rt_policy_gates_pending_pipelines_by_stage_and_opt_in() {
         let shader = |stage: &'static str, name: &[u8]| {
@@ -1405,6 +1454,8 @@ mod tests {
                 hash: "1122334455667788".to_owned(),
                 container: name.to_vec(),
                 ambient: None,
+                program: None,
+                stock: OnceLock::new(),
                 translated: OnceLock::from(None),
                 masked: false,
                 masked_twin: OnceLock::new(),

@@ -375,7 +375,8 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
-    // `VICTORY_PIPELINE_PIECES=1` (read once, off by default): make the
+    // `VICTORY_PIPELINE_PIECES=1` (read once in `pipeline::pieces::enabled`,
+    // off by default): make the
     // pipeline from the loose pieces the description names
     // (`pipeline::pieces`): a compute pipeline for 0x218, a graphics
     // pipeline for 0x1c8. A description that is not understood well enough

@@ -47,7 +47,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 33] = [
+const KEYED: [&str; 34] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -81,6 +81,9 @@ const KEYED: [&str; 33] = [
     "VICTORY_HDR_CLAMP",
     "VICTORY_SAMPLED_MARKS",
     "VICTORY_DEFRAG",
+    // (where views a program from pieces takes from the resource heap are
+    // placed: `victory_shader::pieces::heap_views_on`)
+    "VICTORY_HEAP_VIEW",
 ];
 
 /// What identifies a translation beside its container: the translator
