@@ -38,6 +38,9 @@ pub mod dxgi;
 mod external;
 pub mod fence;
 pub mod frame;
+/// `VICTORY_FRAMETIME` and `VICTORY_FRAMELOG`: CSV logs for benchmarks (the meter in `host.rs` feeds them).
+#[cfg_attr(not(windows), allow(dead_code))]
+mod framelog;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]

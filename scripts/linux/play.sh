@@ -19,6 +19,10 @@
 #   PREFIX        Wine prefix (default $VL_HOME/prefix-<Proton version>)
 #   NET=1         allow network access (default: none, loopback only, via
 #                 `unshare -rn`; the title's crash reporter sends data out)
+#   FRAMES=1      benchmark logs beside the run's log: VICTORY_FRAMETIME (a line
+#                 a present) and VICTORY_FRAMELOG (a line a second), read by
+#                 scripts/bench/frames.py; a Unix path set in either variable
+#                 is handed to Wine as Z:\...
 #   Any VICTORY_*, VKD3D_*, DXVK_*, WINE* variable already set wins over the
 #   defaults below.
 #
@@ -32,7 +36,7 @@ DRY=0
 TITLE_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         --series-s) CONSOLE=series-s ;;
         --series-x) CONSOLE=series-x ;;
         --dry-run) DRY=1 ;;
@@ -68,6 +72,10 @@ VL_HOME="${VL_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/victory-linux}"
 PROTON_VERSION="$(awk '{print $2}' "$PROTON/version" 2>/dev/null || echo unknown)"
 PREFIX="${PREFIX:-$VL_HOME/prefix-$PROTON_VERSION}"
 LOG_DIR="$VL_HOME/logs"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+
+# A Unix path as Wine names it (Z: is / in a Proton prefix).
+winpath() { printf 'Z:%s' "$(realpath -m "$1" | sed 's|/|\\|g')"; }
 
 # Sets a variable only when the caller has not set it.
 default() { if [ -z "${!1+x}" ]; then export "$1=$2"; fi; }
@@ -95,8 +103,17 @@ default VKD3D_SHADER_CACHE_PATH "$VL_HOME/vkd3d-cache"
 default DXVK_ENABLE_NVAPI "1"
 default DXVK_CONFIG "dxgi.hideNvidiaGpu = False"
 
+# 4. Benchmark logs (FRAMES=1), and Wine's names for the paths of both.
+if [ "${FRAMES:-0}" = 1 ]; then
+    default VICTORY_FRAMETIME "$LOG_DIR/play-$STAMP.frametime.csv"
+    default VICTORY_FRAMELOG "$LOG_DIR/play-$STAMP.framelog.csv"
+fi
+for var in VICTORY_FRAMETIME VICTORY_FRAMELOG; do
+    case "${!var:-}" in /*) export "$var=$(winpath "${!var}")" ;; esac
+done
+
 export WINEPREFIX="$PREFIX/pfx"
-GAME_WIN="Z:$(realpath -m "$GAME_EXE" | sed 's|/|\\|g')"
+GAME_WIN="$(winpath "$GAME_EXE")"
 CMD=("$WINE" "$VICTORY_EXE" run "$GAME_WIN" --console "$CONSOLE" --execute)
 if [ ${#TITLE_ARGS[@]} -gt 0 ]; then CMD+=(-- "${TITLE_ARGS[@]}"); fi
 NETWORK="none (unshare -rn; NET=1 allows it)"
@@ -127,7 +144,7 @@ if [ -n "${DLL_DIR:-}" ]; then
 fi
 
 mkdir -p "$LOG_DIR" "$VKD3D_SHADER_CACHE_PATH"
-LOG="$LOG_DIR/play-$(date +%Y%m%d-%H%M%S).log"
+LOG="$LOG_DIR/play-$STAMP.log"
 echo "log      $LOG"
 echo "network  $NETWORK"
 {

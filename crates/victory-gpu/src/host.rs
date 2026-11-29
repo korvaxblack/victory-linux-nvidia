@@ -758,8 +758,8 @@ fn card_clock_watch(clock: &'static CardClock) {
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
+/// frame's time. The three numbers, for `VICTORY_FRAMELOG`.
+fn card_clock_line(frames: f64, ms: f64) -> [f64; 3] {
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -767,6 +767,7 @@ fn card_clock_line(frames: f64, ms: f64) {
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
+    [idle, behind, stood]
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -8773,14 +8774,15 @@ impl Split {
 /// The split of the submitting thread's work, per frame, for the frame-rate
 /// line, in every build: what its submissions spent where (the parts add up
 /// to the first number; refreshes and copies are inside the lists' steps),
-/// and its time after each sending.
-fn submit_split_line(frames: f64) {
+/// and its time after each sending. The split and the time after sending,
+/// for `VICTORY_FRAMELOG`.
+fn submit_split_line(frames: f64) -> ([f64; 16], f64) {
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
     if all + after <= 0.0 {
-        return;
+        return (ms, after);
     }
     tracing::info!(
         "preparing per frame, the submitting thread: {all:.1} ms in its submissions: {:.1} asking the write watch ({:.1} of them \
@@ -8827,6 +8829,7 @@ fn submit_split_line(frames: f64) {
              {again:.1} begun again after a wait for flights"
         );
     }
+    (ms, after)
 }
 
 /// More of the preparing, per frame, for the frame-rate line (diagnostics).
@@ -10203,25 +10206,24 @@ pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::at
 /// and 99th percentile and the longest interval between presents, and how
 /// many took over 50 and over 100 ms (a frame rate of 30 with every frame
 /// at 33 ms plays smoothly; one with frames of 20 and 80 ms stutters).
-fn frame_times_line(intervals: &mut Vec<f32>) {
-    if intervals.is_empty() {
-        return;
-    }
-    intervals.sort_unstable_by(f32::total_cmp);
-    let at = |q: f32| intervals[((intervals.len() - 1) as f32 * q).round() as usize];
-    let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
+/// The spread, for `VICTORY_FRAMELOG`.
+fn frame_times_line(intervals: &mut Vec<f32>) -> crate::framelog::Spread {
+    let Some(spread) = crate::framelog::Spread::of(intervals) else {
+        return crate::framelog::Spread::default();
+    };
     tracing::info!(
         target: "victory_gpu::frame_times",
         "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms",
         intervals.len(),
-        at(0.5),
-        at(0.95),
-        at(0.99),
-        intervals[intervals.len() - 1],
-        over(50.0),
-        over(100.0)
+        spread.median,
+        spread.p95,
+        spread.p99,
+        spread.longest,
+        spread.over_50,
+        spread.over_100
     );
     intervals.clear();
+    spread
 }
 
 struct Meter {
@@ -10272,13 +10274,15 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         let now = std::time::Instant::now();
+        crate::framelog::present(now);
         self.intervals.push((now - self.last).as_secs_f32() * 1000.0);
         self.last = now;
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
-        frame_times_line(&mut self.intervals);
+        let window_frames = self.frames;
+        let spread = frame_times_line(&mut self.intervals);
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
@@ -10314,12 +10318,40 @@ impl Meter {
         late_line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
-        card_clock_line(frames, ms);
+        let card_clock = card_clock_line(frames, ms);
         two_queues::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
-        submit_split_line(frames);
+        let (split, after_send_ms) = submit_split_line(frames);
+        if crate::framelog::windows_on() {
+            crate::framelog::window(
+                now,
+                &crate::framelog::Window {
+                    frames: window_frames,
+                    secs: elapsed.as_secs_f64(),
+                    spread,
+                    preparing_ms: cpu,
+                    gpu_wait_ms: gpu,
+                    copy_ms,
+                    copy_mb,
+                    texture_ms,
+                    texture_mb,
+                    back_ms,
+                    back_mb,
+                    split,
+                    after_send_ms,
+                    card: card_clock,
+                    draws,
+                    dropped,
+                    indirect,
+                    left_out,
+                    pipelines_making: crate::pipeline::making(),
+                    ram: panel::process_memory(),
+                    vram: host().and_then(|h| h.video_memory()).unwrap_or_default(),
+                },
+            );
+        }
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
