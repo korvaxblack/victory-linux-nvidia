@@ -52,6 +52,9 @@ pub(crate) struct Pending {
     /// The last title frame a draw asked for it and found it not made
     /// ([`newest`]).
     asked_frame: AtomicU64,
+    /// The worker that was making it ended in the middle ([`worker_ended`]):
+    /// it will never be made, and nothing waits for it.
+    lost: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -316,6 +319,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
+            lost: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -365,6 +369,7 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
     }
     match p.made.get() {
         Some(Some(_)) => None,
+        None if p.lost.load(Ordering::Relaxed) => Some(format!("lost, its making ended the worker {:?}", p.shaders)),
         None => Some("being made".into()),
         Some(None) => {
             let failed: Vec<String> = p
@@ -443,6 +448,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    if p.lost.load(Ordering::Relaxed) {
+        return None;
+    }
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
@@ -454,7 +462,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         if p.graphics.is_none() && compute_waits() {
             // Made here, or waited for while a worker makes it.
-            p.make();
+            make_or_wait(p);
         } else {
             wait(p, crate::frame::current());
         }
@@ -485,11 +493,33 @@ fn compute_waits() -> bool {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.lost.load(Ordering::Relaxed) {
         return false;
     }
-    p.make();
+    make_or_wait(p);
     p.made.get().is_some_and(|made| made.is_some())
+}
+
+/// Makes `p` on this thread if it is not made yet (waiting for a worker that
+/// is making it), or, with the workers watched ([`watched`]), waits for a
+/// worker to make it or to be lost making it.
+///
+/// Under Wine a making that runs the host out of stack ends the thread it is
+/// on, with no word (see [`watch`]): made here, that would be the title's
+/// thread or the submitting one; waited for here while a worker made it, the
+/// worker's end would leave `made` neither set nor free, and this thread
+/// waiting on it for good.
+fn make_or_wait(p: &Arc<Pending>) {
+    if !workers() || !watched() {
+        p.make();
+        return;
+    }
+    start(p, REQUESTED);
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
+        held = done.wait(held).unwrap_or_else(|e| e.into_inner());
+    }
 }
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
@@ -547,7 +577,7 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -766,47 +796,162 @@ fn workers() -> bool {
         );
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        let stack = worker_stack();
+        let mut started = Vec::new();
         for i in 0..workers + screens {
             let screens_only = i >= workers;
-            let spawned = std::thread::Builder::new()
-                .name(format!("victory-pipelines-{i}"))
-                .spawn(move || {
-                    // Below the title's own threads (loading, recording),
-                    // and the streaming one, which is below normal itself
-                    // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-                    if !screens_only {
-                        crate::cores::keep_off_the_frames_cores("victory-pipelines");
-                    }
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
-                    loop {
-                        let p = next(screens_only);
-                        p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
-                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
-                        }
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save_while_busy();
-                        }
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no pipeline worker");
-            } else {
-                running = true;
+            match spawn_worker(i, screens_only, stack) {
+                Ok(worker) => {
+                    started.push((i, screens_only, worker));
+                    running = true;
+                }
+                Err(e) => tracing::warn!(error = %e, "no pipeline worker"),
+            }
+        }
+        if on_wine() && std::env::var_os("VICTORY_PIPELINE_WATCH").is_none_or(|v| v != "0") {
+            // A wait covers at most 64 threads: a watcher for each 64 workers.
+            while !started.is_empty() {
+                let rest = started.split_off(started.len().min(64));
+                watch(std::mem::replace(&mut started, rest), stack);
             }
         }
         running
     })
+}
+
+/// The stack of a worker, if asked for (`VICTORY_PIPELINE_STACK_MB`; unset:
+/// the standard library's 2 MiB), for looking into workers whose stack runs
+/// out ([`watch`]). From anoyarou/VIctory-RDNA4-linux `17061a2c`, where the
+/// programs that ended their worker under Wine did so with 64 MiB and 1 GiB as
+/// with 2 MiB: no other size is the default.
+fn worker_stack() -> Option<usize> {
+    let megabytes = std::env::var("VICTORY_PIPELINE_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok())?;
+    tracing::info!(megabytes, "pipeline workers' stacks (VICTORY_PIPELINE_STACK_MB)");
+    Some(megabytes.clamp(1, 1024) << 20)
+}
+
+/// What each worker is making now, by its number ([`worker_ended`]).
+static NOW: Mutex<Vec<Option<Arc<Pending>>>> = Mutex::new(Vec::new());
+
+/// Whether a watcher of the workers runs ([`watch`]).
+static WATCHED: AtomicBool = AtomicBool::new(false);
+
+fn watched() -> bool {
+    WATCHED.load(Ordering::Relaxed)
+}
+
+/// Worker `i` notes what it makes ([`NOW`]).
+fn making(i: usize, p: Option<Arc<Pending>>) {
+    let mut now = NOW.lock().unwrap_or_else(|e| e.into_inner());
+    if now.len() <= i {
+        now.resize(i + 1, None);
+    }
+    now[i] = p;
+}
+
+/// Worker `i`: takes pipelines from the queue and makes them, for as long as
+/// the process runs.
+fn spawn_worker(i: usize, screens_only: bool, stack: Option<usize>) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let mut builder = std::thread::Builder::new().name(format!("victory-pipelines-{i}"));
+    if let Some(bytes) = stack {
+        builder = builder.stack_size(bytes);
+    }
+    builder.spawn(move || {
+        // Below the title's own threads (loading, recording),
+        // and the streaming one, which is below normal itself
+        // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
+        let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+        if !screens_only {
+            crate::cores::keep_off_the_frames_cores("victory-pipelines");
+        }
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+            let _ = SetThreadPriority(GetCurrentThread(), priority);
+        }
+        loop {
+            let p = next(screens_only);
+            making(i, Some(p.clone()));
+            p.make();
+            making(i, None);
+            if p.was_slow.load(Ordering::Relaxed) {
+                let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                queue.slow_now -= 1;
+                AVAILABLE.notify_all();
+            }
+            if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                drained();
+            } else {
+                super::library::save_while_busy();
+            }
+        }
+    })
+}
+
+/// Worker `i` ended: the pipeline it was making, if any, is given up
+/// ([`Pending::lost`]), the queue's counts let go of it and its waiters woken.
+fn worker_ended(i: usize) -> Option<Arc<Pending>> {
+    let p = NOW.lock().unwrap_or_else(|e| e.into_inner()).get_mut(i).and_then(Option::take)?;
+    p.lost.store(true, Ordering::Relaxed);
+    if p.was_slow.load(Ordering::Relaxed) {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.slow_now = queue.slow_now.saturating_sub(1);
+        AVAILABLE.notify_all();
+    }
+    let _ = WAITING.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+    let (lock, done) = &DONE;
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    done.notify_all();
+    Some(p)
+}
+
+/// Under Wine: watches `workers`, and when one ends, which only the host can
+/// have done, gives up the pipeline it was making ([`worker_ended`]) and
+/// starts another worker in its place (`VICTORY_PIPELINE_WATCH=0`: not
+/// watched, as before). From anoyarou/VIctory-RDNA4-linux `17061a2c`.
+///
+/// Wine ends a thread whose stack has run out with no word (unless its `err`
+/// channel is on: "virtual_setup_exception stack overflow"), where Windows
+/// ends the process. The host's `CreatePipelineState` is vkd3d-proton's
+/// there, which turns the shader into the host's form on the calling thread,
+/// and for six compute programs of the first scene (on RDNA4's tree) that ran
+/// out of any stack. The pipeline then stayed "being made" for good, every
+/// frame that used it waited its whole budget ([`wait`]: 250 of 271 ms a
+/// frame there, 287 -> 47.9 ms with this), and the workers were gone.
+fn watch(mut workers: Vec<(usize, bool, std::thread::JoinHandle<()>)>, stack: Option<usize>) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+    let watching = std::thread::Builder::new().name("victory-pipelines-watch".into()).spawn(move || {
+        while !workers.is_empty() {
+            let handles: Vec<HANDLE> = workers.iter().map(|w| HANDLE(w.2.as_raw_handle())).collect();
+            // SAFETY: the handles of threads we hold, which stay open while we do.
+            let ended = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+            let k = ended.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+            if k >= workers.len() {
+                tracing::warn!(?ended, "the pipeline workers are watched no more");
+                return;
+            }
+            let (i, screens_only, _gone) = workers.swap_remove(k);
+            match worker_ended(i) {
+                Some(p) => tracing::warn!(
+                    worker = i,
+                    shaders = ?p.shaders,
+                    "a host pipeline's making ended its worker (under Wine: the host ran out of stack?): the title goes without this pipeline"
+                ),
+                None => tracing::warn!(worker = i, "a pipeline worker ended with no pipeline in the making"),
+            }
+            match spawn_worker(i, screens_only, stack) {
+                Ok(worker) => workers.push((i, screens_only, worker)),
+                Err(e) => tracing::warn!(error = %e, worker = i, "no pipeline worker in its place"),
+            }
+        }
+    });
+    match watching {
+        Ok(_) => WATCHED.store(true, Ordering::Relaxed),
+        Err(e) => tracing::warn!(error = %e, "the pipeline workers are not watched"),
+    }
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
@@ -854,6 +999,51 @@ mod tests {
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+    }
+
+    /// A pipeline whose worker ended making it is not waited for: not by a
+    /// draw within the frame's budget, not by a first use.
+    #[test]
+    fn a_lost_pipeline_is_not_waited_for() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.lost.store(true, Ordering::Relaxed);
+        let started = Instant::now();
+        wait(&p, u64::MAX - 7);
+        assert!(started.elapsed() < Duration::from_millis(100), "{:?}", started.elapsed());
+        assert!(ready(&p).is_none());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "a lost pipeline is not queued again");
+        assert!(!now(&p));
+        assert!(p.made.get().is_none());
+    }
+
+    /// A worker that ends while making a pipeline: the pipeline is given up
+    /// and whoever waits for it, budget or none, is woken at once.
+    #[test]
+    fn an_ended_worker_gives_up_its_pipeline_and_wakes_its_waiters() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        // A worker number no real worker has.
+        let i = 4096;
+        making(i, Some(p.clone()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiting = p.clone();
+        let waiter = std::thread::spawn(move || {
+            // As `make_or_wait` waits, with no budget.
+            let (lock, done) = &DONE;
+            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while waiting.made.get().is_none() && !waiting.lost.load(Ordering::Relaxed) {
+                held = done.wait(held).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(held);
+            tx.send(()).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let given_up = worker_ended(i).expect("the pipeline it was making");
+        assert!(Arc::ptr_eq(&given_up, &p));
+        assert!(p.lost.load(Ordering::Relaxed));
+        rx.recv_timeout(Duration::from_secs(5)).expect("the waiter woke");
+        waiter.join().unwrap();
+        // Nothing in the making any more: a second end gives nothing up.
+        assert!(worker_ended(i).is_none());
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
