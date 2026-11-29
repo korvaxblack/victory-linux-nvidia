@@ -85,3 +85,5 @@ Thumbs.db
 /victory-settings.txt
 /victory-settings.*.txt
 __pycache__/
+# Test binaries for running under Wine (CI artifact, scripts/linux/wine-tests.sh)
+/wine-tests/

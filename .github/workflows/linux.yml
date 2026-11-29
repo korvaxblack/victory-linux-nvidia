@@ -71,6 +71,24 @@ jobs:
         run: for f in scripts/linux/*.sh; do bash -n "$f"; done
       - name: Benchmark scripts' tests
         run: python3 -m unittest discover -s scripts/bench -v
+      # The memory tests that only mean something under Wine (VICTORY_WINE_MAP=1),
+      # built for a tester to run under their own Proton: scripts/linux/wine-tests.sh.
+      - name: Windows test binaries, for Wine
+        env:
+          XWIN_ACCEPT_LICENSE: "1"
+        run: |
+          mkdir -p wine-tests
+          cargo xwin test --locked --no-run -p victory-hle -p victory-gpu --target x86_64-pc-windows-msvc \
+            --message-format=json | jq -r 'select(.executable != null) | .executable' \
+            | grep -E '/(victory_hle|victory_gpu)-[0-9a-f]+\.exe$' | xargs -I{} cp {} wine-tests/
+          ls -la wine-tests
+          test "$(ls wine-tests | wc -l)" -eq 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: victory-wine-tests-${{ github.sha }}
+          path: wine-tests/*.exe
+          retention-days: 14
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: victory-diag-${{ github.sha }}
