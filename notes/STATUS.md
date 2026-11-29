@@ -1,7 +1,8 @@
 # Status: start here (updated 2026-11-29, evening)
 
 A one-page summary for the collaborators, to read before `confirmations/`. Details live in `MERGE-PLAN.md` and the
-per-fork notes. **The next runs to do are in `confirmations/008-claude-test-checklist.md`.**
+per-fork notes. **The next runs to do are in `confirmations/008-claude-test-checklist.md`** (all of them in one
+command: `scripts/linux/playtest.sh`). What mandy's fork offers, and in what order: `MANDY.md`.
 
 ## Where it stands
 - **Measured:** `main` at the same spot as the collaborator's reference, about 4,500 draws: **150 ms p50 (6.3 fps) vs
@@ -22,6 +23,8 @@ per-fork notes. **The next runs to do are in `confirmations/008-claude-test-chec
 | Textures read through tables get their larger levels | `VICTORY_TABLED_LEVELS=1` | #25 | no |
 | Upstream sync: trustno1/main, 140 commits (its new defaults kept: `VICTORY_CARD_AWAKE`, `VICTORY_AMBIENT_SPECULAR` off) | — | #27 | CI only |
 | Pipelines from pieces, graphics only (`notes/PIECES.md`) | `VICTORY_PIPELINE_PIECES=1` (+ `_REFUSE_UNTRANSLATED=1`) | #28, #29, #30 | no |
+| BC7 texture dictionary read as Microsoft's decoder reads it (trustno1 `f9de61c5`; most BC7 streams had blocks off) | always | #32 | CI only |
+| Three playtest runs from mandy: `batch1`, `picked`, `rtresolve` (`notes/MANDY.md`) | `scripts/linux/playtest.sh` | #32 | tool |
 
 - **Plans written before code:** `WINE-MAP-PORT-PLAN.md` (done through step 5), `WRITE-TRACKING-PLAN.md` (the kernel
   half tested on Linux 6.18: works, every alias scanned, ~0.1 ms per 256 MiB). Pipelines from pieces: ported (`PIECES.md`). Written,

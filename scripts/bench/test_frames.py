@@ -289,6 +289,25 @@ class Playtest(unittest.TestCase):
         self.assertEqual(done.returncode, 2)
         self.assertIn("VICTORY_MESH_LINK is set", done.stderr)
 
+    def test_a_runs_switch_wins_over_the_launchers_own_value(self):
+        # VICTORY_INDIRECT_BATCH is one of the launcher's settings (2): the batch1 run's 1 goes
+        # through play.sh, which only fills in what is unset, and the baseline keeps the 2.
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        script = os.path.join(here, "..", "linux", "playtest.sh")
+        self.assertEqual(frames.launcher_defaults(
+            os.path.join(here, "..", "..", "apps", "victory", "src", "play.rs")).get("VICTORY_INDIRECT_BATCH"), "2")
+        with tempfile.TemporaryDirectory() as d:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("VICTORY_")}
+            env.update(VL_HOME=d, PROTON=os.path.join(d, "proton"), GAME_EXE=os.path.join(d, "game.exe"))
+            done = subprocess.run(["bash", script, "--dry-run", "batch1"], env=env, stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        base, batch1 = done.stdout.split("\n== run ")[1:]
+        self.assertIn("VICTORY_INDIRECT_BATCH=2", base)
+        self.assertIn("VICTORY_INDIRECT_BATCH=1", batch1)
+        self.assertNotIn("VICTORY_INDIRECT_BATCH=2", batch1)
+
 
 if __name__ == "__main__":
     unittest.main()

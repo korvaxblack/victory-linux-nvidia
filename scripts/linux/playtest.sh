@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the test checklist's runs one after another (confirmations 008 and 009): the
+# Runs the test checklist's runs one after another (confirmations 008, 009 and 011): the
 # baseline first, then one switch each against it, every run through play.sh with
 # FRAMES=1. What to send back goes into one file: each run's report
 # (scripts/bench/frames.py report) and its frame times against the baseline's.
@@ -34,6 +34,9 @@ meshstrict|VICTORY_MESH_OUTPUT_STRICT=1|yes|which dropped draws are oversized me
 gpucheck|VICTORY_GPU_ONLY=check|yes|whether title code writes the render-target pool (008 run 2)
 bigdirect|VICTORY_BIG_DIRECT=1|yes|big allocations outside the heap lock (008 run 6)
 dswake|VICTORY_DSTORAGE_WAKE=one|yes|one DirectStorage worker woken per command (008 run 6)
+batch1|VICTORY_INDIRECT_BATCH=1|yes|a dispatch ends a batch of clamped indirect arguments (the launcher sets 2, which keeps it open until the title waits): whether the sea surface still drops out for a frame, and what it costs (011)
+picked|VICTORY_PICKED_WRITES=1|yes|buffers shaders write through views they pick are declared: torn or flashing triangles (011)
+rtresolve|VICTORY_RT_RESOLVE=1|yes|ray-tracing resolve passes run, every ray a miss: magenta blocks and stepped bars in shade; its first run builds ~1,000 more pipelines, so its frame times are slow at first (011)
 gpuonly|VICTORY_GPU_ONLY=1|no|the render-target pool left to the card (008 run 3)
 winemap|VICTORY_GPU_ONLY=1 VICTORY_WINE_MAP=1|no|title pages mapped by the host (008 run 5)'
 
