@@ -186,7 +186,8 @@ fn a_select_by_a_number_in_a_program_made_from_pieces_has_console_lanes() {
 /// A lane-mask merge that starts from VCC as it was on entry: the edge that skips the write
 /// of VCC is taken only with no lanes left, so the merge ANDs it with an empty EXEC and VCC is
 /// never read for its value. VCC is not set at wave launch, so a program made from pieces
-/// reads it as zero there; a title's program is decided as it was.
+/// reads it as zero there. (In RTX3090 a title's program was refused here, "a hardware SGPR
+/// input"; this tree's translator takes it already, so both translate.)
 #[test]
 fn vcc_read_on_entry_past_an_empty_exec_reads_as_zero_in_a_program_made_from_pieces() {
     let mut native = native(&[
@@ -200,11 +201,11 @@ fn vcc_read_on_entry_past_an_empty_exec_reads_as_zero_in_a_program_made_from_pie
         0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
     ]);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let refused = lowered(&native, &p, &HashSet::new()).unwrap_err();
-    assert!(
-        matches!(refused, ShaderError::Unsupported { what: "a hardware SGPR input", .. }),
-        "{refused:?}"
-    );
+    let title = lowered(&native, &p, &HashSet::new()).expect("a title's program lowers here");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = title.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
     native.layout.push(RootParam {
         root: RootType::Other(crate::native::COMPUTE_PIECES),
         table_offset_dwords: 0,
