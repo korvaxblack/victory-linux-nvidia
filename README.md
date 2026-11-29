@@ -39,7 +39,9 @@ and NVIDIA's DXVK settings. It runs without network by default, and writes a log
 
 **Measuring a run.** `FRAMES=1` writes two CSVs beside the log: every present's time (`VICTORY_FRAMETIME`), and a line
 a second with the frame meter's numbers (`VICTORY_FRAMELOG`: frame-time spread, the submitting thread's split, write-watch
-asks, the card's clock, draws, RAM and VRAM). Read them with `scripts/bench/frames.py`:
+asks, the card's clock, draws, RAM and VRAM). It also turns on `VICTORY_WINE_COUNT=1`, which counts and times the kernel
+calls on memory that Wine makes expensive (protection changes, address-space queries, write-watch, views, reservations,
+access faults) into the same file. Read them with `scripts/bench/frames.py`:
 ```bash
 scripts/bench/frames.py summary ~/.local/share/victory-linux/logs/play-<stamp>.frametime.csv     # median, p95/p99, 1% lows
 scripts/bench/frames.py compare --a <A runs .frametime.csv> --b <B runs .frametime.csv>          # A/B, with the runs' range

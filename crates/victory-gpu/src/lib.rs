@@ -41,6 +41,9 @@ pub mod frame;
 /// `VICTORY_FRAMETIME` and `VICTORY_FRAMELOG`: CSV logs for benchmarks (the meter in `host.rs` feeds them).
 #[cfg_attr(not(windows), allow(dead_code))]
 mod framelog;
+/// `VICTORY_WINE_COUNT=1`: kernel calls on memory counted, in every build (for the frame log).
+#[cfg(windows)]
+pub mod wincount;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]

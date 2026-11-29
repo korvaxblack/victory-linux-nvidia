@@ -20,7 +20,8 @@
 #   NET=1         allow network access (default: none, loopback only, via
 #                 `unshare -rn`; the title's crash reporter sends data out)
 #   FRAMES=1      benchmark logs beside the run's log: VICTORY_FRAMETIME (a line
-#                 a present) and VICTORY_FRAMELOG (a line a second), read by
+#                 a present) and VICTORY_FRAMELOG (a line a second, with Wine's
+#                 memory calls counted: VICTORY_WINE_COUNT=1), read by
 #                 scripts/bench/frames.py; a Unix path set in either variable
 #                 is handed to Wine as Z:\...
 #   Any VICTORY_*, VKD3D_*, DXVK_*, WINE* variable already set wins over the
@@ -36,7 +37,7 @@ DRY=0
 TITLE_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        -h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         --series-s) CONSOLE=series-s ;;
         --series-x) CONSOLE=series-x ;;
         --dry-run) DRY=1 ;;
@@ -107,6 +108,7 @@ default DXVK_CONFIG "dxgi.hideNvidiaGpu = False"
 if [ "${FRAMES:-0}" = 1 ]; then
     default VICTORY_FRAMETIME "$LOG_DIR/play-$STAMP.frametime.csv"
     default VICTORY_FRAMELOG "$LOG_DIR/play-$STAMP.framelog.csv"
+    default VICTORY_WINE_COUNT "1"
 fi
 for var in VICTORY_FRAMETIME VICTORY_FRAMELOG; do
     case "${!var:-}" in /*) export "$var=$(winpath "${!var}")" ;; esac
