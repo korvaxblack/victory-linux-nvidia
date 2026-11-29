@@ -652,6 +652,9 @@ pub(crate) fn private_whole(at: usize, len: usize) -> bool {
         && info.Type == mem::MEM_PRIVATE
         && info.Protect == mem::PAGE_READWRITE
         && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at.saturating_add(len)
+        // (Under Wine with `VICTORY_WINE_MAP=1`, the title's pages, which the
+        // host calls private: views, never a heap of ours.)
+        && !crate::watch::in_view_space(at)
 }
 
 fn hr<T>(result: &windows::core::Result<T>) -> String {

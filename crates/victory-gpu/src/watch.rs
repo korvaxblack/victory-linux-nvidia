@@ -1205,6 +1205,55 @@ fn gpu_only_freed(at: usize, len: usize) {
     }
 }
 
+/// Reservations of the title's in which memory comes to be only as its
+/// physical pages shown there, and which the host does not call views: under
+/// Wine with `VICTORY_WINE_MAP=1` the runtime shows those pages with the host
+/// kernel's `mmap` in plain reservations (`victory-hle`'s `wine_map`), and a
+/// query says "private" of them. Start and end, in order; none on Windows and
+/// none without the switch. From anoyarou/VIctory-RDNA4-linux `94530f03`.
+static VIEW_SPACE: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+static VIEW_SPACE_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `spaces` (in order) with `[start, end)` cut out, and put back whole if
+/// `there`: what was known of the range goes, what lies beside it stays.
+fn spaces_with(spaces: &[(usize, usize)], start: usize, end: usize, there: bool) -> Vec<(usize, usize)> {
+    let mut now: Vec<(usize, usize)> = Vec::with_capacity(spaces.len() + 2);
+    for &(a, b) in spaces {
+        if a < start.min(b) {
+            now.push((a, start.min(b)));
+        }
+        if end.max(a) < b {
+            now.push((end.max(a), b));
+        }
+    }
+    if there && start < end {
+        now.push((start, end));
+    }
+    now.sort_unstable();
+    now
+}
+
+/// The runtime made (`there`) or gave up such a reservation, or part of one,
+/// at `[at, at + len)` ([`VIEW_SPACE`]).
+pub fn title_view_space(at: usize, len: usize, there: bool) {
+    let mut spaces = VIEW_SPACE.write().unwrap_or_else(|e| e.into_inner());
+    let now = spaces_with(&spaces, at, at.saturating_add(len), there);
+    *spaces = now;
+    VIEW_SPACE_ANY.store(!spaces.is_empty(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `at` lies in a reservation of [`VIEW_SPACE`]: what is committed
+/// there is a view of the title's pages, whatever the host calls it. One
+/// load of a flag while there is none.
+pub(crate) fn in_view_space(at: usize) -> bool {
+    if !VIEW_SPACE_ANY.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let spaces = VIEW_SPACE.read().unwrap_or_else(|e| e.into_inner());
+    let n = spaces.partition_point(|s| s.0 <= at);
+    n > 0 && at < spaces[n - 1].1
+}
+
 /// A bit per block of the address space, in pieces made when first needed
 /// and never let go.
 struct Bits([std::sync::atomic::AtomicPtr<BitsPiece>; Bits::PIECES]);
@@ -1711,6 +1760,11 @@ fn known_holes() -> bool {
 /// to be only by mapping a view (or an allocation) in its place, which an
 /// ordinary commit cannot do.
 fn placeholder(block: usize) -> bool {
+    // (Under Wine with `VICTORY_WINE_MAP=1`: a reservation of [`VIEW_SPACE`],
+    // which stands for one.)
+    if in_view_space(block * BLOCK) {
+        return true;
+    }
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -2523,7 +2577,9 @@ fn is_view(start: usize, end: usize) -> bool {
         if n == 0 {
             return false;
         }
-        if info.Type == MEM_MAPPED {
+        // (Under Wine with `VICTORY_WINE_MAP=1`, the title's pages in a
+        // reservation of [`VIEW_SPACE`], which the host calls private.)
+        if info.Type == MEM_MAPPED || (info.State == MEM_COMMIT && in_view_space(at)) {
             return true;
         }
         // Committed memory that is no view (the title's heaps, ours), or
@@ -3176,7 +3232,7 @@ fn readable_view(at: usize) -> bool {
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0
         && info.State == MEM_COMMIT
-        && info.Type == MEM_MAPPED
+        && (info.Type == MEM_MAPPED || in_view_space(at))
         && matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
 }
 
@@ -5334,6 +5390,115 @@ mod gpu_only_tests {
         }
         gpu_only_freed(at, 4 * BLOCK);
         assert!(!gpu_only_checked(at, 4 * BLOCK));
+    }
+}
+
+#[cfg(test)]
+mod view_space_tests {
+    use super::{
+        BLOCK, PAGE, VIEW_SPACE, guard, guards, in_view_space, is_view, placeholder, readable_view, spaces_with,
+        title_memory_remapped, title_memory_unmapping, title_view_space,
+    };
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    #[test]
+    fn spaces_are_cut_and_put_back() {
+        assert_eq!(spaces_with(&[], 10, 20, true), [(10, 20)]);
+        assert_eq!(spaces_with(&[(10, 20)], 12, 15, false), [(10, 12), (15, 20)]);
+        assert_eq!(spaces_with(&[(10, 12), (15, 20)], 11, 16, true), [(10, 11), (11, 16), (16, 20)]);
+        assert_eq!(spaces_with(&[(10, 20), (30, 40)], 0, 25, false), [(30, 40)]);
+        assert_eq!(spaces_with(&[(10, 20)], 0, 100, false), []);
+        assert_eq!(spaces_with(&[(10, 20)], 20, 30, false), [(10, 20)], "beside it stays");
+        assert_eq!(spaces_with(&[(10, 20)], 5, 5, true), [(10, 20)], "an empty range adds nothing");
+    }
+
+    /// A plain reservation of `blocks`, reserved as `XMemVirtualAlloc` reserves
+    /// the title's pools, released when dropped (and out of the view space).
+    struct Reservation(usize, usize);
+    impl Reservation {
+        fn new(blocks: usize) -> Reservation {
+            // SAFETY: a fresh reservation of our own.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), blocks * BLOCK, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+            assert_ne!(at, 0);
+            Reservation(at, blocks * BLOCK)
+        }
+        /// Commits block `b` read-write: what a page shown with `mmap` under
+        /// Wine is to a query (private, committed).
+        fn show(&self, b: usize) {
+            // SAFETY: inside our reservation.
+            let at = unsafe { VirtualAlloc((self.0 + b * BLOCK) as _, BLOCK, MEM_COMMIT, PAGE_READWRITE) } as usize;
+            assert_eq!(at, self.0 + b * BLOCK);
+        }
+        fn hide(&self, b: usize) {
+            // SAFETY: inside our reservation.
+            assert_ne!(unsafe { VirtualFree((self.0 + b * BLOCK) as _, BLOCK, MEM_DECOMMIT) }, 0);
+        }
+    }
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            title_memory_unmapping(self.0, self.1);
+            title_view_space(self.0, self.1, false);
+            // SAFETY: our reservation.
+            unsafe { VirtualFree(self.0 as _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// Private memory registered as view space answers as view memory to the
+    /// four looks that ask (and as before once it is not).
+    #[test]
+    fn private_memory_in_view_space_is_view_memory() {
+        let r = Reservation::new(2);
+        r.show(0);
+        let (shown, tail) = (r.0, r.0 + BLOCK);
+        let looks = || {
+            (
+                is_view(shown, shown + BLOCK),
+                readable_view(shown),
+                crate::inplace::private_whole(shown, BLOCK),
+                placeholder(tail / BLOCK),
+                in_view_space(shown),
+            )
+        };
+        assert_eq!(looks(), (false, false, true, false, false), "before");
+        title_view_space(r.0, r.1, true);
+        assert_eq!(looks(), (true, true, false, true, true), "in view space");
+        assert!(!in_view_space(r.0 + r.1), "the byte after it");
+        title_view_space(r.0, r.1, false);
+        assert_eq!(looks(), (false, false, true, false, false), "after");
+        assert!(VIEW_SPACE.read().unwrap().iter().all(|&(a, _)| a != r.0));
+    }
+
+    /// The gate of Belobug/VIctory-Belobug-AMD#478's revert (RDNA4 f9eae87d):
+    /// a block of view space shown after it was a hole, or hidden and shown
+    /// again, is a view coming back, reported once and then clean, never
+    /// foreign memory copied whole at every asking.
+    #[test]
+    fn a_block_shown_in_view_space_is_no_foreign_memory() {
+        let r = Reservation::new(3);
+        title_view_space(r.0, r.1, true);
+        let (p, end) = (r.0, r.0 + r.1);
+        let pages = |b: usize| ((p + b * BLOCK) / PAGE..(p + (b + 1) * BLOCK) / PAGE).collect::<Vec<_>>();
+        let foreign = |b: usize| guards().foreign.contains(&((p + b * BLOCK) / BLOCK));
+        r.show(0);
+        assert!(guard(p, end).is_some(), "view space is watched");
+        // A hole shown.
+        r.show(1);
+        title_memory_remapped(p + BLOCK, BLOCK);
+        let reported = guard(p, end).expect("watched");
+        assert!(pages(1).iter().all(|page| reported.contains(page)), "{reported:?}");
+        assert!(!foreign(1));
+        let again = guard(p, end).expect("watched");
+        assert!(pages(1).iter().all(|page| !again.contains(page)), "clean once reported: {again:?}");
+        // Hidden and shown again, between the runtime's word of each.
+        title_memory_unmapping(p, BLOCK);
+        r.hide(0);
+        r.show(0);
+        title_memory_remapped(p, BLOCK);
+        let reported = guard(p, end).expect("watched");
+        assert!(pages(0).iter().all(|page| reported.contains(page)), "{reported:?}");
+        assert!(!foreign(0) && !foreign(1));
     }
 }
 
