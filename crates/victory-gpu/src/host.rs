@@ -10471,6 +10471,7 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         let (split, after_send_ms) = submit_split_line(frames);
+        crate::heap::say();
         let wine = crate::wincount::take();
         let counted = crate::wincount::take_counted();
         if crate::wincount::on() {

@@ -417,19 +417,21 @@ fn big_blocks() -> String {
     if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 
-/// The system's allocator with every block counted in [`OWN`] (two atomic
+/// The process's heap (`crate::heap`: the system's, or mimalloc with
+/// `VICTORY_HEAP=mi`) with every block counted in [`OWN`] (two atomic
 /// additions per allocation and per release: diagnostics builds only). Its
 /// calls are counted for the frame log with `VICTORY_WINE_COUNT=1`
 /// (`crate::wincount`; a load each without it).
 struct Counting;
 
-// SAFETY: every call goes to the system's allocator unchanged; only
-// counters are kept beside it.
+// SAFETY: every call goes unchanged to the process's one heap, decided once
+// (`crate::heap::chosen`), so each block comes back to the heap that made
+// it; only counters are kept beside it.
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         crate::wincount::heap_alloc();
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc(layout) };
+        let at = unsafe { crate::heap::chosen().alloc(layout) };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -440,7 +442,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         crate::wincount::heap_alloc();
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let at = unsafe { crate::heap::chosen().alloc_zeroed(layout) };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -453,13 +455,13 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         own(layout.size(), false);
         big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
-        unsafe { std::alloc::System.dealloc(at, layout) };
+        unsafe { crate::heap::chosen().dealloc(at, layout) };
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         crate::wincount::heap_alloc();
         // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        let moved = unsafe { crate::heap::chosen().realloc(at, layout, size) };
         if !moved.is_null() {
             own(layout.size(), false);
             own(size, true);

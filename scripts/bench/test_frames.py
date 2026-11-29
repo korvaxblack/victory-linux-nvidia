@@ -206,6 +206,36 @@ class Report(unittest.TestCase):
         self.assertNotIn("someone", text)
         self.assertNotIn("\x1b", text)
 
+    def test_the_heap_the_run_was_on_is_named(self):
+        # The line heap.rs logs once, as it stands there: its last word on the heap wins, a
+        # switch left off shows as such, and a log without the line says so.
+        mi = traced("INFO", "victory_gpu::heap", "the process's allocator: mimalloc (VICTORY_HEAP=mi)")
+        self.assertIn("\nheap: mimalloc (VICTORY_HEAP=mi)\n", self.run_report(["# VICTORY_HEAP=mi", mi]))
+        off = traced("WARN", "victory_gpu::heap",
+                     "the process's allocator: the system's heap; VICTORY_HEAP=mi is left off: this build has no "
+                     "mimalloc (build-xwin.sh --mimalloc)")
+        text = self.run_report(["# VICTORY_HEAP=mi", off])
+        self.assertIn("switches beyond the defaults: VICTORY_HEAP=mi\n", text)
+        self.assertIn("\nheap: the system's heap; VICTORY_HEAP=mi is left off: this build has no mimalloc "
+                      "(build-xwin.sh --mimalloc)\n", text)
+        self.assertIn("\nheap: no line (a build before VICTORY_HEAP, or no frame line)\n",
+                      self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"]))
+
+    def test_the_heap_line_read_is_the_one_the_layer_logs(self):
+        # heap.rs builds every form of its line from this beginning.
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "heap.rs")) as f:
+            source = f.read()
+        self.assertIn('format!("' + frames.HEAP_LINE + '{}", heap.name())', source)
+        self.assertIn('"the system\'s heap"', source)
+        self.assertIn('"mimalloc"', source)
+        # And the frame meter says it where it makes its line a second (a run that reached a frame has it).
+        with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "host.rs")) as f:
+            host = f.read()
+        said = host.index("crate::heap::say();")
+        self.assertLess(said, host.index("crate::wincount::line(&wine, frames);"))
+        self.assertLess(host.rindex("fn ", 0, said), host.index("let card_clock = card_clock_line(frames, ms);"))
+
     def test_a_run_that_never_drew_says_so(self):
         text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
         self.assertIn("frame line: none", text)
@@ -455,6 +485,10 @@ class Playtest(unittest.TestCase):
         self.assertEqual(runs["fastsync"], ["WINEFSYNC=1", "WINEESYNC=1", "WINENTSYNC=1"])
         # VICTORY_BIG_DIRECT acts in release builds only (bigalloc.rs); the session's build is the diag one.
         self.assertNotIn("bigdirect", defaults_listed)
+        # VICTORY_HEAP=mi acts only in a build with mimalloc linked in (heap.rs), and changes every
+        # allocation of the layer: named, never by default.
+        self.assertEqual(runs["heapmi"], ["VICTORY_HEAP=mi"])
+        self.assertNotIn("heapmi", defaults_listed)
         # rtresolve builds ~1,000 more pipelines on its first run: last of the default list.
         self.assertEqual(defaults_listed[-1], "rtresolve")
         # The second session: switches that exist, one run each, none in the default list.
@@ -551,6 +585,112 @@ class PlaySh(unittest.TestCase):
                 report = f.read()
         self.assertTrue(calls[-1].endswith("fsync=1 esync=1 ntsync=1"), calls[-1])
         self.assertIn("wine wait settings: WINEESYNC=1 WINEFSYNC=1 WINENTSYNC=1", report)
+
+
+FAKE_BUILD_TOOL = r"""#!/usr/bin/env bash
+# A build tool as the test needs it: cargo says how it was called and with which flags for C++, and fails when told to.
+[ "$(basename "$0")" = cargo ] || exit 0
+echo "$* | CXXFLAGS=${CXXFLAGS:-}" >> "$CALLS"
+[ -z "${FAIL:-}" ]
+"""
+
+STL_SWITCH = "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+
+
+class BuildXwin(unittest.TestCase):
+    """scripts/linux/build-xwin.sh: which builds have mimalloc linked in (crates/victory-gpu/src/heap.rs)."""
+
+    def run_build(self, d, *flags, ok=True, **extra):
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        tools = os.path.join(d, "tools")
+        if not os.path.isdir(tools):
+            os.makedirs(tools)
+            for tool in ("cargo", "cargo-xwin", "lld-link", "llvm-lib", "clang-cl"):
+                os.chmod(write(tools, tool, FAKE_BUILD_TOOL), 0o755)
+            repo = os.path.join(d, "repo")
+            for profile in ("diag", "release"):
+                out = os.path.join(repo, "target", "x86_64-pc-windows-msvc", profile)
+                os.makedirs(out)
+                write(out, "victory.exe", profile)
+            write(repo, "Cargo.toml", "")
+            write(repo, ".victory-root", "")
+        calls = os.path.join(d, "calls.txt")
+        if os.path.exists(calls):
+            os.remove(calls)
+        env = {k: v for k, v in os.environ.items() if k not in ("CXXFLAGS", "TARGET", "FAIL")}
+        # (HOME: the script puts ~/.cargo/bin, the real cargo, before PATH.)
+        env.update(PATH=tools + os.pathsep + env["PATH"], HOME=d, REPO_DIR=os.path.join(d, "repo"), CALLS=calls, **extra)
+        done = subprocess.run(["bash", os.path.join(here, "..", "linux", "build-xwin.sh"), *flags], env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode == 0, ok, done.stdout + done.stderr)
+        with open(calls) as f:
+            return [line.split(" | CXXFLAGS=") for line in f.read().splitlines()], done
+
+    def test_the_diag_build_has_mimalloc_and_the_release_build_has_it_when_asked(self):
+        with tempfile.TemporaryDirectory() as d:
+            for flags, features in (
+                (["--diag"], "diagnostics,mimalloc"),
+                (["--diag", "--no-mimalloc"], "diagnostics"),
+                (["--no-mimalloc", "--diag"], "diagnostics"),
+                ([], None),
+                (["--release", "--no-mimalloc"], None),
+                (["--mimalloc"], "mimalloc"),
+                (["--mimalloc", "--release"], "mimalloc"),
+            ):
+                (call,), done = self.run_build(d, *flags)
+                profile = "--profile diag" if "--diag" in flags else "--release"
+                asked = f" --features {features}" if features else ""
+                self.assertEqual(call[0], f"xwin build {profile}{asked} --target x86_64-pc-windows-msvc -p victory", flags)
+                # Microsoft's C++ headers are told not to stop at an older clang-cl only where
+                # mimalloc's C++ is built.
+                self.assertEqual(call[1], STL_SWITCH if features and "mimalloc" in features else "", flags)
+                self.assertIn(f"Features: {features.replace(',', ' ') if features else 'none'}\n", done.stdout)
+
+    def test_flags_for_cxx_set_already_are_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            (call,), _ = self.run_build(d, "--diag", CXXFLAGS="-DMINE=1")
+            self.assertEqual(call[1], "-DMINE=1 " + STL_SWITCH)
+            (call,), _ = self.run_build(d, "--diag", "--no-mimalloc", CXXFLAGS="-DMINE=1")
+            self.assertEqual(call[1], "-DMINE=1")
+
+    def test_the_check_is_cis_two_clippy_runs_and_builds_mimalloc_in_the_second(self):
+        with tempfile.TemporaryDirectory() as d:
+            calls, done = self.run_build(d, "--check")
+        self.assertEqual([c[0] for c in calls], [
+            "xwin clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings",
+            "xwin clippy --workspace --all-targets --locked --all-features --target x86_64-pc-windows-msvc -- -D warnings",
+        ])
+        self.assertEqual([c[1] for c in calls], [STL_SWITCH, STL_SWITCH])
+        self.assertIn("check passed", done.stdout)
+
+    def test_a_failed_build_with_mimalloc_says_how_to_build_without(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, done = self.run_build(d, "--diag", ok=False, FAIL="1")
+            self.assertIn("--no-mimalloc", done.stderr)
+            _, done = self.run_build(d, "--diag", "--no-mimalloc", ok=False, FAIL="1")
+            self.assertNotIn("HINT", done.stderr)
+
+    def test_the_deployed_build_is_noted_with_its_features(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "deployed")
+            self.run_build(d, "--diag", "--deploy-dir", out)
+            with open(os.path.join(out, "victory.build")) as f:
+                self.assertTrue(f.read().startswith("diag (diagnostics mimalloc) "))
+            with open(os.path.join(out, "victory.exe")) as f:
+                self.assertEqual(f.read(), "diag")
+            self.run_build(d, "--deploy-dir", out)
+            with open(os.path.join(out, "victory.build")) as f:
+                self.assertTrue(f.read().startswith("release (no features) "))
+
+    def test_help_shows_the_whole_head(self):
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        text = subprocess.run(["bash", os.path.join(here, "..", "linux", "build-xwin.sh"), "--help"],
+                              capture_output=True, text=True, timeout=60).stdout
+        self.assertIn("--no-mimalloc", text)
+        self.assertTrue(text.rstrip().endswith("(GPL-3.0)."), text[-200:])
+        self.assertNotIn("set -euo", text)
 
 
 if __name__ == "__main__":

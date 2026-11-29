@@ -12,7 +12,7 @@
   frames.py report RUN.log
       what a test run's log (scripts/linux/play.sh) says, to paste as it is:
       the switches beyond the launcher's defaults and Wine's wait settings, the
-      frame line, refused and lost pipelines, pipelines from pieces, the
+      heap the layer ran on (VICTORY_HEAP), the frame line, refused and lost pipelines, pipelines from pieces, the
       readings the next ports wait for, and errors; from the per-second log
       beside it (RUN.framelog.csv, FRAMES=1), per frame over the run's 60 s
       after 10 s: Wine's calls on memory, the calls on events and semaphores,
@@ -200,6 +200,10 @@ FRAME = re.compile(
 )
 
 
+# The line that names the heap the layer's allocator runs on (heap.rs, `line`).
+HEAP_LINE = "the process's allocator: "
+
+
 def scrub(text, most=400):
     """`text` without paths, cut to `most` characters."""
     text = PATHS.sub("<path>", text)
@@ -255,6 +259,11 @@ def report(path, defaults):
         if defaults.get(m.group(1)) != m.group(2):
             switches.append(f"{m.group(1)}={m.group(2)}")
     out.append("switches beyond the defaults: " + (" ".join(switches) if switches else "none"))
+    # (crates/victory-gpu/src/heap.rs says it once, with the first frame line.)
+    heap = last(HEAP_LINE)
+    out.append(
+        "heap: " + (scrub(heap.split(HEAP_LINE, 1)[1]) if heap else "no line (a build before VICTORY_HEAP, or no frame line)")
+    )
 
     frames = [FRAME.search(text) for _, text in messages]
     frames = [f for f in frames if f]

@@ -4,7 +4,9 @@
 #
 # Usage:
 #   scripts/linux/build-xwin.sh                       # release build
-#   scripts/linux/build-xwin.sh --diag                # diag profile + `diagnostics` feature (logs, panel, replay)
+#   scripts/linux/build-xwin.sh --diag                # diag profile + `diagnostics` feature (logs, panel, replay), with mimalloc linked in
+#   scripts/linux/build-xwin.sh --mimalloc            # the `mimalloc` feature in a release build too
+#   scripts/linux/build-xwin.sh --diag --no-mimalloc  # a diag build without it
 #   scripts/linux/build-xwin.sh --deploy-dir <dir>    # also copy the exe there (the old one kept as victory.exe.prev)
 #   scripts/linux/build-xwin.sh --check               # CI's clippy -D warnings, both feature sets, no linking (use before every commit)
 #   scripts/linux/build-xwin.sh [flags] -- <extra cargo args>
@@ -12,6 +14,11 @@
 # Environment overrides:
 #   REPO_DIR  VIctory git checkout (default: the checkout this script is in)
 #   TARGET    Rust target triple   (default: x86_64-pc-windows-msvc)
+#
+# mimalloc (the `mimalloc` feature; crates/victory-gpu/src/heap.rs): linked in, VICTORY_HEAP=mi makes it
+# the layer's heap when victory.exe starts; unset, the heap is the system's as in a build without it,
+# so one build compares the two (scripts/linux/playtest.sh heapmi). It is the one part built from C++
+# here, against Microsoft's headers: should it not build with your clang-cl, --no-mimalloc.
 #
 # The checkout's rust-toolchain.toml pins the Rust version and the msvc target;
 # rustup installs them on first use. Nothing is committed, pushed or fetched.
@@ -35,18 +42,22 @@ CHECK=0
 DEPLOY=0
 DST=""
 PROFILE=release
+# With the `mimalloc` feature: "" follows the profile (in the diag build, not in the release one).
+MIMALLOC=""
 CARGO_ARGS=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help)
-            sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         --check) CHECK=1 ;;
         --deploy-dir) shift; DST="${1:?--deploy-dir needs a folder}"; DEPLOY=1 ;;
         --diag) PROFILE=diag ;;
         --release) PROFILE=release ;;
+        --mimalloc) MIMALLOC=1 ;;
+        --no-mimalloc) MIMALLOC=0 ;;
         --) shift; CARGO_ARGS+=("$@"); break ;;
         *) echo "ERROR: unknown argument '$1' (use -- before extra cargo args)" >&2; exit 2 ;;
     esac
@@ -71,10 +82,25 @@ if [ ! -f "${REPO_DIR}/Cargo.toml" ] || [ ! -f "${REPO_DIR}/.victory-root" ]; th
     exit 1
 fi
 
+FEATURES=()
 if [ "${PROFILE}" = "diag" ]; then
-    PROFILE_ARGS=(--profile diag --features diagnostics)
+    PROFILE_ARGS=(--profile diag)
+    FEATURES+=(diagnostics)
+    [ -n "${MIMALLOC}" ] || MIMALLOC=1
 else
     PROFILE_ARGS=(--release)
+    [ -n "${MIMALLOC}" ] || MIMALLOC=0
+fi
+[ "${MIMALLOC}" -eq 0 ] || FEATURES+=(mimalloc)
+if [ ${#FEATURES[@]} -gt 0 ]; then
+    PROFILE_ARGS+=(--features "$(IFS=,; echo "${FEATURES[*]}")")
+fi
+if [ "${MIMALLOC}" -eq 1 ] || [ "${CHECK}" -eq 1 ]; then
+    # libmimalloc-sys builds mimalloc as C++ for this target, and Microsoft's C++ headers stop at
+    # their first line under a clang-cl older than the one they were tested with (STL1000; clang 18
+    # against headers that want 19, on Ubuntu 24.04). The headers' own switch takes that check
+    # away, and nothing else: with it clang 18 builds mimalloc, and the heap's tests pass on it.
+    export CXXFLAGS="${CXXFLAGS:+${CXXFLAGS} }-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
 fi
 OUT_DIR="${REPO_DIR}/target/${TARGET}/${PROFILE}"
 
@@ -88,6 +114,7 @@ echo "Building VIctory on Linux via cargo-xwin"
 echo "Repo:     ${REPO_DIR}"
 echo "Commit:   $(git -C "${REPO_DIR}" log -1 --oneline)${DIRTY}"
 echo "Profile:  ${PROFILE}"
+echo "Features: ${FEATURES[*]:-none}"
 echo "Target:   ${TARGET}"
 echo "Cargo:    $(command -v cargo)"
 echo "=================================================="
@@ -101,7 +128,12 @@ if [ "${CHECK}" -eq 1 ]; then
     echo "check passed"
     exit 0
 fi
-cargo xwin build "${PROFILE_ARGS[@]}" --target "${TARGET}" -p victory "${CARGO_ARGS[@]}"
+if ! cargo xwin build "${PROFILE_ARGS[@]}" --target "${TARGET}" -p victory "${CARGO_ARGS[@]}"; then
+    if [ "${MIMALLOC}" -eq 1 ]; then
+        echo "HINT: if what failed is libmimalloc-sys (mimalloc's C++ part), build without it: add --no-mimalloc" >&2
+    fi
+    exit 1
+fi
 
 if [ ! -f "${OUT_DIR}/victory.exe" ]; then
     echo "ERROR: '${OUT_DIR}/victory.exe' not found after build." >&2
@@ -123,6 +155,6 @@ if [ "${DEPLOY}" -eq 1 ]; then
         fi
     done
     chmod +x "${DST}/victory.exe"
-    echo "${PROFILE} $(git -C "${REPO_DIR}" log -1 --format=%h)${DIRTY} $(date -Is)" > "${DST}/victory.build"
+    echo "${PROFILE} (${FEATURES[*]:-no features}) $(git -C "${REPO_DIR}" log -1 --format=%h)${DIRTY} $(date -Is)" > "${DST}/victory.build"
     echo "  build note written to victory.build"
 fi

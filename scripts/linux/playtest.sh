@@ -7,7 +7,7 @@
 #   scripts/linux/playtest.sh [--list] [--dry-run] [--second] [RUN ...] [-- <args for play.sh>]
 #
 # RUN is one of the names --list shows (default: the runs marked "default", in that
-# order). The baseline runs first whatever is named. Three runs are never in the
+# order). The baseline runs first whatever is named. Four runs are never in the
 # default list:
 #   gpuonly   only once the gpucheck run's report says 0 writes by title code
 #   winemap   only once scripts/linux/wine-tests.sh passed
@@ -15,6 +15,12 @@
 #             VICTORY_EXE=<release victory.exe> scripts/linux/playtest.sh bigdirect
 #             (the diag build's allocator keeps no big blocks: there it is the
 #             baseline again)
+#   heapmi    only on a build with mimalloc linked in: build-xwin.sh --diag has
+#             it (not with --no-mimalloc), a release build with --mimalloc. The
+#             report's "heap:" line says which heap the run was on. For memory,
+#             play 30 minutes with it and read ram_resident_mb against a run
+#             without: VICTORY_HEAP=mi FRAMES=1 scripts/linux/play.sh, then
+#             scripts/bench/frames.py windows on the run's framelog
 #
 # Each run: the same save and the same spot, the window focused, 10 s still, then
 # 60 s; quit the title to go on to the next. Environment as play.sh (PROTON,
@@ -42,6 +48,7 @@ refusing|VICTORY_PIPELINE_PIECES=1 VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1
 meshstrict|VICTORY_MESH_OUTPUT_STRICT=1|yes|which dropped draws are oversized mesh shaders (008 Q24)
 gpucheck|VICTORY_GPU_ONLY=check|yes|whether title code writes the render-target pool (008 run 2)
 bigdirect|VICTORY_BIG_DIRECT=1|no|big allocations outside the heap lock (008 run 6); a release build only, see --help
+heapmi|VICTORY_HEAP=mi|no|mimalloc as the heap of the layer in place of the one Wine has (CPU-WINE-REVIEW P7): frame times, and per frame the heap calls and the memory calls under them; a build with mimalloc only, see --help
 dswake|VICTORY_DSTORAGE_WAKE=one|yes|one DirectStorage worker woken per command (008 run 6)
 batch1|VICTORY_INDIRECT_BATCH=1|yes|a dispatch ends a batch of clamped indirect arguments (the launcher sets 2, which keeps it open until the title waits): whether the sea surface still drops out for a frame, and what it costs (011)
 picked|VICTORY_PICKED_WRITES=1|yes|buffers shaders write through views they pick are declared: torn or flashing triangles (011)

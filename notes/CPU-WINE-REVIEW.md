@@ -29,6 +29,20 @@ the release build alike, under `VICTORY_WINE_COUNT=1`, and `frames.py report` pr
 - `ranges_wait_n/_ms`, `journal_read_wait_n/_ms`, `journal_note_wait_n/_ms`, `guards_wait_n/_ms`: waits of all threads;
 - `refresh_asked_mb`: what `Batch::update` was asked for, beside `copy_mb`, what it copied.
 
+**Done since (P7, the switch; not measured):** mimalloc is a build feature (`mimalloc`) and a switch at run time,
+`VICTORY_HEAP=mi`, read once at the process's first allocation (`crates/victory-gpu/src/heap.rs`; the form of
+Kemerd/VIctory-NVIDIA-RT, not the two builds P7 below proposes). Unset, the heap is the system's as before.
+- Both of our allocators stand in front of the heap chosen, so `heap_alloc_n`/`heap_free_n`, the diag build's sums of
+  our blocks and `VICTORY_BIG_DIRECT` work on either. mimalloc's own calls for memory (`VirtualAlloc`, `VirtualFree`)
+  go through our import table: they show in `alloc_n`/`alloc_ms`.
+- `scripts/linux/build-xwin.sh --diag` links it in (`--no-mimalloc`: not; `--mimalloc`: a release build too). The C
+  part is built as C++ against Microsoft's headers, which refuse clang-cl 18 by a version check; the script sets the
+  headers' own switch against that. Linked and not chosen, it reserves about 2 MiB of address space and nothing else.
+- The run: `scripts/linux/playtest.sh heapmi`; the report's `heap:` line says which heap the run was on. For §5's
+  RAM question: 30 minutes with `VICTORY_HEAP=mi FRAMES=1 scripts/linux/play.sh` and 30 without, `ram_resident_mb`
+  from `frames.py windows`.
+- Tried under Wine 9.0 without a card: the crate's tests give the same results on either heap.
+
 A review and a plan. No code changed. Read at `main` `c66dfe81`. Nothing here was run with the title: there is no GPU
 and no game on the review machine. Every number is quoted from a note, a commit or a source line, and every estimate
 is marked as one.

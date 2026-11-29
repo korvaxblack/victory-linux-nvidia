@@ -41,6 +41,9 @@ memchr = "2.8.3"
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 tempfile = "3.27.0"
+# The heap `VICTORY_HEAP=mi` chooses in builds with victory-gpu's `mimalloc` feature (MIT; libmimalloc-sys builds
+# mimalloc v3 from C with cc; no `override`, so only our own allocator uses it).
+mimalloc = { version = "0.1.52", default-features = false }
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
 # PNG decoding (MIT/Apache-2.0, pure Rust): pictures the user supplies, e.g. for `victory glyphs`.

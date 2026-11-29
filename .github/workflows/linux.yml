@@ -69,6 +69,21 @@ jobs:
           cargo test --locked -p victory-pe -- --skip parses_own_test_binary --skip rva_to_file_offset --skip rejects_iat_outside_image
       - name: Linux scripts parse
         run: for f in scripts/linux/*.sh; do bash -n "$f"; done
+      # A workflow file that does not parse runs nothing and says so nowhere on
+      # the pull request: this job, in its own file, says it for the others.
+      - name: Workflow files parse
+        run: |
+          python3 - <<'PY'
+          import glob, sys, yaml
+          bad = 0
+          for path in sorted(glob.glob(".github/workflows/*.yml")):
+              try:
+                  yaml.safe_load(open(path))
+              except yaml.YAMLError as error:
+                  print(f"::error file={path}::{' '.join(str(error).split())}")
+                  bad += 1
+          sys.exit(1 if bad else 0)
+          PY
       - name: Benchmark scripts' tests
         run: python3 -m unittest discover -s scripts/bench -v
       # The memory tests that only mean something under Wine (VICTORY_WINE_MAP=1),
