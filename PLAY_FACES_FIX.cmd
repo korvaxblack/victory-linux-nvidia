@@ -1,8 +1,8 @@
 @echo off
 setlocal
-rem GTA VI with DLSS frame generation and facial mesh relocation enabled.
+rem the title with DLSS frame generation and facial mesh relocation enabled.
 rem Usage: PLAY_FACES_FIX.cmd [mode 1-6], default mode 1.
-set "PS1=%~dp0scripts\play-gta6-framegen.ps1"
+set "PS1=%~dp0scripts\play-framegen.ps1"
 set "PSH=pwsh"
 set "MODE=%~1"
 if "%MODE%"=="" set "MODE=1"

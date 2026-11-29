@@ -39,7 +39,7 @@ env GAMEID=umu-default \
     WINEPREFIX="$HOME/Games/victory-prefix" \
     PROTONPATH="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" \
     umu-run /path/to/victory.exe \
-    play /path/to/dump/game_scarlett_master.exe --dlss off --no-framegen-ready
+    play /path/to/dump/game.exe --dlss off --no-framegen-ready
 ```
 
 Logs are in the prefix, under
