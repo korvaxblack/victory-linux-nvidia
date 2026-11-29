@@ -308,6 +308,49 @@ class Playtest(unittest.TestCase):
         self.assertIn("VICTORY_INDIRECT_BATCH=1", batch1)
         self.assertNotIn("VICTORY_INDIRECT_BATCH=2", batch1)
 
+    def test_every_run_hands_play_sh_its_own_switches_and_no_others(self):
+        # All the table's runs at once, through the real play.sh --dry-run: each run's section
+        # holds its switches, and no other run's that the launcher does not set to that value.
+        import re
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        script = os.path.join(here, "..", "linux", "playtest.sh")
+        defaults = frames.launcher_defaults(os.path.join(here, "..", "..", "apps", "victory", "src", "play.rs"))
+        listed = subprocess.run(["bash", script, "--list"], capture_output=True, text=True, timeout=60).stdout
+        rows = listed.splitlines()
+        runs = {}
+        defaults_listed = []
+        for head, switches in zip(rows[0::2], rows[1::2]):
+            name = head.split()[0]
+            runs[name] = [] if switches.strip() == "(no switch)" else switches.split()
+            if head.split()[1] == "default":
+                defaults_listed.append(name)
+        self.assertEqual(list(runs)[0], "base")
+        for name in ("batch1", "picked", "rtresolve"):
+            self.assertIn(name, defaults_listed)
+        self.assertEqual(runs["batch1"], ["VICTORY_INDIRECT_BATCH=1"])
+        self.assertEqual(runs["picked"], ["VICTORY_PICKED_WRITES=1"])
+        self.assertEqual(runs["rtresolve"], ["VICTORY_RT_RESOLVE=1"])
+        # rtresolve builds ~1,000 more pipelines on its first run: last of the default list.
+        self.assertEqual(defaults_listed[-1], "rtresolve")
+        with tempfile.TemporaryDirectory() as d:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("VICTORY_")}
+            env.update(VL_HOME=d, PROTON=os.path.join(d, "proton"), GAME_EXE=os.path.join(d, "game.exe"))
+            done = subprocess.run(["bash", script, "--dry-run", *[n for n in runs if n != "base"]], env=env,
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        sections = done.stdout.split("\n== run ")[1:]
+        self.assertEqual([s.split(": ", 1)[1].split(":", 1)[0] for s in sections], list(runs))
+        every = {sw for switches in runs.values() for sw in switches}
+        for (name, own), text in zip(runs.items(), sections):
+            for sw in own:
+                self.assertRegex(text, re.compile("^" + re.escape(sw) + "$", re.M), name)
+            for sw in every - set(own):
+                key, value = sw.split("=", 1)
+                if defaults.get(key) == value:
+                    continue
+                self.assertNotRegex(text, re.compile("^" + re.escape(sw) + "$", re.M), name)
+
 
 if __name__ == "__main__":
     unittest.main()
