@@ -13,8 +13,12 @@ The port plan with its evidence is the scratch `PIECES-PORT-PLAN.md`; this page 
 |---|---|---|
 | `VICTORY_PIPELINE_PIECES=1` | make pipelines from pieces | **graphics only** unless the next switch says otherwise |
 | `VICTORY_PIPELINE_PIECES_ONLY=graphics\|compute\|all` | which kinds | unset or anything else: graphics. RTX3090 makes both by default; compute pieces gave a grey world there |
-| `VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1` | refuse a pipeline whose stage does not translate, so the title falls back | translates new stages at creation on a side thread (10 s at most); keeps `pieces-untranslated.bin` (hashes only) beside the library |
+| `VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1` | refuse a pipeline whose stage does not translate, so the title falls back | stages in `pieces-untranslated.bin` (hashes only, beside the library) are refused at once; a stage new to the run is translated at creation, on a side thread, 10 s at most |
 | `VICTORY_HEAP_VIEW=1` | views a program from pieces takes from the resource heap | `1` only (RTX3090 took `=0` as on); in the shader cache's key |
+
+`pieces-untranslated.bin` is filled whenever `VICTORY_PIPELINE_PIECES=1` (RTX3090: only while refusing). The shader
+cache keeps no failures, so a first refusing run would otherwise translate every new stage while the title waits, and
+about half of them fail. Run once without refusing first: the workers translate side by side and fill the list.
 
 With `VICTORY_PIPELINE_PIECES` unset, both methods answer as before (a test says so), `Shader::is` is plain hash
 equality, the book index is not started, and nothing is written beside the library. The translator's own identity
@@ -62,13 +66,16 @@ warns at start until each is done.
    - the frame line's `dropped N without a host pipeline (M being made)`;
    - fps p50/p95;
    - the count of `a pipeline creation method that is not implemented` (logged at calls 1-4 and at powers of two).
-2. **B, on:** `VICTORY_PIPELINE_PIECES=1 VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1`. Send:
+2. **B, on:** `VICTORY_PIPELINE_PIECES=1`. The workers translate the stages and fill the list; a stage that fails
+   drops its draws in this run. Send:
    - the `pipelines from pieces:` lines (made, refused by reason, totals);
    - each `a pipeline is not made from its pieces: <reason>`;
    - the `a pipeline from pieces has no host pipeline` lines;
    - `stat -c %s pieces-untranslated.bin` (32 bytes a stage);
    - the frame line's dropped count, fps, and the loading time.
-3. **C, the same again.** Stages that failed in B are now refused at creation, so the title falls back.
+3. **C, refusing:** `VICTORY_PIPELINE_PIECES=1 VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1`. The stages that
+   failed in B are refused at once, and the title falls back to its own pipelines. Send the same as for B. In
+   particular: fewer `has no host pipeline` lines, and a loading time near B's.
 4. **Picture:** the same scenes in A and C. Expect more geometry or effects, and no grey world. With frame generation,
    check that the interface is still kept apart.
 5. Expect fps to fall, not rise: more is drawn. Pieces are about what is missing from the picture, not speed.

@@ -315,9 +315,14 @@ fn untranslated() -> &'static std::sync::RwLock<std::collections::HashSet<[u8; 3
 }
 
 /// Worker side of a failed translation: keeps `container`'s key for the next
-/// run when it is one from pieces and refusing is on.
+/// run when it is one from pieces. Kept with `VICTORY_PIPELINE_PIECES=1` alone
+/// too (RTX3090 kept it only while refusing): the shader cache keeps no
+/// failures, so a first run that refuses would otherwise translate every stage
+/// new to it while the title waits ([`refuse_failed`]), about half of them to
+/// fail; after a run without refusing, whose workers translated them side by
+/// side, those are refused at once by the list.
 pub(crate) fn note_untranslated(container: &[u8]) {
-    if !refusing() || !is_pieces(container) {
+    if !enabled() || !is_pieces(container) {
         return;
     }
     if let Some(dir) = super::library::folder() {
