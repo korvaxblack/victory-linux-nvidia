@@ -4,9 +4,24 @@ Status: plan only, written before any code (claude, 2026-11-29), as `MERGE-PLAN.
 before coding"). It builds on WINE_MAP (`notes/WINE-MAP-PORT-PLAN.md`, steps 1-5 in PRs #17, #18, #20) and on the
 analysis in `GUARD-HANDOFF-REVIEW.md` §3 and `COMPAT-PACKAGE-REVIEW.md` (option e).
 
-**Kernel API details here are from memory of the kernel's documentation** (`Documentation/admin-guide/mm/pagemap.rst`,
-`Documentation/admin-guide/mm/userfaultfd.rst`). Every constant, struct layout and feature bit must be checked against
-`linux/fs.h` and `linux/userfaultfd.h` of a 6.7+ kernel before a line of code uses it (step 0).
+**Kernel API details were first written from memory of the kernel's documentation; step 0 and the kernel half of
+step 1 have since been done** (below, "Findings so far").
+
+## Findings so far (2026-11-29, Linux 6.18, Ubuntu 24.04's 6.8 UAPI headers)
+- **Step 0:** the headers match what this plan uses: `PAGEMAP_SCAN` = `_IOWR('f', 16, struct pm_scan_arg)`,
+  `PAGE_IS_WRITTEN` = `1 << 1`, `PM_SCAN_WP_MATCHING` = `1 << 0`, `UFFD_FEATURE_WP_HUGETLBFS_SHMEM` = `1 << 12`,
+  `UFFD_FEATURE_WP_UNPOPULATED` = `1 << 13`, `UFFD_FEATURE_WP_ASYNC` = `1 << 15` (it implies `WP_UNPOPULATED`),
+  `UFFDIO_REGISTER_MODE_WP` = `1 << 1`, `UFFDIO_WRITEPROTECT_MODE_WP` = `1 << 0`, `UFFD_USER_MODE_ONLY` = 1.
+- **Step 1, kernel half** (a C test: a memfd, two `MAP_SHARED` aliases of it, both registered and write-protected
+  with `userfaultfd(O_CLOEXEC|O_NONBLOCK|UFFD_USER_MODE_ONLY)`, features `WP_ASYNC|WP_HUGETLBFS_SHMEM|WP_UNPOPULATED`):
+  - a write through alias A is reported by A's scan only; one through B by B's only. **Every alias must be scanned**,
+    as §2 assumes; the bytes agree through both;
+  - a scan with `PM_SCAN_WP_MATCHING` clears: the next one finds nothing until the next write;
+  - a page faulted in before registration is tracked like the others;
+  - cost: a scan of 256 MiB (populated) took 0.05-0.2 ms, with 4,096 written pages found in 0.20 ms. About 0.3-1.3
+    ms for 1.6 GB, in line with `pmscan.c`'s ~1 ms.
+  - Not shown here: the unprivileged case (the test ran as root; `UFFD_USER_MODE_ONLY` is what makes it work at
+    `vm.unprivileged_userfaultfd=0`), and Wine's own backing (OQ1).
 
 ## 1. The problem, in this tree's terms
 - The title's physical-page views are sections. Sections cannot be write-watched (`crates/victory-gpu/src/watch.rs`
@@ -114,8 +129,8 @@ One untimed run with `VICTORY_UPCOPY_CHECK=1` for correctness.
 ## 7. Open questions
 - **OQ1.** Where do Wine's (GE-Proton 11's) anonymous sections live: `memfd`, tmpfs, or a file on disk?
   Check: `/proc/<pid>/maps` of the running title (`/memfd:…`, `/dev/shm/…`, or a path).
-- **OQ2.** Does `UFFD_FEATURE_WP_ASYNC` with `WP_HUGETLBFS_SHMEM` cover `MAP_SHARED` memfd/tmpfs mappings on the
-  tester's kernel (step 1 answers it).
+- **OQ2.** ~~Does `UFFD_FEATURE_WP_ASYNC` with `WP_HUGETLBFS_SHMEM` cover `MAP_SHARED` memfd mappings?~~ Yes on
+  6.18 (findings above); still to confirm on the tester's kernel as non-root, and for tmpfs files if Wine uses those.
 - **OQ3.** Does GE-Proton run directly (as `play.sh` does, outside the Steam runtime) let libc's `userfaultfd` through?
   Under the Steam runtime container?
 - **OQ4.** Is two ioctls per show cheap enough next to the 3,000-5,500 shows a second (step 3 measures it)?
