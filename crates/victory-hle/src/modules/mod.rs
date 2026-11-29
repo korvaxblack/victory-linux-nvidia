@@ -40,6 +40,8 @@ pub mod xgamesave;
 pub mod xgameui;
 #[cfg(windows)]
 pub mod xmem;
+#[cfg(windows)]
+mod wine_map;
 pub mod xnetworking;
 pub mod xpackage;
 pub mod xstore;
