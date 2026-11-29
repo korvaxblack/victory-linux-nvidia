@@ -289,6 +289,10 @@ Do **not** merge the megafork or RDNA4 branches with git. Port their commits as 
     VICTORY_PIPELINE_PIECES_ONLY=graphics`.
   - A Proton launch that doesn't copy these runs without it, and draws vanish. The same holds for every switch the
     `.cmd` launchers set: the Linux launcher must carry RTX3090's switch list explicitly (RTX3090 notes §5).
+  - **Outcome (2026-11-29):** ported in #28-#30 (`notes/PIECES.md`), graphics only by default, off until measured.
+    - Translation at creation runs on a side thread here.
+    - Not taken yet: the three translator changes that also change stock shaders (`6d9c88a6`, `e0a55533`, the
+      `s_bfm_b64` hunk of `c5a40cbd`), and the 32:9 composite by shape (`2f8e8b9b`).
 - **Wave32:** use the 0.3f count; port only the RDNA4 commits that close gaps NV still has. Above all `431cab5d`,
   which lets the RT structure builder run on NVIDIA.
 - **Faces:** only if 0.3g fails. Port RDNA4 `9274523f`, the #114 and raw-typed-load parts; NV lacks
@@ -304,6 +308,9 @@ Do **not** merge the megafork or RDNA4 branches with git. Port their commits as 
     - (a) ai2n Tex/eIBart0 `0540ff1b` + `21340e72`: translate mesh + pixel together and prune unread outputs (about
       800 lines);
     - (b) ReVIctory's split of the 71 over-limit mesh shaders (`notes/ReVIctory.md` §9).
+    - **Update (2026-11-29):** upstream's `8fdfef0e`, in with #27, is a third candidate and is already here. It links
+      oversized mesh output signatures to their pixel program, behind `VICTORY_MESH_LINK=1` (opt-in). Measure it
+      first, against Q24 (`VICTORY_MESH_OUTPUT_STRICT=1`), before porting (a) or (b).
 - **MTrv0 picture fixes** (`7b9bd6fc`, `72ad3345`, `469403d4`): untested ports, conflicts in
   `descriptor/host.rs`/`draw.rs`/`shadow.rs`. Behind switches.
   - **Outcome (2026-11-29):** `72ad3345` ported behind `VICTORY_TABLED_LEVELS=1` (off). `469403d4` not needed: this

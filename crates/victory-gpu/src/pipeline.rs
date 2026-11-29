@@ -261,6 +261,7 @@ pub(crate) fn note_unbuilt(this: This, shape: impl FnOnce() -> String) {
             return;
         }
     }
+    pieces::unbuilt_named();
     let stages: Vec<String> = p
         .shaders
         .iter()

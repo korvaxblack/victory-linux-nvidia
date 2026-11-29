@@ -10459,6 +10459,7 @@ impl Meter {
         crate::indirect::merge::line(frames);
         upq::line(frames);
         crate::shadow::exact_line(frames);
+        crate::pipeline::pieces::line();
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
