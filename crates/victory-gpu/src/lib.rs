@@ -25,6 +25,9 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+/// `VICTORY_BIG_DIRECT=1`: the process's big blocks outside the heap's lock (the release builds' allocator).
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+mod bigalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
