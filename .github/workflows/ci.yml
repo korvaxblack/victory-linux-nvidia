@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
-      # The tree names no title, executable, dump folder or publisher (decision 2
+      # The tree names no title, executable, dump folder or publisher (decision 5
       # in confirmations/DECISIONS.md). This file is the only place the words
       # are written down, so it is excluded; so is Cargo.lock, which is upstream.
       - name: No title names
@@ -34,6 +34,21 @@ jobs:
             echo "$bad" | head -40
             exit 1
           fi
+      # Every PowerShell script in the tree parses: the launchers are not run
+      # here, so a broken one would otherwise show only on someone's machine.
+      - name: PowerShell scripts parse
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($f in Get-ChildItem -Recurse -File -Filter *.ps1 | Where-Object { $_.FullName -notmatch '\\target\\' }) {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors)
+            foreach ($e in $errors) {
+              Write-Host "::error file=$($f.FullName),line=$($e.Extent.StartLineNumber)::$($e.Message)"
+              $bad++
+            }
+          }
+          if ($bad) { exit 1 }
       # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2

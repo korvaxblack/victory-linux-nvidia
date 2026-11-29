@@ -24,9 +24,26 @@ $repo = Split-Path $PSScriptRoot -Parent
 $FACE_MESH_RELOCATION_HASH = '02384a60fda6f2d0'
 $HEAT_HAZE_HASH = '731a39171b568298'
 
+# The title's executable in a folder: game.exe, else the first executable its
+# MicrosoftGame.config lists that is there (a dump that keeps the exe's own name).
+function Get-GameExe([string]$d) {
+    if (-not $d) { return $null }
+    $exe = Join-Path $d 'game.exe'
+    if (Test-Path -LiteralPath $exe -PathType Leaf) { return $exe }
+    $cfg = Join-Path $d 'MicrosoftGame.config'
+    if (-not (Test-Path -LiteralPath $cfg -PathType Leaf)) { return $null }
+    try { $xml = [xml](Get-Content -LiteralPath $cfg -Raw) } catch { return $null }
+    foreach ($e in @($xml.Game.ExecutableList.Executable)) {
+        $name = [string]$e.Name
+        if (-not $name -or $name.IndexOfAny([char[]]'/\:') -ge 0 -or $name -eq '..') { continue }
+        $exe = Join-Path $d $name
+        if (Test-Path -LiteralPath $exe -PathType Leaf) { return $exe }
+    }
+    return $null
+}
 # A game folder holds the executable and its data (a lone copy of the exe does not count).
 function Test-GameDir([string]$d) {
-    if (-not $d -or -not (Test-Path (Join-Path $d 'game.exe'))) { return $false }
+    if (-not (Get-GameExe $d)) { return $false }
     return (Test-Path (Join-Path $d 'shaders.rpf')) -or (Test-Path (Join-Path $d 'MicrosoftGame.config'))
 }
 function Find-GameDir {
@@ -48,7 +65,7 @@ if (-not (Test-GameDir $GameDir)) {
     Write-Host 'Game folder not found. Put its full path on the first line of game_dir.txt in this folder.'
     exit 1
 }
-$gameExe = Join-Path $GameDir 'game.exe'
+$gameExe = Get-GameExe $GameDir
 
 switch ($Mode) {
     '1' { $opts = @{ FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Quality, frame generation 2x' }
