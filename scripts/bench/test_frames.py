@@ -212,6 +212,42 @@ class Report(unittest.TestCase):
         self.assertIn("switches beyond the defaults: none", text)
         self.assertNotIn("pieces:", text)
 
+    def test_wines_wait_settings_are_named(self):
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x", "# WINEDEBUG=-all"])
+        self.assertIn("wine wait settings: none set", text)
+        text = self.run_report([
+            "# proton /p/q (GE-Proton10-34), prefix /p/r, console x",
+            "# WINEFSYNC=1", "# WINENTSYNC=1", "# WINEESYNC=1", "# WINEPREFIX=/p/r/pfx",
+        ])
+        self.assertIn("wine wait settings: WINEESYNC=1 WINEFSYNC=1 WINENTSYNC=1\n", text)
+        self.assertNotIn("/p/r", text)
+
+    def test_wines_calls_and_the_waits_per_frame_come_from_the_framelog_beside(self):
+        cols = ["at_s", "frames", "frame_ms", "flights_wait_ms", "gpu_wait_ms"]
+        for name in frames.WINE_CALLS:
+            cols += [f"{name}_n", f"{name}_ms"]
+        def row(at, n_frames, protect_n, protect_ms):  # noqa: E306
+            values = {c: 0 for c in cols}
+            values.update(at_s=at, frames=n_frames, frame_ms=150, flights_wait_ms=20, gpu_wait_ms=5,
+                          protect_n=protect_n, protect_ms=protect_ms, faults_n=10, faults_ms=1.5)
+            return ",".join(str(values[c]) for c in cols)
+        # Before 10 s it does not count; after it, two windows of 6 and 2 frames: weighted by frames.
+        csv_text = "\n".join([",".join(cols), row(5, 6, 9999, 9999), row(11, 6, 100, 4.0), row(12, 2, 300, 8.0)]) + "\n"
+        write(self.dir.name, "play.framelog.csv", csv_text)
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertIn("Wine calls per frame (2 s after 10 s): protect 150 (5.0 ms, 33 us each); faults 10 (1.5 ms, "
+                      "150 us each); watch 0 (0.0 ms)", text)
+        self.assertIn("ms per frame (2 s after 10 s): frame 150.0, flights_wait 20.0, gpu_wait 5.0", text)
+        # Counting off: the columns are there, all zero.
+        write(self.dir.name, "play.framelog.csv", "at_s,frames,protect_n,protect_ms,frame_ms\n11,5,0,0,90\n")
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertIn("Wine calls per frame (1 s after 10 s): not counted (VICTORY_WINE_COUNT=1", text)
+        self.assertIn("ms per frame (1 s after 10 s): frame 90.0", text)
+
+    def test_no_framelog_beside_says_so(self):
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertIn("per frame: no framelog beside the log (FRAMES=1 writes it)", text)
+
     def test_the_launchers_defaults_are_read_from_its_source(self):
         here = os.path.dirname(os.path.abspath(__file__))
         defaults = frames.launcher_defaults(os.path.join(here, "..", "..", "apps", "victory", "src", "play.rs"))
@@ -219,6 +255,14 @@ class Report(unittest.TestCase):
         self.assertTrue(all(k.startswith("VICTORY_") for k in defaults))
         self.assertEqual(frames.launcher_defaults(os.path.join(self.dir.name, "none.rs")), {})
 
+
+
+def clean_env():
+    """The environment without the switches a playtest run sets (it refuses one set already)."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("VICTORY_") and k not in WAIT_SETTINGS}
+
+
+WAIT_SETTINGS = ("WINEFSYNC", "WINEESYNC", "WINENTSYNC")
 
 
 FAKE_PLAY = r"""#!/usr/bin/env bash
@@ -251,7 +295,7 @@ class Playtest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             fake = write(d, "play.sh", FAKE_PLAY)
             os.chmod(fake, 0o755)
-            env = {k: v for k, v in os.environ.items() if not k.startswith("VICTORY_")}
+            env = clean_env()
             env.update(PLAY_SH=fake, VL_HOME=d, FRAMES_PY=os.path.join(here, "frames.py"))
             done = subprocess.run(
                 ["bash", script, "meshlink", "refusing"], env=env, stdin=subprocess.DEVNULL,
@@ -298,7 +342,7 @@ class Playtest(unittest.TestCase):
         self.assertEqual(frames.launcher_defaults(
             os.path.join(here, "..", "..", "apps", "victory", "src", "play.rs")).get("VICTORY_INDIRECT_BATCH"), "2")
         with tempfile.TemporaryDirectory() as d:
-            env = {k: v for k, v in os.environ.items() if not k.startswith("VICTORY_")}
+            env = clean_env()
             env.update(VL_HOME=d, PROTON=os.path.join(d, "proton"), GAME_EXE=os.path.join(d, "game.exe"))
             done = subprocess.run(["bash", script, "--dry-run", "batch1"], env=env, stdin=subprocess.DEVNULL,
                                   capture_output=True, text=True, timeout=60)
@@ -331,10 +375,14 @@ class Playtest(unittest.TestCase):
         self.assertEqual(runs["batch1"], ["VICTORY_INDIRECT_BATCH=1"])
         self.assertEqual(runs["picked"], ["VICTORY_PICKED_WRITES=1"])
         self.assertEqual(runs["rtresolve"], ["VICTORY_RT_RESOLVE=1"])
+        self.assertIn("fastsync", defaults_listed)
+        self.assertEqual(runs["fastsync"], ["WINEFSYNC=1", "WINEESYNC=1", "WINENTSYNC=1"])
+        # VICTORY_BIG_DIRECT acts in release builds only (bigalloc.rs); the session's build is the diag one.
+        self.assertNotIn("bigdirect", defaults_listed)
         # rtresolve builds ~1,000 more pipelines on its first run: last of the default list.
         self.assertEqual(defaults_listed[-1], "rtresolve")
         with tempfile.TemporaryDirectory() as d:
-            env = {k: v for k, v in os.environ.items() if not k.startswith("VICTORY_")}
+            env = clean_env()
             env.update(VL_HOME=d, PROTON=os.path.join(d, "proton"), GAME_EXE=os.path.join(d, "game.exe"))
             done = subprocess.run(["bash", script, "--dry-run", *[n for n in runs if n != "base"]], env=env,
                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
@@ -350,6 +398,53 @@ class Playtest(unittest.TestCase):
                 if defaults.get(key) == value:
                     continue
                 self.assertNotRegex(text, re.compile("^" + re.escape(sw) + "$", re.M), name)
+
+
+FAKE_TOOL = r"""#!/usr/bin/env bash
+# A Proton tool as the test needs it: says how it was called, and with which of Wine's waits.
+echo "$(basename "$0") $* fsync=${WINEFSYNC:-} esync=${WINEESYNC:-} ntsync=${WINENTSYNC:-}" >> "$CALLS"
+"""
+
+
+class PlaySh(unittest.TestCase):
+    def run_play(self, d, **extra):
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        proton = os.path.join(d, "proton")
+        os.makedirs(os.path.join(proton, "files", "bin"))
+        for tool in ("wine", "wineserver"):
+            os.chmod(write(os.path.join(proton, "files", "bin"), tool, FAKE_TOOL), 0o755)
+        write(proton, "version", "1 GE-Proton-test\n")
+        exe = write(d, "victory.exe", "")
+        game = write(d, "game.exe", "")
+        prefix = os.path.join(d, "prefix")
+        os.makedirs(os.path.join(prefix, "pfx"))  # made already: no Proton launcher run
+        calls = os.path.join(d, "calls.txt")
+        env = clean_env()
+        env.update(PROTON=proton, GAME_EXE=game, VICTORY_EXE=exe, PREFIX=prefix, VL_HOME=os.path.join(d, "vl"),
+                   NET="1", CALLS=calls, PLAY_STAMP="t", **extra)
+        done = subprocess.run(["bash", os.path.join(here, "..", "linux", "play.sh")], env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        with open(calls) as f:
+            return f.read().splitlines(), os.path.join(d, "vl", "logs")
+
+    def test_each_run_starts_its_own_wineserver_before_wine(self):
+        # A server up from a run with other wait settings would end the title (Wine: "Server is running
+        # with WINEFSYNC but this process is not"): it is ended, and waited for, before wine starts.
+        with tempfile.TemporaryDirectory() as d:
+            calls, _ = self.run_play(d)
+        self.assertEqual([c.split(" ")[:2] for c in calls], [["wineserver", "-k"], ["wineserver", "-w"], ["wine", d + "/victory.exe"]])
+        self.assertIn(" run Z:", calls[2])
+        self.assertTrue(calls[2].endswith("fsync= esync= ntsync="), calls[2])
+
+    def test_wines_wait_settings_reach_wine_and_the_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            calls, logs = self.run_play(d, WINEFSYNC="1", WINEESYNC="1", WINENTSYNC="1")
+            with open(os.path.join(logs, "play-t.report.txt")) as f:
+                report = f.read()
+        self.assertTrue(calls[-1].endswith("fsync=1 esync=1 ntsync=1"), calls[-1])
+        self.assertIn("wine wait settings: WINEESYNC=1 WINEFSYNC=1 WINENTSYNC=1", report)
 
 
 if __name__ == "__main__":

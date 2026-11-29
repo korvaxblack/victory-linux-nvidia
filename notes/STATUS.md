@@ -2,7 +2,8 @@
 
 A one-page summary for the collaborators, to read before `confirmations/`. Details live in `MERGE-PLAN.md` and the
 per-fork notes. **The next runs to do are in `confirmations/008-claude-test-checklist.md`** (all of them in one
-command: `scripts/linux/playtest.sh`). What mandy's fork offers, and in what order: `MANDY.md`.
+command: `scripts/linux/playtest.sh`). What mandy's fork offers, and in what order: `MANDY.md`. The CPU side
+under Wine and what to change next: `CPU-WINE-REVIEW.md`.
 
 ## Where it stands
 - **Measured:** `main` at the same spot as the collaborator's reference, about 4,500 draws: **150 ms p50 (6.3 fps) vs
@@ -16,7 +17,7 @@ command: `scripts/linux/playtest.sh`). What mandy's fork offers, and in what ord
 | Wine's costly memory calls counted per frame | `VICTORY_WINE_COUNT=1` (on with `FRAMES=1`) | #12, #20 | tool |
 | Render-target pool left to the card | `VICTORY_GPU_ONLY=check` / `=1` | #15 | no |
 | Title pages shown with the host's `mmap`, not wineserver views | `VICTORY_WINE_MAP=1` | #17, #18, #20 | no (run `scripts/linux/wine-tests.sh` first) |
-| Big allocations outside the heap's lock | `VICTORY_BIG_DIRECT=1` | #19 | no |
+| Big allocations outside the heap's lock | `VICTORY_BIG_DIRECT=1` (release builds only: the diag build's allocator is the counting one, `bigalloc.rs:298`) | #19 | no |
 | One DirectStorage worker woken per command | `VICTORY_DSTORAGE_WAKE=one` | #21 | no |
 | Pipeline workers watched under Wine (no freeze when a build ends its thread) | on under Wine; `VICTORY_PIPELINE_WATCH=0` off | #16 | no |
 | Translator fixes (RTX3090 ops, POPS loop, wave64 `ds_bpermute` on 32-lane hosts, …) | always | #13, #14, #24 | CI only |
@@ -25,6 +26,7 @@ command: `scripts/linux/playtest.sh`). What mandy's fork offers, and in what ord
 | Pipelines from pieces, graphics only (`notes/PIECES.md`) | `VICTORY_PIPELINE_PIECES=1` (+ `_REFUSE_UNTRANSLATED=1`) | #28, #29, #30 | no |
 | BC7 texture dictionary read as Microsoft's decoder reads it (trustno1 `f9de61c5`; most BC7 streams had blocks off) | always | #32 | CI only |
 | Three playtest runs from mandy: `batch1`, `picked`, `rtresolve` (`notes/MANDY.md`) | `scripts/linux/playtest.sh` | #32 | tool |
+| Each run starts its own wineserver; playtest run `fastsync` (Wine's fast waits, as Proton's launcher sets them; `play.sh` sets none); Wine's calls and the waits per frame in the report; `bigdirect` out of the default list | `scripts/linux/play.sh`, `playtest.sh`, `frames.py` | #33 | tool |
 
 - **Plans written before code:** `WINE-MAP-PORT-PLAN.md` (done through step 5), `WRITE-TRACKING-PLAN.md` (the kernel
   half tested on Linux 6.18: works, every alias scanned, ~0.1 ms per 256 MiB). Pipelines from pieces: ported (`PIECES.md`). Written,
@@ -44,10 +46,15 @@ command: `scripts/linux/playtest.sh`). What mandy's fork offers, and in what ord
 1. **Wineserver's view list is a large Linux-only cost.**
    - Vice-Tay `70ac49d8` adds `linux/wineserver/view-tree.patch`: an rb-tree over views in `server/mapping.c`.
    - Claimed on an RTX 5080, Series S: 2.7-4 → about 20 fps (README, no logs).
-   - GE master carries an equivalent (em-fixups `0078`).
-2. **Wine MR 7871 (UFFD write-watch) was merged on 2025-04-25,** so it is in Wine/Proton 11, likely not in GE 10-34.
-   It speeds up `GetWriteWatch` on private memory (the ~74 ms of asks). It cannot track the guarded section views
-   (`watch.rs:9-15`).
+   - GE carries an equivalent (em-fixups `0078`), and **it ships in tag GE-Proton11-15** (checked at the tag):
+     stock GE-Proton11-15 needs no custom wineserver build. GE-Proton10-34 has no such patch.
+2. **Wine's kernel write watch (MR 7871, userfaultfd and `PAGEMAP_SCAN`) is already in GE-Proton10-34.**
+   - Valve's Wine had it before upstream merged it on 2025-04-25: GE-Proton10-34 pins `ValveSoftware/wine`
+     `1729f00e`, whose `dlls/ntdll/unix/virtual.c:410-432` sets it up (soft-dirty as the fall-back).
+   - `WINE_DISABLE_KERNEL_WRITEWATCH=1` turns it off (`:3852`). That, not a GE 10 → 11 run, shows what it is worth.
+     (Corrected 2026-11-29; this line said "likely not in GE 10-34". `CPU-WINE-REVIEW.md` §0.)
+   - It serves `GetWriteWatch` on private memory (the ~74 ms of asks). It cannot track the guarded section views
+     (`watch.rs:9-15`).
 3. **The guard is a filter, not overhead.** Baseline: 3,935 MB/frame of refreshes requested, 94 MB copied. One
    182.5 MB buffer is requested 15.5×/frame (`GUARD-HANDOFF-REVIEW.md`).
 4. **The collaborator's RTX3090-based tree has no `VICTORY_BVH_MISS`** (NV turns it on by default). So the title's ray
@@ -57,7 +64,8 @@ command: `scripts/linux/playtest.sh`). What mandy's fork offers, and in what ord
 
 ## Review of the collaborator's current plan (GE-Proton11-14-viewtree + Vice-Tay's env profile in one run)
 Agree with the direction: the view-tree is the biggest Linux lead. Four corrections:
-1. **That run changes three things at once:** GE 10 → GE 11 (brings MR 7871), stock → view-tree wineserver, and
+1. **That run changes three things at once:** GE 10 → GE 11 (its sync backend and section backing; not MR 7871,
+   which GE 10-34 has already, fact 2), stock → view-tree wineserver, and
    your env → Vice-Tay's profile.
    - If it lands, you won't know which part did it.
    - If one part regresses, the gain hides it. That happened with RTX3090's fast bundle (3.7-6.2 s/frame).
@@ -80,7 +88,7 @@ Agree with the direction: the view-tree is the biggest Linux lead. Four correcti
 ## Next tests on the collaborator's box (no code first)
 | # | Run | Compare (via `ab-table.py`) |
 |---|---|---|
-| 1 | stock GE 10-34 (existing baseline) → stock GE-Proton11-14 | p50, `mean_ask_ms` (MR 7871) |
+| 1 | stock GE 10-34 (existing baseline) → stock GE-Proton11-15 (its view tree ships with it) | p50, `map_ms`, wineserver's CPU share |
 | 2 | GE-Proton11-14 → GE-Proton11-14-viewtree | p50, copies, guard wait, protections |
 | 3 | + `VICTORY_TITLE_WRITE_RANGE`, then + `VICTORY_UNDER_PARTS` (each alone, with `_CHECK`) | requests/frame on the 182 MB buffer, guard wait |
 | 4 | + Vice-Tay env switches one by one (`LAND_THREADS`, `CARD_STEPS`, `JOIN_COPIES`, `THIN`, `UPLOAD_AHEAD`, `INDIRECT_BATCH`, `MAP_THREADS`) | p50, plus a correctness check (`VICTORY_UPCOPY_CHECK=1` once) |

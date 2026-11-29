@@ -108,6 +108,8 @@ Do **not** merge the megafork or RDNA4 branches with git. Port their commits as 
   - GE master carries an equivalent patch (em-fixups `0078`): 140 → 42 µs per map+unmap at 20k views.
 - **One switch can test both no-code fixes.** A GE-Proton 11 build is Wine-11-based, so it should also contain MR
   7871 (UFFD write-watch).
+  - Correction (2026-11-29): GE-Proton10-34's Wine has that write watch already (`STATUS.md` fact 2), so this
+    step separates the view tree, not MR 7871. On GE 10, `WINE_DISABLE_KERNEL_WRITEWATCH=1` shows what it is worth.
   - Step 1: collaborator's baseline on stock GE 10-34 → stock GE-Proton11 → GE-Proton11 + view-tree.
   - That separates the MR 7871 effect from the view-tree effect.
 - **Overlap with RDNA4's `WINE_MAP`.** Both attack wineserver's view-list walk under `virtual_mutex`. Measure the

@@ -11,9 +11,11 @@
       peak of the memory columns
   frames.py report RUN.log
       what a test run's log (scripts/linux/play.sh) says, to paste as it is:
-      the switches beyond the launcher's defaults, the frame line, refused and
-      lost pipelines, pipelines from pieces, the readings the next ports wait
-      for, and errors. Paths are left out.
+      the switches beyond the launcher's defaults and Wine's wait settings, the
+      frame line, refused and lost pipelines, pipelines from pieces, the
+      readings the next ports wait for, and errors; from the per-second log
+      beside it (RUN.framelog.csv, FRAMES=1), Wine's calls and the waits per
+      frame over the run's 60 s after 10 s. Paths are left out.
 
 --skip drops the first S seconds (warm-up; default 10), --seconds keeps the
 S seconds after that (default: all). Definitions:
@@ -31,6 +33,16 @@ import statistics
 import sys
 
 MEMORY_COLUMNS = ("ram_resident_mb", "ram_commit_mb", "vram_used_mb", "shared_used_mb")
+# Wine's calls the layer counts (VICTORY_WINE_COUNT=1; crates/victory-gpu/src/wincount.rs),
+# a <name>_n and a <name>_ms column each, per frame.
+WINE_CALLS = ("protect", "faults", "watch", "query", "map", "alloc")
+# Where a frame's time goes and what it waits for, ms per frame (framelog.rs COLUMNS).
+WAIT_COLUMNS = (
+    "frame_ms", "preparing_ms", "copy_ms", "ask_ms", "flights_wait_ms", "gpu_wait_ms",
+    "lock_wait_ms", "after_send_ms", "card_idle_ms",
+)
+# Wine's wait settings (Proton's own launcher sets all three; play.sh none).
+WINE_SYNC = re.compile(r"(WINEFSYNC|WINEESYNC|WINENTSYNC)=(.*)$")
 
 
 def complete_lines(path):
@@ -225,6 +237,8 @@ def report(path, defaults):
     if proton:
         version = re.search(r"\(([^)]*)\)", proton)
         out.append("proton: " + scrub(version.group(1) if version else "?"))
+    sync = sorted(f"{m.group(1)}={m.group(2)}" for m in map(WINE_SYNC.match, head) if m)
+    out.append("wine wait settings: " + (" ".join(sync) if sync else "none set"))
     switches = []
     for h in head:
         m = re.match(r"(VICTORY_[A-Z0-9_]+)=(.*)$", h)
@@ -297,6 +311,8 @@ def report(path, defaults):
         + " (send_ms: frames.py windows on the framelog)"
     )
 
+    out.extend(per_frame(path))
+
     errors = [text for level, text in messages if level == "ERROR"]
     problems = [line for line in lines if "panicked" in line or "device removed" in line]
     out.append(f"errors: {len(errors)} ERROR lines, {len(problems)} lines with a panic or a device removal")
@@ -307,6 +323,38 @@ def report(path, defaults):
             shown.append(text)
     for text in shown[:5]:
         out.append("  " + text)
+    return out
+
+
+def per_frame(log_path, skip_s=10.0, seconds=60.0):
+    """Lines on the per-second log beside a run's log (play.sh names it RUN.framelog.csv):
+    Wine's calls and the waits, per frame, over the span playtest.sh compares."""
+    beside = log_path[: -len(".log")] + ".framelog.csv" if log_path.endswith(".log") else None
+    if not beside or not os.path.exists(beside):
+        return ["per frame: no framelog beside the log (FRAMES=1 writes it)"]
+    try:
+        rows = read_windows(beside, skip_s, seconds)
+    except ValueError:
+        rows = []
+    if not rows:
+        return [f"per frame: no framelog lines after the first {skip_s:g} s"]
+    means = dict(window_means(rows)[0])
+    span = f"{len(rows)} s after {skip_s:g} s"
+    out = []
+    if any(means.get(f"{name}_n", 0.0) > 0 for name in WINE_CALLS):
+        parts = []
+        for name in WINE_CALLS:
+            n, ms = means.get(f"{name}_n"), means.get(f"{name}_ms")
+            if n is None or ms is None:
+                continue
+            each = f", {ms / n * 1000:.0f} us each" if n > 0 else ""
+            parts.append(f"{name} {n:.0f} ({ms:.1f} ms{each})")
+        out.append(f"Wine calls per frame ({span}): " + "; ".join(parts))
+    else:
+        out.append(f"Wine calls per frame ({span}): not counted (VICTORY_WINE_COUNT=1, which FRAMES=1 sets)")
+    waits = [f"{c[: -len('_ms')]} {means[c]:.1f}" for c in WAIT_COLUMNS if c in means]
+    if waits:
+        out.append(f"ms per frame ({span}): " + ", ".join(waits))
     return out
 
 

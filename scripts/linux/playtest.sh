@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the test checklist's runs one after another (confirmations 008, 009 and 011): the
+# Runs the test checklist's runs one after another (confirmations 008 to 012): the
 # baseline first, then one switch each against it, every run through play.sh with
 # FRAMES=1. What to send back goes into one file: each run's report
 # (scripts/bench/frames.py report) and its frame times against the baseline's.
@@ -7,10 +7,14 @@
 #   scripts/linux/playtest.sh [--list] [--dry-run] [RUN ...] [-- <args for play.sh>]
 #
 # RUN is one of the names --list shows (default: the runs marked "default", in that
-# order). The baseline runs first whatever is named. Two runs are never in the
-# default list, because they wait on an earlier answer:
+# order). The baseline runs first whatever is named. Three runs are never in the
+# default list:
 #   gpuonly   only once the gpucheck run's report says 0 writes by title code
 #   winemap   only once scripts/linux/wine-tests.sh passed
+#   bigdirect only in a session of its own on a release build, baseline and all:
+#             VICTORY_EXE=<release victory.exe> scripts/linux/playtest.sh bigdirect
+#             (the diag build's allocator keeps no big blocks: there it is the
+#             baseline again)
 #
 # Each run: the same save and the same spot, the window focused, 10 s still, then
 # 60 s; quit the title to go on to the next. Environment as play.sh (PROTON,
@@ -32,10 +36,11 @@ pieces|VICTORY_PIPELINE_PIECES=1|yes|pipelines from pieces, graphics; fills the 
 refusing|VICTORY_PIPELINE_PIECES=1 VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1|yes|the same, refusing those stages (009 run 3 C; after pieces)
 meshstrict|VICTORY_MESH_OUTPUT_STRICT=1|yes|which dropped draws are oversized mesh shaders (008 Q24)
 gpucheck|VICTORY_GPU_ONLY=check|yes|whether title code writes the render-target pool (008 run 2)
-bigdirect|VICTORY_BIG_DIRECT=1|yes|big allocations outside the heap lock (008 run 6)
+bigdirect|VICTORY_BIG_DIRECT=1|no|big allocations outside the heap lock (008 run 6); a release build only, see --help
 dswake|VICTORY_DSTORAGE_WAKE=one|yes|one DirectStorage worker woken per command (008 run 6)
 batch1|VICTORY_INDIRECT_BATCH=1|yes|a dispatch ends a batch of clamped indirect arguments (the launcher sets 2, which keeps it open until the title waits): whether the sea surface still drops out for a frame, and what it costs (011)
 picked|VICTORY_PICKED_WRITES=1|yes|buffers shaders write through views they pick are declared: torn or flashing triangles (011)
+fastsync|WINEFSYNC=1 WINEESYNC=1 WINENTSYNC=1|yes|Wine fast waits, set as the proton launcher sets them for every game (play.sh sets none): frame times, and the waits per frame in the report (012)
 rtresolve|VICTORY_RT_RESOLVE=1|yes|ray-tracing resolve passes run, every ray a miss: magenta blocks and stepped bars in shade; its first run builds ~1,000 more pipelines, so its frame times are slow at first (011)
 gpuonly|VICTORY_GPU_ONLY=1|no|the render-target pool left to the card (008 run 3)
 winemap|VICTORY_GPU_ONLY=1 VICTORY_WINE_MAP=1|no|title pages mapped by the host (008 run 5)'

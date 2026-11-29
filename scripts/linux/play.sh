@@ -30,6 +30,11 @@
 #                 is handed to Wine as Z:\...
 #   Any VICTORY_*, VKD3D_*, DXVK_*, WINE* variable already set wins over the
 #   defaults below.
+#   WINEFSYNC, WINEESYNC, WINENTSYNC: Wine's fast waits. Proton's own launcher
+#                 sets all three; this script runs wine itself and sets none,
+#                 until a run says (scripts/linux/playtest.sh, run fastsync).
+#                 Each run starts its own wineserver, so they can change between
+#                 runs.
 #
 # Nothing here is title-specific: no paths, names or bytes of a game.
 set -euo pipefail
@@ -147,6 +152,17 @@ if [ -n "${DLL_DIR:-}" ]; then
     for dll in d3d12.dll d3d12core.dll dxgi.dll d3dcompiler_47.dll; do
         if [ -f "$DLL_DIR/$dll" ]; then cp -f "$DLL_DIR/$dll" "$(dirname "$VICTORY_EXE")/"; fi
     done
+fi
+
+# 5. A wineserver of its own. One still up for this prefix keeps the waits it
+#    was started with (WINEFSYNC, WINEESYNC), and Wine ends a process that asks
+#    for other ones ("Server is running with WINEFSYNC but this process is not,
+#    ... restart wineserver"). The run before may have had others, and the
+#    prefix's making above goes through Proton's launcher, which sets them.
+WINESERVER="$PROTON/files/bin/wineserver"
+if [ -x "$WINESERVER" ]; then
+    "$WINESERVER" -k >/dev/null 2>&1 || true
+    "$WINESERVER" -w >/dev/null 2>&1 || true
 fi
 
 mkdir -p "$LOG_DIR" "$VKD3D_SHADER_CACHE_PATH"

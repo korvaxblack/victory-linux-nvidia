@@ -90,6 +90,8 @@ cannot be write-watched"). Windows write-watch, and so MR 7871, covers only priv
 
 ## 5. Suggested order for the collaborator's box
 1. **Proton 11 re-run of the baseline,** no code change. Tests MR 7871 on the asks.
+   (Correction, 2026-11-29: GE-Proton10-34 has MR 7871's write watch already, `STATUS.md` fact 2. On GE 10,
+   `WINE_DISABLE_KERNEL_WRITEWATCH=1` is the A/B for the asks.)
 2. **A/B `TITLE_WRITE_RANGE`, then `UNDER_PARTS`,** with `_CHECK`. Tests request shrinking on the 15.5× buffer.
 3. **WINE_MAP port** (phase 2), measuring the guard-wait, protections and asks terms.
 4. **Track 2,** with the title-fence constraint.
