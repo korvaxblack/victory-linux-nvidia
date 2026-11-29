@@ -2359,8 +2359,20 @@ fn is_view(start: usize, end: usize) -> bool {
 fn protect(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
-    protect_here(g, from, to, soft);
+    if here_guard() {
+        protect_here(g, from, to, soft);
+    }
     cover(g, from, to);
+}
+
+/// `VICTORY_PROTECT_HERE=0`: the title's own view is left writable; only the
+/// other views of its pages are guarded. An experiment (the collaborator's
+/// run B collapsed frames to seconds with it, notes/GUARD-HANDOFF-REVIEW.md):
+/// the write watch still answers for the title's own writes, so a copy made
+/// meanwhile may be torn. On (guarded) unless set to 0.
+fn here_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PROTECT_HERE").is_none_or(|v| v != "0"))
 }
 
 /// Views of one page past which its views are not guarded together.

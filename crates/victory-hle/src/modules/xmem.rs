@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_IMAGE,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
@@ -2726,6 +2726,61 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
+/// Console addresses stop below 1 TiB: everything above is the layer's own.
+const CONSOLE_ADDRESS_END: usize = 1 << 40;
+
+/// `VICTORY_TITLE_COMMITTED=1` (off by default): the title is told its own
+/// committed memory ([`title_committed`]) as what it uses, in place of the
+/// whole process's commit. Off until measured under Proton, where the
+/// address-space walk asks Wine about every region.
+fn title_committed_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_COMMITTED").is_some_and(|v| v == "1"))
+}
+
+/// The memory the title itself holds: its committed pages below
+/// [`CONSOLE_ADDRESS_END`] that are not images. The whole process's figure
+/// (`PagefileUsage`) also counts the layer's images, heaps and the card's
+/// staging, so a title that budgets its streaming from it believes it is far
+/// over its limit. Counted at most every 250 ms. From the collaborator's
+/// code-drop (bf50ac1e).
+fn title_committed() -> usize {
+    use std::sync::{LazyLock, Mutex};
+    static COUNTED: LazyLock<Mutex<Option<(std::time::Instant, usize)>>> = LazyLock::new(|| Mutex::new(None));
+    const HOLD: std::time::Duration = std::time::Duration::from_millis(250);
+    let mut cached = COUNTED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, bytes)) = *cached
+        && at.elapsed() < HOLD
+    {
+        return bytes;
+    }
+    let total = count_title_committed();
+    *cached = Some((std::time::Instant::now(), total));
+    total
+}
+
+/// [`title_committed`], counted now.
+fn count_title_committed() -> usize {
+    let mut total = 0usize;
+    let mut at = 0x1_0000usize;
+    while at < CONSOLE_ADDRESS_END {
+        let mut m = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: our own process and a sized structure.
+        let asked = unsafe {
+            VirtualQueryEx(GetCurrentProcess(), at as *const _, &mut m, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        if asked == 0 {
+            break;
+        }
+        let size = m.RegionSize.max(1);
+        if m.State == MEM_COMMIT && m.Type != MEM_IMAGE {
+            total += size;
+        }
+        at = at.saturating_add(size);
+    }
+    total
+}
+
 /// The title's budget and our process's commit as what it uses. No tools
 /// memory: a retail console.
 // shortcut: all fields are filled whatever the flags ask for, and use is
@@ -2744,7 +2799,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: if title_committed_on() { title_committed() } else { counters.PagefileUsage },
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
@@ -2868,6 +2923,38 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    /// A committed private region below 1 TiB is counted as the title's, and its
+    /// release takes it off again; the count is the whole of it, not a part.
+    #[test]
+    fn title_committed_counts_a_committed_region() {
+        const SIZE: usize = 64 << 20;
+        // Below 1 TiB, where the title's memory is placed: a plain allocation
+        // may land above it (Windows CI put one at 0x1b0_32e2_0000).
+        let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: std::ptr::null_mut(),
+            HighestEndingAddress: (CONSOLE_ADDRESS_END - 1) as *mut c_void,
+            Alignment: 0,
+        };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        // SAFETY: a fresh reservation of our own, released below; the parameter
+        // points at `requirements`, which outlives the call.
+        let p = unsafe {
+            VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE, &mut parameter, 1)
+        };
+        assert!(!p.is_null());
+        assert!((p as usize) + SIZE <= CONSOLE_ADDRESS_END, "allocated above 1 TiB: {p:?}");
+        let mut m = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: our own process and a sized structure.
+        let asked = unsafe { VirtualQueryEx(GetCurrentProcess(), p, &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        assert_ne!(asked, 0);
+        assert_eq!((m.State, m.Type == MEM_IMAGE), (MEM_COMMIT, false));
+        assert!(count_title_committed() >= SIZE);
+        // SAFETY: released whole, as reserved.
+        assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
     }
 
     #[test]

@@ -820,6 +820,14 @@ fn apply_title_patches(
             names.push(p.name.to_owned());
         }
     }
+    // The title's stall watchdog (`victory_game::KnownBuild::watchdog`), whatever
+    // the upscaler choice: disarmed unless VICTORY_KEEP_WATCHDOG is set.
+    if std::env::var_os("VICTORY_KEEP_WATCHDOG").is_none() {
+        for p in build.map_or(&[][..], |b| b.watchdog) {
+            patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
+            names.push(p.name.to_owned());
+        }
+    }
     let spec = std::env::var("VICTORY_TITLE_PATCH").unwrap_or_default();
     for one in spec.split(',').filter(|p| !p.trim().is_empty()) {
         let parts: Vec<&str> = one.split(':').collect();
