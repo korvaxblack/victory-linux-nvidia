@@ -9,6 +9,11 @@
   frames.py windows RUN.framelog.csv [--skip S] [--seconds S]
       per-second log (VICTORY_FRAMELOG): the mean of every column, and the
       peak of the memory columns
+  frames.py report RUN.log
+      what a test run's log (scripts/linux/play.sh) says, to paste as it is:
+      the switches beyond the launcher's defaults, the frame line, refused and
+      lost pipelines, pipelines from pieces, the readings the next ports wait
+      for, and errors. Paths are left out.
 
 --skip drops the first S seconds (warm-up; default 10), --seconds keeps the
 S seconds after that (default: all). Definitions:
@@ -20,6 +25,9 @@ Standard library only.
 import argparse
 import csv
 import math
+import os
+import re
+import statistics
 import sys
 
 MEMORY_COLUMNS = ("ram_resident_mb", "ram_commit_mb", "vram_used_mb", "shared_used_mb")
@@ -162,6 +170,146 @@ def compare(a_runs, b_runs):
     return rows
 
 
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# A line of the layer's log: time, level, target, then the message and its fields.
+TRACED = re.compile(r"^\S+\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s+[\w:]+: (.*)$")
+# Unix and Windows paths, of two parts or more.
+PATHS = re.compile(r"(?:[A-Za-z]:\\|\\\\|~?/)[^\s,;:'\"()]+(?:[\\/][^\s,;:'\"()]+)+")
+FRAME = re.compile(
+    r"([\d.]+) fps, ([\d.]+) ms/frame .*?([\d.]+) draws/frame, dropped ([\d.]+) without a host pipeline \((\d+) being made\)"
+)
+
+
+def scrub(text, most=400):
+    """`text` without paths, cut to `most` characters."""
+    text = PATHS.sub("<path>", text)
+    return text if len(text) <= most else text[: most - 3] + "..."
+
+
+def launcher_defaults(play_rs):
+    """The switches `victory play` sets by default (apps/victory/src/play.rs,
+    SETTINGS), as play.sh reads them."""
+    try:
+        with open(play_rs) as f:
+            text = f.read()
+    except OSError:
+        return {}
+    block = re.search(r"^const SETTINGS.*?^\];", text, re.S | re.M)
+    pairs = re.findall(r'\("(VICTORY_[A-Z0-9_]+)", "([^"]*)"\)', block.group(0) if block else "")
+    return dict(pairs)
+
+
+def report(path, defaults):
+    """The lines of a report on the run whose log is `path` (play.sh's)."""
+    raw = complete_lines(path)
+    lines = [ANSI.sub("", line) for line in raw]
+    head = [line[2:] for line in lines if line.startswith("# ")]
+    messages = []
+    for line in lines:
+        m = TRACED.match(line)
+        if m:
+            messages.append((m.group(1), m.group(2)))
+
+    def last(*parts):
+        found = [text for _, text in messages if all(p in text for p in parts)]
+        return found[-1] if found else None
+
+    def count(*parts):
+        return sum(1 for _, text in messages if all(p in text for p in parts))
+
+    out = ["victory run report (scripts/bench/frames.py report)"]
+    built = next((h for h in head if "victory-linux play.sh," in h), None)
+    if built:
+        out.append("build: " + scrub(built.split("victory-linux play.sh, ", 1)[1]))
+    proton = next((h for h in head if h.startswith("proton ")), None)
+    if proton:
+        version = re.search(r"\(([^)]*)\)", proton)
+        out.append("proton: " + scrub(version.group(1) if version else "?"))
+    switches = []
+    for h in head:
+        m = re.match(r"(VICTORY_[A-Z0-9_]+)=(.*)$", h)
+        if not m or PATHS.search(m.group(2)) or m.group(2).startswith("/"):
+            continue
+        if defaults.get(m.group(1)) != m.group(2):
+            switches.append(f"{m.group(1)}={m.group(2)}")
+    out.append("switches beyond the defaults: " + (" ".join(switches) if switches else "none"))
+
+    frames = [FRAME.search(text) for _, text in messages]
+    frames = [f for f in frames if f]
+    if frames:
+        kept = frames[-60:]
+        med = lambda i: statistics.median(float(f.group(i)) for f in kept)  # noqa: E731
+        out.append(
+            f"frame line ({len(frames)} in all; median of the last {len(kept)}): {med(1):.1f} fps, "
+            f"{med(2):.1f} ms/frame, {med(3):.0f} draws/frame, dropped {med(4):.0f} without a host pipeline, "
+            f"{kept[-1].group(5)} being made at the end"
+        )
+    else:
+        out.append("frame line: none (did the title reach a frame?)")
+
+    mesh = count("host mesh pipeline refused")
+    other = count("host pipeline refused")  # (the mesh line reads "host mesh pipeline refused")
+    out.append(
+        f"pipelines refused by the host: {mesh} mesh, {other} other; {count('0x80070057')} lines with 0x80070057; "
+        f"{count('making ended its worker')} whose making ended its worker"
+    )
+    calls = {}
+    for _, text in messages:
+        if "a pipeline creation method that is not implemented" in text:
+            slot = re.search(r"slot=(0x[0-9a-f]+)", text)
+            n = re.search(r"calls=(\d+)", text)
+            if slot and n:
+                calls[slot.group(1)] = max(calls.get(slot.group(1), 0), int(n.group(1)))
+    if calls:
+        out.append(
+            "creation methods answered 'not implemented', calls (logged at 1-4 and powers of two): "
+            + ", ".join(f"{k} {v}+" for k, v in sorted(calls.items()))
+        )
+    pieces = last("pipelines from pieces:")
+    if pieces:
+        out.append("pieces: " + scrub(pieces.split("pipelines from pieces: ", 1)[1]))
+        reasons = []
+        for _, text in messages:
+            if "a pipeline is not made from its pieces:" in text:
+                why = text.split("a pipeline is not made from its pieces: ", 1)[1].split(" (logged once", 1)[0]
+                if why not in reasons:
+                    reasons.append(why)
+        for why in reasons:
+            out.append("  refused: " + scrub(why, 200))
+        out.append(f"  pipelines from pieces named with dropped draws: {count('a pipeline from pieces has no host pipeline')}")
+    gpu_only = last("VICTORY_GPU_ONLY=check:")
+    if gpu_only:
+        out.append("GPU_ONLY check: " + scrub(gpu_only))
+
+    by_address = last("title memory by address:", "copies in all")
+    m = by_address and re.search(r"(\d+) copies in all; per frame ([\d.]+) dispatches that read", by_address)
+    out.append(
+        "R1 memory by address: " + (f"{m.group(1)} copies in all, {m.group(2)} dispatches that read per frame" if m else "no line")
+    )
+    merged = last("title bytes put in under flights' shader writes per frame")
+    m = merged and re.search(r"([\d.]+) pages looked at", merged)
+    out.append("R2 merges: " + (f"{m.group(1)} pages looked at per frame" if m else "no line"))
+    split = last("preparing per frame, the submitting thread:")
+    m = split and re.search(r"refreshes ([\d.]+) in ([\d.]+) flushes of ([\d.]+)", split)
+    out.append(
+        "R3 refreshes: "
+        + (f"{m.group(1)} in {m.group(2)} flushes of {m.group(3)} per frame" if m else "no line")
+        + " (send_ms: frames.py windows on the framelog)"
+    )
+
+    errors = [text for level, text in messages if level == "ERROR"]
+    problems = [line for line in lines if "panicked" in line or "device removed" in line]
+    out.append(f"errors: {len(errors)} ERROR lines, {len(problems)} lines with a panic or a device removal")
+    shown = []
+    for text in errors + [ANSI.sub("", p) for p in problems]:
+        text = scrub(text, 240)
+        if text not in shown:
+            shown.append(text)
+    for text in shown[:5]:
+        out.append("  " + text)
+    return out
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -170,6 +318,8 @@ def main(argv=None):
         q.add_argument("file")
         q.add_argument("--skip", type=float, default=10.0)
         q.add_argument("--seconds", type=float)
+    r = sub.add_parser("report")
+    r.add_argument("file")
     c = sub.add_parser("compare")
     c.add_argument("--a", nargs="+", required=True)
     c.add_argument("--b", nargs="+", required=True)
@@ -178,6 +328,11 @@ def main(argv=None):
     args = p.parse_args(argv)
     out = sys.stdout
 
+    if args.cmd == "report":
+        here = os.path.dirname(os.path.abspath(__file__))
+        defaults = launcher_defaults(os.path.join(here, "..", "..", "apps", "victory", "src", "play.rs"))
+        out.write("\n".join(report(args.file, defaults)) + "\n")
+        return
     if args.cmd == "summary":
         times = read_times(args.file, args.skip, args.seconds)
         if not times:

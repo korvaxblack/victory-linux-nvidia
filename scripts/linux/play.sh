@@ -17,8 +17,12 @@
 #                 copied beside victory.exe when set
 #   VL_HOME       where prefixes and logs go (default ~/.local/share/victory-linux)
 #   PREFIX        Wine prefix (default $VL_HOME/prefix-<Proton version>)
+#   PLAY_STAMP    the run's name in its files' names (default: date and time;
+#                 scripts/linux/playtest.sh names its runs)
 #   NET=1         allow network access (default: none, loopback only, via
 #                 `unshare -rn`; the title's crash reporter sends data out)
+#   After the run, the log's report is written beside it (play-<stamp>.report.txt,
+#   scripts/bench/frames.py report): what to send back, without paths.
 #   FRAMES=1      benchmark logs beside the run's log: VICTORY_FRAMETIME (a line
 #                 a present) and VICTORY_FRAMELOG (a line a second, with Wine's
 #                 memory calls counted: VICTORY_WINE_COUNT=1), read by
@@ -37,7 +41,7 @@ DRY=0
 TITLE_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
         --series-s) CONSOLE=series-s ;;
         --series-x) CONSOLE=series-x ;;
         --dry-run) DRY=1 ;;
@@ -73,7 +77,7 @@ VL_HOME="${VL_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/victory-linux}"
 PROTON_VERSION="$(awk '{print $2}' "$PROTON/version" 2>/dev/null || echo unknown)"
 PREFIX="${PREFIX:-$VL_HOME/prefix-$PROTON_VERSION}"
 LOG_DIR="$VL_HOME/logs"
-STAMP="$(date +%Y%m%d-%H%M%S)"
+STAMP="${PLAY_STAMP:-$(date +%Y%m%d-%H%M%S)}"
 
 # A Unix path as Wine names it (Z: is / in a Proton prefix).
 winpath() { printf 'Z:%s' "$(realpath -m "$1" | sed 's|/|\\|g')"; }
@@ -160,4 +164,12 @@ if [ "${NET:-0}" = 1 ]; then
 else
     unshare -rn sh -c 'ip link set lo up 2>/dev/null; exec "$@"' sh "${CMD[@]}" 2>&1 | tee -a "$LOG"
 fi
-exit "${PIPESTATUS[0]}"
+status="${PIPESTATUS[0]}"
+# What to send back: the run's report, without paths (scripts/bench/frames.py report).
+if command -v python3 >/dev/null 2>&1; then
+    REPORT="${LOG%.log}.report.txt"
+    if python3 "$REPO_DIR/scripts/bench/frames.py" report "$LOG" > "$REPORT" 2>&1; then
+        echo "report   $REPORT (paste it as it is)"
+    fi
+fi
+exit "$status"

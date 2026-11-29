@@ -121,5 +121,174 @@ class Windows(unittest.TestCase):
         self.assertEqual([r["at_s"] for r in frames.read_windows(path, skip_s=5)], [5.0, 10.0])
 
 
+def traced(level, target, message, **fields):
+    """A line of the layer's log as play.sh captures it: coloured, the
+    message then its fields."""
+    f = "".join(f" \x1b[3m{k}\x1b[0m\x1b[2m=\x1b[0m{v}" for k, v in fields.items())
+    return (
+        f"\x1b[2m2026-11-29T08:00:00.000000Z\x1b[0m \x1b[32m{level:>5}\x1b[0m "
+        f"\x1b[2m{target}\x1b[0m\x1b[2m:\x1b[0m {message}{f}"
+    )
+
+
+class Report(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def run_report(self, lines, defaults=None):
+        path = write(self.dir.name, "play.log", "\n".join(lines) + "\n")
+        return "\n".join(frames.report(path, defaults or {}))
+
+    def test_a_run_reads_back(self):
+        frame = lambda fps, ms, dropped: traced(  # noqa: E731
+            "INFO", "victory_gpu::host",
+            f"{fps} fps, {ms} ms/frame (120.0 preparing: copies 90.0 ms 300.0 MB, textures 1.0 ms 2.0 MB; 5.0 on the "
+            f"GPU; 1.0 copying back 0.1 MB), 4500 draws/frame, dropped {dropped} without a host pipeline (3 being made) and "
+            "0 indirect (0 of all these left out on purpose: ray-tracing passes without the structure builder)",
+        )
+        lines = [
+            "# 2026-11-29T08:00:00+00:00 victory-linux play.sh, ec775115 Merge pull request #30",
+            "# proton /media/someone/steam/GE-Proton11-14/proton (GE-Proton11-14), prefix /media/someone/pfx, console x",
+            "# VICTORY_FRAMELOG=/media/someone/logs/play.framelog.csv",
+            "# VICTORY_LOOPS_WAVE=1",
+            "# VICTORY_PIPELINE_PIECES=1",
+            "fixme:ntdll:NtQuerySystemInformation info_class SYSTEM_PERFORMANCE_INFORMATION",
+            frame(6.0, 166.0, 40),
+            frame(6.4, 156.0, 30),
+            frame(6.2, 160.0, 35),
+            traced("WARN", "victory_gpu::pipeline::host",
+                   "host mesh pipeline refused", error="The parameter is incorrect. (0x80070057)", shaders="[x]"),
+            traced("WARN", "victory_gpu::pipeline::host", "host pipeline refused", error="E_FAIL", shaders="[y]"),
+            traced("WARN", "victory_gpu::device",
+                   "a pipeline creation method that is not implemented: the title goes without this pipeline",
+                   slot="0x1c8", calls=1024),
+            traced("WARN", "victory_gpu::device",
+                   "a pipeline is not made from its pieces: a stage that does not translate (logged once for this "
+                   "reason; counted on the frame line)", slot="0x1c8", calls=7),
+            traced("INFO", "victory_gpu::pipeline::pieces",
+                   "pipelines from pieces: 12 graphics and 0 compute made, 7 refused (most: 7 a stage that does not "
+                   "translate); since the start 40 + 0 made, 9 refused, 3 with dropped draws"),
+            traced("WARN", "victory_gpu::pipeline", "a pipeline from pieces has no host pipeline, its draw is dropped: x"),
+            traced("INFO", "victory_gpu::memory",
+                   "title memory by address: 10 pages (1 MB) in 2 arenas (1 MB on the card of at most 4096, 0 MB in "
+                   "shared memory), 812 copies in all; per frame 3 dispatches that read, 0 that build"),
+            traced("INFO", "victory_gpu::host",
+                   "title bytes put in under flights' shader writes per frame (VICTORY_LATE_WAIT=2): 0 pages looked at, "
+                   "0 changed runs, 0.00 MB"),
+            traced("INFO", "victory_gpu::host",
+                   "preparing per frame, the submitting thread: 100.0 ms in its submissions: 2.0 asking the write watch "
+                   "(1.0 of them finding what to ask), 0.0 putting the title's bytes under flights' writes, 50.0 in the "
+                   "lists' steps (refreshes 40.0 in 300 flushes of 900, 10 of them known to copy nothing)"),
+            traced("ERROR", "victory_gpu::host", "something failed reading /media/someone/game/file.bin"),
+            "thread 'victory-pipelines-3' panicked at crates\\victory-gpu\\src\\x.rs:1:1:",
+        ]
+        text = self.run_report(lines, {"VICTORY_LOOPS_WAVE": "1"})
+        self.assertIn("build: ec775115 Merge pull request #30", text)
+        self.assertIn("proton: GE-Proton11-14", text)
+        self.assertIn("switches beyond the defaults: VICTORY_PIPELINE_PIECES=1\n", text)
+        self.assertIn("median of the last 3): 6.2 fps, 160.0 ms/frame, 4500 draws/frame, dropped 35", text)
+        self.assertIn("3 being made at the end", text)
+        self.assertIn("pipelines refused by the host: 1 mesh, 1 other; 1 lines with 0x80070057", text)
+        self.assertIn("0x1c8 1024+", text)
+        self.assertIn("pieces: 12 graphics and 0 compute made", text)
+        self.assertIn("  refused: a stage that does not translate\n", text)
+        self.assertIn("named with dropped draws: 1", text)
+        self.assertIn("R1 memory by address: 812 copies in all, 3 dispatches that read per frame", text)
+        self.assertIn("R2 merges: 0 pages looked at per frame", text)
+        self.assertIn("R3 refreshes: 40.0 in 300 flushes of 900 per frame", text)
+        self.assertIn("errors: 1 ERROR lines, 1 lines with a panic or a device removal", text)
+        # Nothing of where things are on the tester's disk.
+        self.assertNotIn("/media", text)
+        self.assertNotIn("someone", text)
+        self.assertNotIn("\x1b", text)
+
+    def test_a_run_that_never_drew_says_so(self):
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertIn("frame line: none", text)
+        self.assertIn("R1 memory by address: no line", text)
+        self.assertIn("switches beyond the defaults: none", text)
+        self.assertNotIn("pieces:", text)
+
+    def test_the_launchers_defaults_are_read_from_its_source(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        defaults = frames.launcher_defaults(os.path.join(here, "..", "..", "apps", "victory", "src", "play.rs"))
+        self.assertGreater(len(defaults), 20)
+        self.assertTrue(all(k.startswith("VICTORY_") for k in defaults))
+        self.assertEqual(frames.launcher_defaults(os.path.join(self.dir.name, "none.rs")), {})
+
+
+
+FAKE_PLAY = r"""#!/usr/bin/env bash
+# play.sh as the test needs it: a log, frame times and a report under the run's name.
+set -eu
+logs="$VL_HOME/logs"
+mkdir -p "$logs"
+log="$logs/play-$PLAY_STAMP.log"
+{
+    echo "# 2026-11-29T08:00:00+00:00 victory-linux play.sh, abc1234 test build"
+    env | grep -E '^VICTORY_' | sort | sed 's/^/# /'
+} > "$log"
+ms=100
+[ -n "${VICTORY_MESH_LINK:-}" ] && ms=80
+{
+    echo "frame,at_us,frame_us"
+    at=0
+    for i in $(seq 1 1000); do at=$((at + ms * 1000)); echo "$i,$at,$((ms * 1000))"; done
+} > "$logs/play-$PLAY_STAMP.frametime.csv"
+python3 "$FRAMES_PY" report "$log" > "$logs/play-$PLAY_STAMP.report.txt"
+[ -z "${VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED:-}" ] || exit 3
+"""
+
+
+class Playtest(unittest.TestCase):
+    def test_the_runs_go_one_switch_each_and_end_in_one_file(self):
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        script = os.path.join(here, "..", "linux", "playtest.sh")
+        with tempfile.TemporaryDirectory() as d:
+            fake = write(d, "play.sh", FAKE_PLAY)
+            os.chmod(fake, 0o755)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("VICTORY_")}
+            env.update(PLAY_SH=fake, VL_HOME=d, FRAMES_PY=os.path.join(here, "frames.py"))
+            done = subprocess.run(
+                ["bash", script, "meshlink", "refusing"], env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            outs = [f for f in os.listdir(os.path.join(d, "logs")) if f.startswith("playtest-") and f.endswith(".txt")]
+            self.assertEqual(len(outs), 1)
+            with open(os.path.join(d, "logs", outs[0])) as f:
+                text = f.read()
+        self.assertIn("playtest ", text)
+        self.assertIn(": base meshlink refusing", text)
+        sections = text.split("\n== ")[1:]
+        self.assertEqual([s.split(" ", 1)[0] for s in sections], ["base", "meshlink", "refusing"])
+        base, mesh, refusing = sections
+        self.assertIn("VICTORY_ADVISOR_FIRST=0", base)
+        self.assertNotIn("VICTORY_MESH_LINK", base)
+        self.assertIn("VICTORY_MESH_LINK=1", mesh)
+        self.assertNotIn("VICTORY_PIPELINE_PIECES", mesh)
+        self.assertIn("VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1", refusing)
+        self.assertNotIn("VICTORY_MESH_LINK", refusing)
+        # A run that ended badly is said so, and the session goes on.
+        self.assertIn("refusing (VICTORY_PIPELINE_PIECES=1 VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1), exit 3", text)
+        # Each run against the baseline: 100 ms a frame there, 80 with the mesh link.
+        self.assertIn("frame times against the baseline", mesh)
+        self.assertIn("-20.0%", mesh)
+
+    def test_a_switch_set_already_stops_the_session(self):
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        script = os.path.join(here, "..", "linux", "playtest.sh")
+        env = dict(os.environ, VICTORY_MESH_LINK="1")
+        done = subprocess.run(["bash", script, "--dry-run"], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("VICTORY_MESH_LINK is set", done.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
