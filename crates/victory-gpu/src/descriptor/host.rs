@@ -6937,7 +6937,13 @@ mod tests {
             return; // no host GPU here
         };
         let memory = vec![0u64; 1 << 13];
-        let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        // Where the heap put `memory` decides where the 456-byte elements fall in its window: a
+        // start 8 bytes past a multiple of 456 there is on an element (the view is made on the
+        // window, rightly), which about 1 in 57 runs drew. Such starts are passed over.
+        let start = (0..4u64)
+            .map(|i| (memory.as_ptr() as u64).next_multiple_of(4096) + i * 4096)
+            .find(|&s| crate::shadow::find(s + 8, 4 * 456).is_some_and(|w| w.offset(s + 8) % 456 != 0))
+            .expect("a start off its window's elements");
         // SAFETY: a plain CPU-side heap of one view.
         let cpu: ID3D12DescriptorHeap = unsafe {
             host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
