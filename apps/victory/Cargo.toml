@@ -35,6 +35,9 @@ diagnostics = [
     "victory-loader/diagnostics",
     "victory-shader/diagnostics",
 ]
+# mimalloc linked in: `VICTORY_HEAP=mi` then chooses it as the process's heap (victory-gpu's `mimalloc`).
+# scripts/linux/build-xwin.sh puts it into the diag build; --mimalloc into a release build.
+mimalloc = ["victory-hle/mimalloc"]
 
 [lints]
 workspace = true

@@ -65,3 +65,15 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked
+      # victory-gpu's tests again in a build with mimalloc linked in, the whole
+      # run on it (VICTORY_HEAP=mi, crates/victory-gpu/src/heap.rs): the two
+      # heaps' own tests, and every other test's blocks from mimalloc.
+      - name: Tests, victory-gpu on mimalloc
+        run: cargo test -p victory-gpu --locked --features mimalloc
+        env:
+          VICTORY_HEAP: mi
+      # The counting allocator of diagnostics builds (what testers run) over
+      # either heap: the allocators' tests alone, the default tests of this
+      # crate do not build its diagnostics code.
+      - name: Tests, the diagnostics allocator on either heap
+        run: cargo test -p victory-gpu --locked --lib --features diagnostics,mimalloc -- heap:: bigalloc:: copystat:: the_allocators_calls_are_counted

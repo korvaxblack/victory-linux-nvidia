@@ -57,6 +57,12 @@ file, without paths:
 - each run's report (`frames.py report`, also written by `play.sh` beside every log as `play-<stamp>.report.txt`);
 - its frame times against the baseline's.
 
+**The layer's heap.** The diag build made by `scripts/linux/build-xwin.sh --diag` has mimalloc linked in.
+`VICTORY_HEAP=mi` makes it the heap of the layer's own code when `victory.exe` starts; unset, the heap is the system's
+(Wine's), as before (`crates/victory-gpu/src/heap.rs`). `scripts/linux/playtest.sh heapmi` compares the two in one
+session; the report's `heap:` line says which heap a run was on. It is not measured yet, and mimalloc keeps freed
+memory with each thread: for memory, compare `ram_resident_mb` over 30 minutes of play with and without it.
+
 ## Licence
 GPL-3.0, inherited from the base (`LICENSE`). `crates/victory-formats/src/bcpack-tables.bin` holds texture-format
 constant tables, inherited from upstream. It is plain data, and the base documents it as its one asset-policy

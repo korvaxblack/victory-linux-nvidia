@@ -58,6 +58,8 @@ tempfile.workspace = true
 [features]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["victory-gpu/diagnostics", "victory-loader/diagnostics", "dep:windows", "dep:windows-core"]
+# mimalloc as the heap `VICTORY_HEAP=mi` chooses (victory-gpu's `mimalloc`).
+mimalloc = ["victory-gpu/mimalloc"]
 
 [lints]
 workspace = true

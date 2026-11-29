@@ -30,6 +30,8 @@ mod copystat;
 /// `VICTORY_BIG_DIRECT=1`: the process's big blocks outside the heap's lock (the release builds' allocator).
 #[cfg_attr(feature = "diagnostics", allow(dead_code))]
 mod bigalloc;
+/// `VICTORY_HEAP=mi` (builds with the `mimalloc` feature): the heap under the process's allocator, chosen at its first allocation.
+mod heap;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]

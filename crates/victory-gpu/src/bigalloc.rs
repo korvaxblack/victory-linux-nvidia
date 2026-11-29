@@ -2,6 +2,8 @@
 //! memory, outside the process heap's lock (`VICTORY_BIG_DIRECT=1`; off by
 //! default: all through the heap, as before). Release builds only: the
 //! diagnostics builds' allocator is the counting one (`crate::copystat`).
+//! The heap under it is the system's, or mimalloc with `VICTORY_HEAP=mi`
+//! (`crate::heap`); the big blocks go around either.
 //! From zeex64/ReVIctory `be01a442`, `c0c63532` (on by default there,
 //! measured on Windows and AMD; here off until measured under Proton).
 //!
@@ -20,7 +22,10 @@
 //! alignment), which its release and its reallocation are given again; the
 //! switch is read once, at the first allocation, without allocating.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use crate::heap::Heap;
+#[cfg(not(feature = "diagnostics"))]
+use std::alloc::GlobalAlloc;
+use std::alloc::Layout;
 
 /// Blocks of this many bytes and more are asked of the system directly.
 pub(crate) const BIG: usize = 1 << 20;
@@ -38,9 +43,9 @@ fn state() -> u8 {
         return state;
     }
     let mut decided = 1;
-    if env_is("VICTORY_BIG_DIRECT", b'1') {
+    if crate::heap::env_is("VICTORY_BIG_DIRECT", "1") {
         decided |= 2;
-        if !env_is("VICTORY_BIG_KEEP", b'0') {
+        if !crate::heap::env_is("VICTORY_BIG_KEEP", "0") {
             decided |= 4;
         }
     }
@@ -67,26 +72,6 @@ fn on() -> bool {
 /// more), and up to [`KEPT_BYTES`] of them kept, none over [`KEPT_LARGEST`].
 fn keeping() -> bool {
     state() & 4 != 0
-}
-
-/// `name=<value>` (one character) in the environment, read without allocating.
-#[cfg(windows)]
-fn env_is(name: &str, value_char: u8) -> bool {
-    use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
-    // (Terminated: one zero more than the name's units.)
-    let mut wide = [0u16; 64];
-    for (to, from) in wide.iter_mut().take(63).zip(name.encode_utf16()) {
-        *to = from;
-    }
-    let mut value = [0u16; 8];
-    // SAFETY: a terminated name and a buffer of the size given.
-    let n = unsafe { GetEnvironmentVariableW(wide.as_ptr(), value.as_mut_ptr(), value.len() as u32) };
-    n == 1 && value[0] == u16::from(value_char)
-}
-
-#[cfg(not(windows))]
-fn env_is(_: &str, _: u8) -> bool {
-    false
 }
 
 /// The size a block of `size` bytes (at least [`BIG`]) is made at: rounded
@@ -176,17 +161,20 @@ fn let_go(at: *mut u8, size: usize, keep_it: bool) {
     system_free(at);
 }
 
-/// How blocks are made: big ones asked directly (`on`), and kept (`keep`).
-/// The process's allocator decides once ([`state`]); tests pick their own.
+/// How blocks are made: big ones asked directly (`on`), and kept (`keep`);
+/// all the others by `heap` (`crate::heap`: the system's, or mimalloc with
+/// `VICTORY_HEAP=mi`). The process's allocator decides each once ([`state`],
+/// `crate::heap::chosen`); tests pick their own.
 #[derive(Clone, Copy)]
 struct Mode {
     on: bool,
     keep: bool,
+    heap: Heap,
 }
 
 impl Mode {
     fn current() -> Mode {
-        Mode { on: on(), keep: keeping() }
+        Mode { on: on(), keep: keeping(), heap: crate::heap::chosen() }
     }
 
     /// Whether a block of `layout` is asked of the system directly.
@@ -201,7 +189,7 @@ impl Mode {
             return make(layout.size(), zeroed, self.keep);
         }
         // SAFETY: the caller's contract, passed on.
-        unsafe { if zeroed { System.alloc_zeroed(layout) } else { System.alloc(layout) } }
+        unsafe { if zeroed { self.heap.alloc_zeroed(layout) } else { self.heap.alloc(layout) } }
     }
 
     /// # Safety
@@ -212,7 +200,7 @@ impl Mode {
             return;
         }
         // SAFETY: the caller's contract, passed on.
-        unsafe { System.dealloc(at, layout) }
+        unsafe { self.heap.dealloc(at, layout) }
     }
 
     /// # Safety
@@ -223,7 +211,7 @@ impl Mode {
         };
         if !self.direct(&layout) && !self.direct(&new) {
             // SAFETY: the caller's contract, passed on.
-            return unsafe { System.realloc(at, layout, size) };
+            return unsafe { self.heap.realloc(at, layout, size) };
         }
         // Made at its class's size: one of the same class fits as it is.
         if self.keep && self.direct(&layout) && self.direct(&new) && class(layout.size()) == class(size) {
@@ -265,14 +253,16 @@ fn system_alloc(_: usize) -> *mut u8 {
 fn system_free(_: *mut u8) {}
 
 /// The process's allocator in builds without the counting one
-/// (`crate::copystat`, diagnostics builds): the system's, with the big
-/// blocks asked for directly. Its calls are counted for the frame log with
-/// `VICTORY_WINE_COUNT=1` (`crate::wincount`; a load each without it).
+/// (`crate::copystat`, diagnostics builds): the heap chosen (`crate::heap`),
+/// with the big blocks asked for directly. Its calls are counted for the
+/// frame log with `VICTORY_WINE_COUNT=1` (`crate::wincount`; a load each
+/// without it).
 #[cfg(not(feature = "diagnostics"))]
 struct Direct;
 
-// SAFETY: blocks go to the system's allocator or to its virtual memory, and
-// each comes back to the one it came from (decided by its layout).
+// SAFETY: blocks go to the process's one heap or to the system's virtual
+// memory, and each comes back to the one it came from (decided by its
+// layout; the heap and the mode are decided once).
 #[cfg(not(feature = "diagnostics"))]
 unsafe impl GlobalAlloc for Direct {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -329,7 +319,7 @@ mod tests {
     /// when asked; one grown within its class stays where it is.
     #[test]
     fn kept_blocks_come_back_for_their_class() {
-        let mode = Mode { on: true, keep: true };
+        let mode = Mode { on: true, keep: true, heap: Heap::System };
         // SAFETY: layouts of non-zero sizes; each block released with its own, in its mode.
         unsafe {
             let layout = Layout::from_size_align(3 * BIG + 100, 16).unwrap();
@@ -346,11 +336,70 @@ mod tests {
     }
 
     /// Big blocks come zeroed, keep what was written over reallocations
-    /// across the threshold either way, and go back to where they came from.
+    /// across the threshold either way, and go back to where they came from,
+    /// over every heap this build has.
     #[test]
     fn big_blocks_keep_their_bytes_across_the_threshold() {
-        for mode in [Mode { on: true, keep: true }, Mode { on: true, keep: false }, Mode { on: false, keep: false }] {
-            big_blocks_in(mode);
+        for heap in crate::heap::tests::heaps() {
+            for (on, keep) in [(true, true), (true, false), (false, false)] {
+                big_blocks_in(Mode { on, keep, heap });
+            }
+        }
+    }
+
+    /// Blocks under the threshold are the mode's heap's, and so are the big
+    /// ones unless they are asked of the system directly; a block that
+    /// crosses the threshold changes hands, and each goes back to its maker
+    /// (mimalloc ends the process when it is handed a block it did not make
+    /// and cannot place; the system's heap fails the release).
+    #[cfg(feature = "mimalloc")]
+    #[test]
+    fn blocks_are_the_modes_heaps_unless_asked_directly() {
+        use crate::heap::tests::in_mimalloc;
+        for heap in crate::heap::tests::heaps() {
+            let mi = heap == Heap::Mi;
+            for (on, keep) in [(true, true), (true, false), (false, false)] {
+                let mode = Mode { on, keep, heap };
+                // SAFETY: layouts of non-zero sizes; each block released with its own, in its mode.
+                unsafe {
+                    let small = Layout::from_size_align(4096, 16).unwrap();
+                    let big = Layout::from_size_align(3 * BIG, 16).unwrap();
+                    let at = mode.alloc(small, false);
+                    assert_eq!(in_mimalloc(at), mi, "{heap:?} {on} {keep}: small");
+                    let grown = mode.realloc(at, small, 3 * BIG);
+                    assert_eq!(in_mimalloc(grown), mi && !on, "{heap:?} {on} {keep}: grown big");
+                    let shrunk = mode.realloc(grown, big, 1000);
+                    assert_eq!(in_mimalloc(shrunk), mi, "{heap:?} {on} {keep}: small again");
+                    mode.dealloc(shrunk, Layout::from_size_align(1000, 16).unwrap());
+                    let zeroed = mode.alloc(big, true);
+                    assert_eq!(in_mimalloc(zeroed), mi && !on, "{heap:?} {on} {keep}: big");
+                    mode.dealloc(zeroed, big);
+                    // More aligned than the system's granularity: never direct.
+                    let aligned = Layout::from_size_align(2 * BIG, 2 * GRANULE).unwrap();
+                    let at = mode.alloc(aligned, false);
+                    assert!(!at.is_null() && (at as usize).is_multiple_of(2 * GRANULE));
+                    assert_eq!(in_mimalloc(at), mi, "{heap:?} {on} {keep}: aligned beyond the granule");
+                    mode.dealloc(at, aligned);
+                }
+            }
+        }
+    }
+
+    /// What a mode lets go of is room for the next block, whichever heap or
+    /// the system made it: every release reaches the block's maker.
+    #[test]
+    fn a_modes_released_blocks_make_room_for_the_next() {
+        for heap in crate::heap::tests::heaps() {
+            for (on, keep) in [(true, true), (true, false), (false, false)] {
+                let mode = Mode { on, keep, heap };
+                for (size, rounds) in [(4096, 20_000), (3 * BIG, 64)] {
+                    let layout = Layout::from_size_align(size, 16).unwrap();
+                    // SAFETY: a layout of a non-zero size; each block released with it, in its mode.
+                    let different =
+                        unsafe { crate::heap::tests::addresses(rounds, || mode.alloc(layout, false), |at| mode.dealloc(at, layout)) };
+                    assert!(different <= rounds / 2, "{heap:?} {on} {keep} {size}: {different} addresses for {rounds} blocks");
+                }
+            }
         }
     }
 
