@@ -790,6 +790,43 @@ pub fn load_mod(what: &str, path: &Path) -> Result<(), u32> {
     }
 }
 
+/// The SHA-256 of `bytes`, by Windows' own `bcrypt`; `None` if Windows could not make one.
+pub fn sha256(bytes: &[u8]) -> Option<[u8; 32]> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_ALG_HANDLE, BCRYPT_SHA256_ALGORITHM, BCryptCloseAlgorithmProvider, BCryptHash, BCryptOpenAlgorithmProvider,
+    };
+    let len = u32::try_from(bytes.len()).ok()?;
+    let mut alg: BCRYPT_ALG_HANDLE = std::ptr::null_mut();
+    // SAFETY: an out pointer for the handle, closed below.
+    if unsafe { BCryptOpenAlgorithmProvider(&mut alg, BCRYPT_SHA256_ALGORITHM, std::ptr::null(), 0) } != 0 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    // SAFETY: the open handle, `len` bytes of input and 32 bytes of output.
+    let status = unsafe { BCryptHash(alg, std::ptr::null(), 0, bytes.as_ptr(), len, out.as_mut_ptr(), 32) };
+    // SAFETY: the handle opened above.
+    unsafe { BCryptCloseAlgorithmProvider(alg, 0) };
+    (status == 0).then_some(out)
+}
+
+/// [`load_mod`], only if the file's SHA-256 is `pinned` (64 hex digits, either case): a module
+/// that is not the one pinned is not loaded, whoever put it there. (It is read to be hashed and
+/// then loaded by its path: a file swapped in between is not caught, which only someone who can
+/// already write that folder could do.)
+pub fn load_mod_pinned(what: &str, path: &Path, pinned: &str) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{what}: {} could not be read ({e})", path.display()))?;
+    let got = sha256(&bytes).ok_or_else(|| format!("{what}: Windows gave no SHA-256 of {}", path.display()))?;
+    let got: String = got.iter().map(|b| format!("{b:02X}")).collect();
+    if !got.eq_ignore_ascii_case(pinned.trim()) {
+        return Err(format!(
+            "{what}: {} is not the pinned file (SHA-256 {got}, pinned {}); not loaded",
+            path.display(),
+            pinned.trim()
+        ));
+    }
+    load_mod(what, path).map_err(|code| format!("{what}: did not load (Windows error {code})"))
+}
+
 /// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
 /// without going online.
 fn verify_signature(path: &Path) -> Result<(), String> {
@@ -2844,5 +2881,41 @@ mod failing_tests {
         assert!(!dlss_failing(89, 89));
         assert!(!dlss_failing(120, 1000));
         assert!(!dlss_failing(500, 600));
+    }
+}
+
+#[cfg(test)]
+mod pinned_mod_tests {
+    use super::{load_mod_pinned, sha256};
+
+    fn hex(hash: [u8; 32]) -> String {
+        hash.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Windows' SHA-256 is the standard one (FIPS 180-2's test vectors).
+    #[test]
+    fn the_hash_is_sha_256() {
+        assert_eq!(hex(sha256(b"").unwrap()), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex(sha256(b"abc").unwrap()), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    /// A module that is not the pinned one is refused before Windows sees it; one that is goes on
+    /// to be loaded (here Windows then refuses it, as it is no DLL); one that is missing is said so.
+    #[test]
+    fn a_module_that_is_not_the_pinned_one_is_not_loaded() {
+        let dir = std::env::temp_dir().join(format!("victory-pinned-mod-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("not-a-mod.dll");
+        std::fs::write(&file, b"not the pinned bytes").unwrap();
+        let refused = load_mod_pinned("a test", &file, &"0".repeat(64)).unwrap_err();
+        assert!(refused.contains("is not the pinned file"), "{refused}");
+        let own = hex(sha256(b"not the pinned bytes").unwrap()).to_ascii_uppercase();
+        let tried = load_mod_pinned("a test", &file, &own).unwrap_err();
+        assert!(tried.contains("did not load"), "{tried}");
+        let tried = load_mod_pinned("a test", &file, &own.to_ascii_lowercase()).unwrap_err();
+        assert!(tried.contains("did not load"), "either case: {tried}");
+        let missing = load_mod_pinned("a test", &dir.join("missing.dll"), &own).unwrap_err();
+        assert!(missing.contains("could not be read"), "{missing}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -36,6 +36,7 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swep
 | Writes to those pages noted by the host's kernel, not by guards (groundwork: `WRITE-TRACKING-PLAN.md`) | `VICTORY_WRITE_TRACK=scan`, with `VICTORY_WINE_MAP=1` | #35 | no (after `winemap` passes; `scripts/linux/wine-tests.sh`, third pass, first) |
 | Big allocations outside the heap's lock | `VICTORY_BIG_DIRECT=1` (release builds only: the diag build's allocator is the counting one, `bigalloc.rs:298`) | #19 | no |
 | mimalloc as the layer's heap in place of Wine's (`CPU-WINE-REVIEW.md` P7); chosen when the process starts, so one build runs both | `VICTORY_HEAP=mi`, in a build with the `mimalloc` feature: `build-xwin.sh --diag` has it (`--no-mimalloc`: not), a release build with `--mimalloc` | #37 | no (`scripts/linux/playtest.sh heapmi`; RAM over 30 minutes apart) |
+| Security sweep (`SECURITY-SWEEP-2026-11-29.md`: nothing malicious found): MFG Unlocker's hash checked at every load; the settings file may not name DLLs or code; NVIDIA's files SHA-256 pinned; `Play-VIctory.cmd` runs this checkout's build only; `wine-tests.sh` with no network; CI actions pinned to commits | fixes, always | #40 | tests |
 | One DirectStorage worker woken per command | `VICTORY_DSTORAGE_WAKE=one` | #21 | no |
 | Pipeline workers watched under Wine (no freeze when a build ends its thread) | on under Wine; `VICTORY_PIPELINE_WATCH=0` off | #16 | no |
 | Translator fixes (RTX3090 ops, POPS loop, wave64 `ds_bpermute` on 32-lane hosts, …) | always | #13, #14, #24 | CI only |

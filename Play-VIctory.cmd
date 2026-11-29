@@ -12,10 +12,11 @@ if not exist "%VICTORY_GAME_EXE%" (
   echo or VICTORY_GAME_EXE to the title's executable in it. 1>&2
   exit /b 2
 )
-set "runner=%~dp0victory-3d-rtx-pareto-residency.exe"
-if not exist "%runner%" set "runner=%~dp0target\release\victory.exe"
+rem Only this checkout's own build: not a prebuilt exe that happens to sit beside this file
+rem (notes/SECURITY-SWEEP-2026-11-29.md).
+set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" (
-  echo Extract the Windows release or run cargo build --release --locked -p victory. 1>&2
+  echo Build it first: cargo build --release --locked -p victory 1>&2
   exit /b 2
 )
 if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"

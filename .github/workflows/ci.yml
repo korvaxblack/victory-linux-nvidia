@@ -20,7 +20,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       # The tree names no title, executable, dump folder or publisher (decision 5
       # in confirmations/DECISIONS.md). This file is the only place the words
       # are written down, so it is excluded; so is Cargo.lock, which is upstream.
@@ -51,7 +53,7 @@ jobs:
           if ($bad) { exit 1 }
       # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Save even when a step fails, so the next run starts warm (by
           # default a failed run saves nothing). Only main saves; pull
