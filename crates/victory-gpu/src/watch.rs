@@ -525,13 +525,58 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     })
 }
 
-/// Ranges of one submission closer than this are asked about together:
-/// walking the pages between them costs less than another kernel call (a
-/// call that resets written pages costs 30-70 microseconds whatever the
-/// range).
-const AHEAD_GAP: usize = (8 << 20) / PAGE;
+/// Ranges of one submission closer than [`ahead_gap`] are asked about
+/// together: walking the pages between them costs less than another kernel
+/// call (on Windows a call that resets written pages costs 30-70
+/// microseconds whatever the range). Its default, in KiB: 8 MiB.
+const AHEAD_GAP_KB: usize = 8 << 10;
+
+/// [`AHEAD_GAP_KB`] in pages, or `VICTORY_ASK_GAP_KB` (KiB, whole 64 KiB
+/// pages; 0: only ranges that touch are asked together). Under Wine whether
+/// an asking costs per call or per page walked is open: three forks made the
+/// gap a setting (mandy `ASK_GAP_KB`, ReVIctory `ASK_NEAR` at 512 KiB,
+/// VIctory-RDNA `ASK_GAP_KIB`), and a run at each size answers it
+/// (`notes/SWEEP-2026-11-29.md`).
+fn ahead_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        let value = std::env::var("VICTORY_ASK_GAP_KB").ok();
+        if value.as_deref().is_some_and(|v| v.trim().parse::<usize>().is_err()) {
+            tracing::warn!(value, "VICTORY_ASK_GAP_KB is not a number of KiB: the default, {AHEAD_GAP_KB} KiB");
+        }
+        gap_pages(value.as_deref())
+    })
+}
+
+/// The gap in pages for `VICTORY_ASK_GAP_KB`'s value: at most [`AHEAD_MAX`];
+/// unset or not a number, [`AHEAD_GAP_KB`].
+fn gap_pages(kb: Option<&str>) -> usize {
+    let kb = kb.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(AHEAD_GAP_KB);
+    (kb.saturating_mul(1 << 10) / PAGE).min(AHEAD_MAX)
+}
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
+
+/// The runs asked about: `pieces` (sorted, in pages) closer than `gap`
+/// pages, with the pages between them, which the kernel's asking walks and
+/// resets too, and no run longer than [`AHEAD_MAX`]. Each is `(i, k, first,
+/// last)`: pieces `i..k`, pages `first..last`.
+fn runs_of(pieces: &[(usize, usize)], gap: usize) -> Vec<(usize, usize, usize, usize)> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len() && pieces[k].0 <= last + gap && last.max(pieces[k].1) - first <= AHEAD_MAX {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        runs.push((i, k, first, last));
+        i = k;
+    }
+    runs
+}
 
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
@@ -559,24 +604,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if journal().kept {
         return;
     }
-    // The runs asked about: pieces close together, with the pages between
-    // them, which the kernel's asking walks and resets too.
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
-        runs.push((i, k, first, last));
-        i = k;
-    }
+    let runs = runs_of(&pieces, ahead_gap());
     // Those pages held ([`hold_pages`]) until the answers are in the journal.
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
     let (mut asked, mut written) = (Vec::new(), Vec::new());
@@ -6404,5 +6432,42 @@ mod ask_holds {
         let ([waits_now, ns_now], _) = crate::wincount::counted_so_far(3);
         // (Other tests' waits can only add.)
         assert!(waits_now > waits && ns_now - ns >= 5_000_000, "{waits} {ns} then {waits_now} {ns_now}");
+    }
+}
+
+#[cfg(test)]
+mod ask_gap_tests {
+    use super::{AHEAD_MAX, PAGE, gap_pages, runs_of};
+
+    /// `VICTORY_ASK_GAP_KB` in whole pages, the default when unset or not a
+    /// number, and never past the longest asking.
+    #[test]
+    fn the_gap_is_read_in_kib_of_whole_pages() {
+        assert_eq!(PAGE, 64 << 10);
+        assert_eq!(gap_pages(None), 128, "8 MiB of 64 KiB pages, as before");
+        assert_eq!(gap_pages(Some("8192")), 128);
+        assert_eq!(gap_pages(Some(" 512 ")), 8);
+        assert_eq!(gap_pages(Some("100")), 1);
+        assert_eq!(gap_pages(Some("0")), 0);
+        assert_eq!(gap_pages(Some("eight")), 128);
+        assert_eq!(gap_pages(Some("")), 128);
+        assert_eq!(gap_pages(Some("99999999999999")), AHEAD_MAX);
+    }
+
+    /// Pieces are joined while the next starts within the gap of the run's
+    /// end, and a run never grows past the longest asking.
+    #[test]
+    fn pieces_join_within_the_gap_only() {
+        let pieces = [(0, 1), (5, 6), (200, 201)];
+        assert_eq!(runs_of(&pieces, 128), [(0, 2, 0, 6), (2, 3, 200, 201)]);
+        assert_eq!(runs_of(&pieces, 4), [(0, 2, 0, 6), (2, 3, 200, 201)], "5 is within 4 pages of 1");
+        assert_eq!(runs_of(&pieces, 3), [(0, 1, 0, 1), (1, 2, 5, 6), (2, 3, 200, 201)]);
+        assert_eq!(runs_of(&pieces, 0), [(0, 1, 0, 1), (1, 2, 5, 6), (2, 3, 200, 201)]);
+        assert_eq!(runs_of(&pieces, 199), [(0, 3, 0, 201)]);
+        // Touching and overlapping pieces are one run at any gap.
+        assert_eq!(runs_of(&[(0, 4), (4, 6), (5, 9)], 0), [(0, 3, 0, 9)]);
+        // The longest asking ends a run whatever the gap.
+        assert_eq!(runs_of(&[(0, 1), (AHEAD_MAX, AHEAD_MAX + 1)], AHEAD_MAX), [(0, 1, 0, 1), (1, 2, AHEAD_MAX, AHEAD_MAX + 1)]);
+        assert!(runs_of(&[], 128).is_empty());
     }
 }

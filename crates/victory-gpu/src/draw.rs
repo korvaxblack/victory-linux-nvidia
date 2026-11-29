@@ -1598,6 +1598,12 @@ impl State {
         self.blend = None;
         self.stencil = None;
         self.depth_bounds = None;
+        // A list's Reset returns the sample mask to all samples, as it does the
+        // other output-merger state (D3D12 resets all of a list's state). Kept,
+        // the first draws of the next recording were made under the last mask
+        // of the one before and lost pixels of every quad until the title set a
+        // mask again (Kemerd/VIctory-NVIDIA-RT 4316d464, GPL-3.0).
+        self.sample_mask = None;
         self.window = None;
         self.batch = None;
         #[cfg(feature = "diagnostics")]
@@ -6702,6 +6708,22 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    /// A list's Reset leaves no sample mask behind: a mask that leaves pixels
+    /// out, set in one recording, does not reach the next recording's draws.
+    #[test]
+    fn a_lists_reset_returns_the_sample_mask_to_all_samples() {
+        let mut state = super::State::default();
+        assert_eq!(state.pixel_mask(), None);
+        // Sample 0 of pixel 0 kept, of pixels 1 to 3 left out.
+        state.set_sample_mask(0x0000_0000_0000_ffff);
+        assert_eq!(state.pixel_mask(), Some(0b0001));
+        state.reset(std::ptr::null());
+        assert_eq!(state.pixel_mask(), None, "a list's Reset returns the sample mask to all samples");
+        // And a mask of all samples is no mask.
+        state.set_sample_mask(u64::MAX);
+        assert_eq!(state.pixel_mask(), None);
+    }
 
     #[test]
     fn a_frames_pass_runs_share_the_texspk_cap() {

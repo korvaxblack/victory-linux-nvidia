@@ -359,6 +359,12 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    // An empty range shows nothing: the view at `at` stays (the lookup below
+    // would find it as the one holding `at`). From TaynanGT/Vice-Tay
+    // 1d830857 (#351), GPL-3.0.
+    if len == 0 {
+        return;
+    }
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
@@ -1568,5 +1574,18 @@ pub(crate) mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+
+    /// A range of no bytes takes no view away; a range of the view's bytes
+    /// does (TaynanGT/Vice-Tay 1d830857, #351).
+    #[test]
+    fn views_gone_of_an_empty_range_leaves_the_views_alone() {
+        let base = 0x7_9000_0000usize;
+        let section = 0x77_0001usize;
+        title_memory_view(base, K64, section, 0);
+        views_gone(base, 0);
+        assert_eq!(cover(base, K64), Cover::Run(section, 0));
+        views_gone(base, K64);
+        assert_eq!(cover(base, K64), Cover::None);
     }
 }

@@ -4,7 +4,7 @@
 # FRAMES=1. What to send back goes into one file: each run's report
 # (scripts/bench/frames.py report) and its frame times against the baseline's.
 #
-#   scripts/linux/playtest.sh [--list] [--dry-run] [RUN ...] [-- <args for play.sh>]
+#   scripts/linux/playtest.sh [--list] [--dry-run] [--second] [RUN ...] [-- <args for play.sh>]
 #
 # RUN is one of the names --list shows (default: the runs marked "default", in that
 # order). The baseline runs first whatever is named. Three runs are never in the
@@ -19,7 +19,12 @@
 # Each run: the same save and the same spot, the window focused, 10 s still, then
 # 60 s; quit the title to go on to the next. Environment as play.sh (PROTON,
 # GAME_EXE, VL_HOME, ...); VICTORY_ADVISOR_FIRST is 0 unless set, so the F2 panel
-# does not draw over a measured run.
+# does not draw over a measured run, and VICTORY_MEMORY_MAP is 0 unless set: the
+# diag build's walk of the whole address space every sixth memory line takes
+# Wine's memory lock, which guards, faults and write-watch asks wait for.
+#
+# --second runs the second session's runs (marked "second" in --list) after the
+# baseline: switches that exist and wait for one run each (confirmation 013).
 #
 # Out: $VL_HOME/logs/playtest-<stamp>.txt (paste it as it is).
 set -euo pipefail
@@ -43,20 +48,32 @@ picked|VICTORY_PICKED_WRITES=1|yes|buffers shaders write through views they pick
 fastsync|WINEFSYNC=1 WINEESYNC=1 WINENTSYNC=1|yes|Wine fast waits, set as the proton launcher sets them for every game (play.sh sets none): frame times, and the waits per frame in the report (012)
 rtresolve|VICTORY_RT_RESOLVE=1|yes|ray-tracing resolve passes run, every ray a miss: magenta blocks and stepped bars in shade; its first run builds ~1,000 more pipelines, so its frame times are slow at first (011)
 gpuonly|VICTORY_GPU_ONLY=1|no|the render-target pool left to the card (008 run 3)
-winemap|VICTORY_GPU_ONLY=1 VICTORY_WINE_MAP=1|no|title pages mapped by the host (008 run 5)'
+winemap|VICTORY_GPU_ONLY=1 VICTORY_WINE_MAP=1|no|title pages mapped by the host (008 run 5)
+filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
+placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
+placedreads|VICTORY_PLACED_READS=1|two|the same fill done on the card out of the bytes the copy reads: flights_wait, and the picture; after placedfills (013)
+storebeside|VICTORY_STORE_BESIDE=1|two|a store that faults is done through a view of our own, with no protection change: protect and faults in the report (013)
+relay0|VICTORY_RELAY_COPY=0|two|the relay fetches on the drawing queue (the launcher sets 1, which a collaborator tree measured slower: 240.5 against 219.8 ms) (013)
+askfirst|VICTORY_ASK_FIRST=1|two|the submission write-watch asking begun beside its planning: ask and preparing in the report (013)
+askgap512|VICTORY_ASK_GAP_KB=512|two|write-watch ranges asked together only within 512 KiB, not 8 MiB: ask, and the watch calls in the report (013)
+askgap2048|VICTORY_ASK_GAP_KB=2048|two|the same within 2 MiB (013)
+tabledlevels|VICTORY_TABLED_LEVELS=1|two|textures read through tables get their larger levels: sharper textures, or new faults (PR 25; 013)
+samplemask0|VICTORY_SAMPLE_MASK=0|two|draws under the sample mask without the pixel program that leaves pixels out: do plants flicker, or objects come and go (013)'
 
 field() { awk -F'|' -v n="$1" -v f="$2" '$1 == n { print $f }' <<< "$RUNS_TABLE"; }
 
 DRY=()
 PASS=()
 NAMED=()
+SECOND=0
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
         --list)
-            awk -F'|' '{ printf "%-11s %-8s %s\n            %s\n", $1, ($3 == "yes" ? "default" : ""), $4, ($2 == "" ? "(no switch)" : $2) }' <<< "$RUNS_TABLE"
+            awk -F'|' '{ printf "%-12s %-8s %s\n             %s\n", $1, ($3 == "yes" ? "default" : ($3 == "two" ? "second" : "")), $4, ($2 == "" ? "(no switch)" : $2) }' <<< "$RUNS_TABLE"
             exit 0 ;;
         --dry-run) DRY=(--dry-run) ;;
+        --second) SECOND=1 ;;
         --) shift; PASS=("$@"); break ;;
         -*) echo "ERROR: unknown argument '$1' (see --help)" >&2; exit 2 ;;
         *)
@@ -65,7 +82,9 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-if [ ${#NAMED[@]} -eq 0 ]; then
+if [ "$SECOND" = 1 ]; then
+    mapfile -t -O "${#NAMED[@]}" NAMED < <(awk -F'|' '$3 == "two" { print $1 }' <<< "$RUNS_TABLE")
+elif [ ${#NAMED[@]} -eq 0 ]; then
     mapfile -t NAMED < <(awk -F'|' '$3 == "yes" { print $1 }' <<< "$RUNS_TABLE")
 fi
 RUNS=(base)
@@ -105,7 +124,7 @@ for run in "${RUNS[@]}"; do
     status=0
     # (the run's switches as words: NAME=value each)
     # shellcheck disable=SC2086
-    env -u VICTORY_FRAMETIME -u VICTORY_FRAMELOG PLAY_STAMP="$stamp" FRAMES=1 VICTORY_ADVISOR_FIRST="${VICTORY_ADVISOR_FIRST:-0}" $switches \
+    env -u VICTORY_FRAMETIME -u VICTORY_FRAMELOG PLAY_STAMP="$stamp" FRAMES=1 VICTORY_ADVISOR_FIRST="${VICTORY_ADVISOR_FIRST:-0}" VICTORY_MEMORY_MAP="${VICTORY_MEMORY_MAP:-0}" $switches \
         "$PLAY_SH" "${DRY[@]}" ${PASS[@]+"${PASS[@]}"} || status=$?
     {
         echo
