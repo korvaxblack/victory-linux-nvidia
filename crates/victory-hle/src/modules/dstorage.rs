@@ -826,6 +826,8 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Workers waiting for a read ([`work`]), for [`wake`].
+    idle: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -896,6 +898,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
+                    idle: 0,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -944,7 +947,12 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, priority, "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_PRIORITY)");
+        tracing::info!(
+            workers = started,
+            priority,
+            wake = if wake_one() { "one per command submitted" } else { "all" },
+            "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_PRIORITY, VICTORY_DSTORAGE_WAKE)"
+        );
     });
     Some(scheduler)
 }
@@ -1083,7 +1091,9 @@ fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
+            lanes.idle += 1;
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            lanes.idle -= 1;
             continue;
         };
         drop(lanes);
@@ -1712,8 +1722,9 @@ fn queue(this: QueueRef, command: Command) {
                 commands = lane.unsubmitted.len(),
                 "dstorage: a queue full of commands that are not submitted submits itself"
             );
+            let reads = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
             lanes.submit(id, true);
-            scheduler.work.notify_all();
+            wake(scheduler, &lanes, reads);
             continue;
         }
         lanes = scheduler
@@ -1726,8 +1737,9 @@ fn queue(this: QueueRef, command: Command) {
     };
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
+        let reads = lane.unsubmitted.len();
         lanes.submit(id, true);
-        scheduler.work.notify_all();
+        wake(scheduler, &lanes, reads);
     }
 }
 
@@ -1745,7 +1757,38 @@ extern "system" fn submit(this: QueueRef) {
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
     lanes.submit(id, false);
-    scheduler.work.notify_all();
+    wake(scheduler, &lanes, pending);
+}
+
+/// `VICTORY_DSTORAGE_WAKE=one`: a submit wakes one idle worker per command
+/// it adds, at most, instead of every worker (`all`, the default, as before).
+/// From zeex64/ReVIctory `f49e421d`: its 32 workers spent 8.4 s of their
+/// 44.7 s of processor time waking for a submit, finding its few reads taken
+/// and going back to sleep, all through the one lock the title's own
+/// enqueues take; under Wine every such wake is a futex call too.
+fn wake_one() -> bool {
+    static ONE: OnceLock<bool> = OnceLock::new();
+    *ONE.get_or_init(|| std::env::var("VICTORY_DSTORAGE_WAKE").is_ok_and(|v| v.trim() == "one"))
+}
+
+/// How many idle workers to wake for `reads` commands just submitted, of
+/// `idle` waiting; `None`: all of them.
+fn to_wake(one: bool, reads: usize, idle: usize) -> Option<usize> {
+    one.then(|| reads.min(idle))
+}
+
+/// Wakes workers for `reads` commands just submitted ([`wake_one`]). A woken
+/// worker that finds its read taken goes back to sleep; every busy worker
+/// looks for the next read before it waits, so none is left behind.
+fn wake(scheduler: &Scheduler, lanes: &Lanes, reads: usize) {
+    match to_wake(wake_one(), reads, lanes.idle) {
+        None => scheduler.work.notify_all(),
+        Some(n) => {
+            for _ in 0..n {
+                scheduler.work.notify_one();
+            }
+        }
+    }
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -2707,6 +2750,7 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
+            idle: 0,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -3191,5 +3235,19 @@ mod tests {
         assert!(f.is_null());
         void(queue, 0x40);
         void(queue, 0x10); // the reference QueryInterface took
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::to_wake;
+
+    #[test]
+    fn one_per_command_at_most_as_many_as_wait() {
+        assert_eq!(to_wake(false, 3, 10), None, "all, as before");
+        assert_eq!(to_wake(true, 3, 10), Some(3));
+        assert_eq!(to_wake(true, 30, 4), Some(4));
+        assert_eq!(to_wake(true, 0, 4), Some(0));
+        assert_eq!(to_wake(true, 5, 0), Some(0), "busy workers find the reads themselves");
     }
 }
