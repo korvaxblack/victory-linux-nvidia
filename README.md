@@ -30,7 +30,7 @@ one commit per change.
 ## Running it on Linux (short)
 ```bash
 XWIN_ACCEPT_LICENSE=1 scripts/linux/build-xwin.sh --diag      # victory.exe, built on Linux
-PROTON=<a GE-Proton folder> GAME_EXE=<your title's .exe> DLL_DIR=<vkd3d-proton master + dxgi + d3dcompiler_47> \
+PROTON=<GE-Proton11-15 folder> GAME_EXE=<your title's .exe> DLL_DIR=<vkd3d-proton master + dxgi + d3dcompiler_47> \
     scripts/linux/play.sh --series-s                          # --dry-run shows what it would do
 ```
 `play.sh` applies the launcher's tuned defaults from `apps/victory/src/play.rs`, the Wine and vkd3d-proton settings,
@@ -140,7 +140,10 @@ Status: experimental. It is developed against one title on one machine
 - Linux (tested on Pop!_OS 24.04, kernel 7.2) and an NVIDIA GPU with a recent
   driver; Vulkan 1.3, a Vulkan driver that supports `VK_KHR_load_store_op_none`
   and mesh shaders.
-- A Proton build (GE-Proton 10-34 is what is tested) and its `wine` binary.
+- A Proton build and its `wine` binary. **GE-Proton11-15 is recommended** (the owner's decision, 2026-11-29): stock, it
+  ships the wineserver view tree (its `em-fixups/0078`), the Linux cost other forks measured largest. GE-Proton 10-34
+  is what was tested before it. If 11-15 crashes in NVIDIA's shader compiler, as `proton-cachyos` did
+  (`docs/linux-proton.md`), go back to 10-34 and say so in `confirmations/`.
 - A vkd3d-proton build from upstream master, copied beside the launcher binary
   as `d3d12.dll` / `d3d12core.dll` (the runner's own build works for menus but
   aborts on ray-traced shadows), plus `dxgi.dll` from the Proton tree and

@@ -6,13 +6,25 @@ command: `scripts/linux/playtest.sh`). What mandy's fork offers, and in what ord
 under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swept, and what to take from each:
 `SWEEP-2026-11-29.md`.
 
+## The owner's decisions (2026-11-29; `confirmations/DECISIONS.md` #6-#12)
+| Question | Decision | What it means here |
+|---|---|---|
+| The parked upstream sync (752 commits; one file the asset check flags) | **Wait** | It stays local and unpushed; the items `SWEEP-2026-11-29.md` lists as "after the parked sync" wait with it |
+| If `fastsync` wins in the playtest | **Make it the default** | Then `play.sh` sets `WINEFSYNC`, `WINEESYNC`, `WINENTSYNC` by default (as Proton does), keeping any set already |
+| The recommended runner | **GE-Proton11-15** | README and the scripts' examples name it; the playtest runs on it |
+| DLSS and the F1 menu on Linux | **After the CPU work** | Not planned before the CPU items of `CPU-WINE-REVIEW.md` and `SWEEP-2026-11-29.md` |
+| Fable sessions | **Big jobs only**: new ways to large optimisation gains, not work Opus can do | Reviews and ports stay in the main session |
+| A switch that wins a playtest run | **The default after one good run, if the picture is fine** | No second confirming run needed |
+| mandy's paired-lanes form (~2,200 lines) for the reflections | **Run the cheap diagnostic first** | `VICTORY_HOST_WAVE=32 VICTORY_WAVE_WHY=1 victory translate` on the three refused programs (`confirmations/015`) |
+
 ## Where it stands
 - **Measured:** `main` at the same spot as the collaborator's reference, about 4,500 draws: **150 ms p50 (6.3 fps) vs
   223.9 ms (4.5 fps)**, 1.4× (RTX 5060 Ti, GE-Proton). The frame is CPU-bound: 131-154 ms of it is copies of title
   memory with Wine's cost around them.
 - **Not yet on Linux: DLSS, frame generation and the F1 menu's resolution and frame cap.** `play.sh` applies the
   launcher's `SETTINGS` table only; `victory play` sets those, and the Linux path does not run it
-  (`SWEEP-2026-11-29.md`, found item 5). Choices made in the F1 menu are not applied on Linux. Needs a plan.
+  (`SWEEP-2026-11-29.md`, found item 5). Choices made in the F1 menu are not applied on Linux. Needs a plan, after the
+  CPU work (the owner's decision).
 - **Landed, all behind switches that are off unless named** (PR numbers on GitHub):
 
 | What | Switch | PR | Measured yet? |

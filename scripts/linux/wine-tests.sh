@@ -7,7 +7,7 @@
 # questions ask of this box. Paste all of the output.
 #
 # Usage:
-#   PROTON=~/.steam/root/compatibilitytools.d/GE-Proton11-14 \
+#   PROTON=~/.steam/root/compatibilitytools.d/GE-Proton11-15 \
 #   scripts/linux/wine-tests.sh [folder with victory_hle-*.exe and victory_gpu-*.exe]
 #
 # The folder defaults to the CI artifact layout (wine-tests/), else this
