@@ -151,6 +151,18 @@ pub(crate) fn translation() -> [u8; 32] {
     build()
 }
 
+/// What names a container that did not translate, for the list of them that
+/// pipelines from pieces keep between runs (`pipeline::pieces`): the
+/// container's BLAKE3 under the translator's identity ([`build`]), so that a
+/// changed translator or setting never meets an entry of an older one.
+/// Hashes only: nothing of the title's bytes goes into the list.
+pub(crate) fn untranslated_key(container: &[u8]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&build());
+    hash.update(blake3::hash(container).as_bytes());
+    *hash.finalize().as_bytes()
+}
+
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`victory shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
@@ -639,6 +651,8 @@ mod tests {
             "VICTORY_SHADER_SOURCE_HASH",
             "VICTORY_SHADER_SWITCHES",
             "VICTORY_REQUIRE_HW_GPU",
+            // (the folder of descriptions a test of pipelines from pieces reads)
+            "VICTORY_PIPELINE_DUMP",
         ];
         let read: Vec<&str> = victory_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"VICTORY_WAVE_WIDE"), "the translator's switches are listed: {read:?}");

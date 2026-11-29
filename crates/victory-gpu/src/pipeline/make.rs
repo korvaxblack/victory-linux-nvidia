@@ -891,6 +891,13 @@ fn worker_stack() -> Option<usize> {
     Some(megabytes.clamp(1, 1024) << 20)
 }
 
+/// [`worker_stack`], read once: for threads beside the workers that translate
+/// as they do (`pieces::aside`).
+pub(super) fn stack() -> Option<usize> {
+    static STACK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *STACK.get_or_init(worker_stack)
+}
+
 /// What each worker is making now, by its number ([`worker_ended`]).
 static NOW: Mutex<Vec<Option<Arc<Pending>>>> = Mutex::new(Vec::new());
 

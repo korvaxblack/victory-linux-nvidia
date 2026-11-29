@@ -575,8 +575,7 @@ mod water_tile_append;
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
-        .part(FourCC::DXIL)
-        .or(c.part(FourCC::ACCC))
+        .native_part()
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
     let mut native = crate::native_programs(dxil.data)?
         .into_iter()
@@ -611,6 +610,17 @@ pub fn defrag_meet_sites() -> u32 {
 /// Shader LDS reads and writes that received their own half-meet.
 pub fn defrag_lds_sites() -> (u32, u32) {
     lower::meet_lds_sites()
+}
+
+/// Runs `f` as on a host whose widest wave has `lanes` lanes, on this
+/// thread only (tests outside this module that translate for both kinds of
+/// host).
+#[cfg(test)]
+pub(crate) fn with_test_host_wave<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
+    let was = lower::TEST_HOST_WAVE.replace(Some(lanes));
+    let r = f();
+    lower::TEST_HOST_WAVE.set(was);
+    r
 }
 
 /// Emits a program whose earlier stages already ran ([`emit_once`]). A wave64 compute program
