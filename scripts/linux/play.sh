@@ -4,7 +4,7 @@
 # settings the Linux path needs.
 #
 # Usage:
-#   PROTON=~/.steam/root/compatibilitytools.d/GE-Proton11-14 \
+#   PROTON=~/.steam/root/compatibilitytools.d/GE-Proton11-15 \
 #   GAME_EXE=/path/to/the/title.exe \
 #   scripts/linux/play.sh [--series-s|--series-x] [--dry-run] [-- <args for the title>]
 #
