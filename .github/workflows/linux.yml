@@ -1,0 +1,79 @@
+name: Linux
+
+# The Linux path: victory.exe cross-built with cargo-xwin, as testers build it
+# (scripts/linux/build-xwin.sh), and the tests that run natively on Linux. The
+# Windows job (ci.yml) runs clippy and all the tests on Windows.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_XWIN_VERSION: 0.24.2
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      # The version, components and the msvc target pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - name: LLVM tools for the msvc target
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm
+          # clang-cl is clang in another mode; Ubuntu ships no clang-cl name.
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$(command -v clang)" "$HOME/.local/bin/clang-cl"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore cargo-xwin
+        id: xwin-bin
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-xwin
+          key: cargo-xwin-${{ env.CARGO_XWIN_VERSION }}-${{ runner.os }}
+      - name: Install cargo-xwin
+        if: steps.xwin-bin.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-xwin --version "$CARGO_XWIN_VERSION"
+      # Microsoft's CRT and Windows SDK (about 1 GB), downloaded by cargo-xwin.
+      - name: Restore the CRT and SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/cargo-xwin
+          key: xwin-sdk-${{ env.CARGO_XWIN_VERSION }}-${{ runner.os }}
+      - name: Build victory.exe (diag) from Linux
+        env:
+          # Accepts Microsoft's licence for the CRT and SDK, as the repository's
+          # owner chose for this project's Linux builds.
+          XWIN_ACCEPT_LICENSE: "1"
+        run: scripts/linux/build-xwin.sh --diag
+      - name: Native tests
+        run: |
+          cargo test --locked -p victory-core -p victory-formats -p victory-pipeline -p victory-game -p victory-shader -p xtask
+          # Four of victory-pe's image tests parse the test binary itself as a
+          # Windows PE; on Linux it is an ELF file, so they run on Windows only.
+          cargo test --locked -p victory-pe -- --skip parses_own_test_binary --skip rva_to_file_offset --skip rejects_iat_outside_image
+      - name: Linux scripts parse
+        run: for f in scripts/linux/*.sh; do bash -n "$f"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: victory-diag-${{ github.sha }}
+          path: |
+            target/x86_64-pc-windows-msvc/diag/victory.exe
+            target/x86_64-pc-windows-msvc/diag/victory.pdb
+          retention-days: 14
+          if-no-files-found: error
