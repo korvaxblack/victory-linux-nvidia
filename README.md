@@ -49,6 +49,12 @@ scripts/bench/frames.py windows ~/.local/share/victory-linux/logs/play-<stamp>.f
 ```
 Both variables work on Windows too (any path). They cost one `OnceLock` load a present when unset.
 
+**A test session.** `scripts/linux/playtest.sh` (same environment as `play.sh`) runs the baseline, then one switch each
+against it (`--list` shows the runs). It waits for Enter before every run, and gathers what to send back into one
+file, without paths:
+- each run's report (`frames.py report`, also written by `play.sh` beside every log as `play-<stamp>.report.txt`);
+- its frame times against the baseline's.
+
 ## Licence
 GPL-3.0, inherited from the base (`LICENSE`). `crates/victory-formats/src/bcpack-tables.bin` holds texture-format
 constant tables, inherited from upstream. It is plain data, and the base documents it as its one asset-policy
