@@ -17,6 +17,7 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`.
 | Wine's costly memory calls counted per frame | `VICTORY_WINE_COUNT=1` (on with `FRAMES=1`) | #12, #20 | tool |
 | Render-target pool left to the card | `VICTORY_GPU_ONLY=check` / `=1` | #15 | no |
 | Title pages shown with the host's `mmap`, not wineserver views | `VICTORY_WINE_MAP=1` | #17, #18, #20 | no (run `scripts/linux/wine-tests.sh` first) |
+| Writes to those pages noted by the host's kernel, not by guards (groundwork: `WRITE-TRACKING-PLAN.md`) | `VICTORY_WRITE_TRACK=scan`, with `VICTORY_WINE_MAP=1` | #35 | no (after `winemap` passes; `scripts/linux/wine-tests.sh`, third pass, first) |
 | Big allocations outside the heap's lock | `VICTORY_BIG_DIRECT=1` (release builds only: the diag build's allocator is the counting one, `bigalloc.rs:298`) | #19 | no |
 | One DirectStorage worker woken per command | `VICTORY_DSTORAGE_WAKE=one` | #21 | no |
 | Pipeline workers watched under Wine (no freeze when a build ends its thread) | on under Wine; `VICTORY_PIPELINE_WATCH=0` off | #16 | no |
