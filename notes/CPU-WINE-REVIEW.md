@@ -8,6 +8,18 @@
   beside the log (part of P5: the report half, not the new counters);
 - `STATUS.md` corrected (§0 item 2).
 
+**Corrected by the sweep of every source fork (`SWEEP-2026-11-29.md`, PR #36):**
+- **P11 is dropped.** Under Wine the fault (~87 µs each) is the cost, not the guards' lock: halving the lock waits
+  left the frame unchanged (RDNA4 `8ca47229`).
+- **P10 is demoted.** avatarmanz measured the ranges read as 99% of the copies' spans (`c83e54c`).
+- **P8 ranks below `STORE_BESIDE` and P9.**
+- **§1.2's "cost follows the megabytes asked" is open.** The new switch `VICTORY_ASK_GAP_KB` and the runs `askgap512`
+  and `askgap2048` settle it.
+- **§3.2's rows:** `copybeside` is not added (foxhound measured it slower). `softall` may break the title's saves
+  (ReVIctory `cdc8ba5f`): check that saving works before trusting it.
+- **The other rows are the playtest's second session** (`playtest.sh --second`).
+- **The diag build's memory-map walk** is left out of measured runs (`VICTORY_MEMORY_MAP=0`).
+
 **Done since (P5's counters):** §1.3's first four rows are columns at the end of `VICTORY_FRAMELOG`, in the diag and
 the release build alike, under `VICTORY_WINE_COUNT=1`, and `frames.py report` prints them:
 - `sync_wake_n/_ms` (`SetEvent`, `ReleaseSemaphore`), `sync_reset_n/_ms` (`ResetEvent`), `sync_wait_n` (the `WaitFor…`
@@ -355,10 +367,10 @@ relay0|VICTORY_RELAY_COPY=0|yes|the relay's fetches on the drawing queue (the la
 filltitle|VICTORY_FILL_TITLE=1|yes|small fills the title wrote itself do not wait for flights: flights_wait_ms, and constants that look a frame old
 placedfills|VICTORY_PLACED_FILLS=1|yes|a fill behind a placed copy reads the copy's destination on the card: flights_wait_ms, picture
 storebeside|VICTORY_STORE_BESIDE=1|yes|a faulting store goes beside the guard, no protection change: protect_n, faults_ms, copy_mb
-copybeside|VICTORY_COPY_BESIDE=1|yes|the title's memcpy into guarded blocks goes beside the guard: faults_n, protect_n
+copybeside|VICTORY_COPY_BESIDE=1|yes|the title's memcpy into guarded blocks goes beside the guard: faults_n, protect_n  (not added: foxhound measured it slower, SWEEP-2026-11-29.md)
 askfirst|VICTORY_ASK_FIRST=1|yes|the submission's write-watch asking beside its planning: ask_ms, plan_ms
 fsync|WINEFSYNC=1|no|kernel-object waits without wineserver; only where the log's header shows no WINEFSYNC and the title holds no /dev/ntsync; end the wineserver first
-softall|VICTORY_SOFT_VIEWS=1|no|the title's own mapping calls kept in the books too (the launcher sets copies): map_n, map_ms; watch streamed textures
+softall|VICTORY_SOFT_VIEWS=1|no|the title's own mapping calls kept in the books too (the launcher sets copies): map_n, map_ms; watch streamed textures  (may break saves: SWEEP-2026-11-29.md)
 nokwatch|WINE_DISABLE_KERNEL_WRITEWATCH=1|no|GE-Proton 10 only: write-watch asks without the kernel's watch, to see what it is worth: watch_ms, ask_ms
 ```
 Two existing rows need a note, not a new row:

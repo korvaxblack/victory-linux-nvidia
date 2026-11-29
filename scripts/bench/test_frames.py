@@ -384,6 +384,7 @@ class Playtest(unittest.TestCase):
         self.assertEqual([s.split(" ", 1)[0] for s in sections], ["base", "meshlink", "refusing"])
         base, mesh, refusing = sections
         self.assertIn("VICTORY_ADVISOR_FIRST=0", base)
+        self.assertIn("VICTORY_MEMORY_MAP=0", base)
         self.assertNotIn("VICTORY_MESH_LINK", base)
         self.assertIn("VICTORY_MESH_LINK=1", mesh)
         self.assertNotIn("VICTORY_PIPELINE_PIECES", mesh)
@@ -436,11 +437,14 @@ class Playtest(unittest.TestCase):
         rows = listed.splitlines()
         runs = {}
         defaults_listed = []
+        second_listed = []
         for head, switches in zip(rows[0::2], rows[1::2]):
             name = head.split()[0]
             runs[name] = [] if switches.strip() == "(no switch)" else switches.split()
             if head.split()[1] == "default":
                 defaults_listed.append(name)
+            if head.split()[1] == "second":
+                second_listed.append(name)
         self.assertEqual(list(runs)[0], "base")
         for name in ("batch1", "picked", "rtresolve"):
             self.assertIn(name, defaults_listed)
@@ -453,6 +457,13 @@ class Playtest(unittest.TestCase):
         self.assertNotIn("bigdirect", defaults_listed)
         # rtresolve builds ~1,000 more pipelines on its first run: last of the default list.
         self.assertEqual(defaults_listed[-1], "rtresolve")
+        # The second session: switches that exist, one run each, none in the default list.
+        self.assertEqual(second_listed, ["filltitle", "placedfills", "placedreads", "storebeside", "relay0", "askfirst",
+                                         "askgap512", "askgap2048", "tabledlevels", "samplemask0"])
+        self.assertEqual(runs["relay0"], ["VICTORY_RELAY_COPY=0"])
+        self.assertEqual(defaults.get("VICTORY_RELAY_COPY"), "1", "relay0 is the launcher's value turned off")
+        self.assertEqual(runs["askgap512"], ["VICTORY_ASK_GAP_KB=512"])
+        self.assertEqual(runs["samplemask0"], ["VICTORY_SAMPLE_MASK=0"])
         with tempfile.TemporaryDirectory() as d:
             env = clean_env()
             env.update(VL_HOME=d, PROTON=os.path.join(d, "proton"), GAME_EXE=os.path.join(d, "game.exe"))
@@ -463,6 +474,8 @@ class Playtest(unittest.TestCase):
         self.assertEqual([s.split(": ", 1)[1].split(":", 1)[0] for s in sections], list(runs))
         every = {sw for switches in runs.values() for sw in switches}
         for (name, own), text in zip(runs.items(), sections):
+            # The diag build's walk of the address space is left out of every measured run.
+            self.assertRegex(text, re.compile("^VICTORY_MEMORY_MAP=0$", re.M), name)
             for sw in own:
                 self.assertRegex(text, re.compile("^" + re.escape(sw) + "$", re.M), name)
             for sw in every - set(own):
@@ -470,6 +483,27 @@ class Playtest(unittest.TestCase):
                 if defaults.get(key) == value:
                     continue
                 self.assertNotRegex(text, re.compile("^" + re.escape(sw) + "$", re.M), name)
+
+
+    def test_second_runs_the_baseline_then_the_second_sessions_runs(self):
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        script = os.path.join(here, "..", "linux", "playtest.sh")
+        with tempfile.TemporaryDirectory() as d:
+            env = clean_env()
+            env.update(VL_HOME=d, PROTON=os.path.join(d, "proton"), GAME_EXE=os.path.join(d, "game.exe"))
+            done = subprocess.run(["bash", script, "--dry-run", "--second"], env=env, stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=120)
+            named = subprocess.run(["bash", script, "--dry-run", "--second", "batch1"], env=env,
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        names = [s.split(": ", 1)[1].split(":", 1)[0] for s in done.stdout.split("\n== run ")[1:]]
+        self.assertEqual(names, ["base", "filltitle", "placedfills", "placedreads", "storebeside", "relay0", "askfirst",
+                                 "askgap512", "askgap2048", "tabledlevels", "samplemask0"])
+        # A run named beside --second goes first, then the second session's.
+        names = [s.split(": ", 1)[1].split(":", 1)[0] for s in named.stdout.split("\n== run ")[1:]]
+        self.assertEqual(names[:3], ["base", "batch1", "filltitle"])
+        self.assertEqual(len(names), 12)
 
 
 FAKE_TOOL = r"""#!/usr/bin/env bash

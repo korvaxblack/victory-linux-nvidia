@@ -3,12 +3,16 @@
 A one-page summary for the collaborators, to read before `confirmations/`. Details live in `MERGE-PLAN.md` and the
 per-fork notes. **The next runs to do are in `confirmations/008-claude-test-checklist.md`** (all of them in one
 command: `scripts/linux/playtest.sh`). What mandy's fork offers, and in what order: `MANDY.md`. The CPU side
-under Wine and what to change next: `CPU-WINE-REVIEW.md`.
+under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swept, and what to take from each:
+`SWEEP-2026-11-29.md`.
 
 ## Where it stands
 - **Measured:** `main` at the same spot as the collaborator's reference, about 4,500 draws: **150 ms p50 (6.3 fps) vs
   223.9 ms (4.5 fps)**, 1.4× (RTX 5060 Ti, GE-Proton). The frame is CPU-bound: 131-154 ms of it is copies of title
   memory with Wine's cost around them.
+- **Not yet on Linux: DLSS, frame generation and the F1 menu's resolution and frame cap.** `play.sh` applies the
+  launcher's `SETTINGS` table only; `victory play` sets those, and the Linux path does not run it
+  (`SWEEP-2026-11-29.md`, found item 5). Choices made in the F1 menu are not applied on Linux. Needs a plan.
 - **Landed, all behind switches that are off unless named** (PR numbers on GitHub):
 
 | What | Switch | PR | Measured yet? |
@@ -28,6 +32,8 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`.
 | BC7 texture dictionary read as Microsoft's decoder reads it (trustno1 `f9de61c5`; most BC7 streams had blocks off) | always | #32 | CI only |
 | Three playtest runs from mandy: `batch1`, `picked`, `rtresolve` (`notes/MANDY.md`) | `scripts/linux/playtest.sh` | #32 | tool |
 | Each run starts its own wineserver; playtest run `fastsync` (Wine's fast waits, as Proton's launcher sets them; `play.sh` sets none); Wine's calls and the waits per frame in the report; `bigdirect` out of the default list | `scripts/linux/play.sh`, `playtest.sh`, `frames.py` | #33 | tool |
+| A list's Reset clears the sample mask (Kemerd `4316d464`); a zero-length remap leaves views alone (Vice-Tay #351) | always (fixes) | #36 | CI |
+| The write-watch join gap as a setting (8 MiB as before); measured runs leave the diag build's memory-map walk out; the playtest's second session (`--second`: 10 runs of switches that exist) | `VICTORY_ASK_GAP_KB`; `VICTORY_MEMORY_MAP=0` in `playtest.sh` | #36 | tool |
 
 - **Plans written before code:** `WINE-MAP-PORT-PLAN.md` (done through step 5), `WRITE-TRACKING-PLAN.md` (the kernel
   half tested on Linux 6.18: works, every alias scanned, ~0.1 ms per 256 MiB). Pipelines from pieces: ported (`PIECES.md`). Written,

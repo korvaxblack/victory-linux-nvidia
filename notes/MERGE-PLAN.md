@@ -230,10 +230,12 @@ Do **not** merge the megafork or RDNA4 branches with git. Port their commits as 
     then today's guard pages / write-watch.
   - Goal: remove the userspace fault round trip and the per-block `VirtualProtect` calls. Kernel-level write-protect
     faults remain (UFFD-WP async), but they are resolved in-kernel.
-  - Windows write-watch (and Wine MR 7871, merged 2025-04-25, so in Wine/Proton 11) covers only private
+  - Windows write-watch (and Wine MR 7871, merged 2025-04-25; in Wine/Proton 11, and in GE-Proton10-34 through
+    Valve's Wine, `STATUS.md` fact 2) covers only private
     `MEM_WRITE_WATCH` memory. The guarded title views are sections (`watch.rs:9-15`), so the provider for them must
     be native-side `PAGEMAP_SCAN` per alias, which is easiest on top of `WINE_MAP`'s plain mmaps.
-  - The ~74 ms of private-memory asks may drop for free on a Proton 11 build: test first.
+  - The ~74 ms of private-memory asks already run on the kernel's watch in GE-Proton10-34: a Proton 11 build will
+    not drop them for that reason. `WINE_DISABLE_KERNEL_WRITEWATCH=1` on GE 10 shows what the watch is worth.
   - Details: `GUARD-HANDOFF-REVIEW.md`.
 - **Shrink refresh requests first (`GUARD-HANDOFF-REVIEW.md` §2):**
   - In the baseline, 3,935 MB/frame of refreshes are requested for 94 MB copied. One 182.5 MB buffer is requested

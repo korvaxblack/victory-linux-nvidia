@@ -171,7 +171,7 @@ our own (the "/proc/self is the server" note in `wine_map.rs` applies to Windows
    decides whether this works at all.
 3. **Registration cost per show.** If two ioctls per show eat the gain of WINE_MAP, register the space's whole
    reservation once and re-register only what `MAP_FIXED` replaced (measure first).
-4. **Interplay with Wine's own userfaultfd** (MR 7871, Wine 11) for private `MEM_WRITE_WATCH` memory: separate file
+4. **Interplay with Wine's own userfaultfd** (MR 7871: Wine 11, and GE-Proton10-34 through Valve's Wine, `STATUS.md` fact 2) for private `MEM_WRITE_WATCH` memory: separate file
    descriptors and disjoint ranges (WINE_MAP strips the write-watch from spaces), so no overlap is expected; verify.
 5. **Kernel and runtime:** Linux ≥ 6.7 with `CONFIG_USERFAULTFD` and the PTE-marker support WP_UNPOPULATED needs;
    `UFFD_USER_MODE_ONLY` works with `vm.unprivileged_userfaultfd=0` (`confirmations/005`); a Steam runtime container

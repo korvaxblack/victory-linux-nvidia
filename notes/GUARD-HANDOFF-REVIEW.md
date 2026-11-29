@@ -71,8 +71,9 @@ cannot be write-watched"). Windows write-watch, and so MR 7871, covers only priv
   WINE_MAP first, then a scan provider, is one path, not two alternatives.
 - **Free test now:** the **73.8 ms of asks** *are* `GetWriteWatch` on private reservations. MR 7871 should help
   them directly *if the Proton build contains it*.
-  - It landed in the Wine 10.7 dev cycle, so it is in Wine 11 / Proton 11, and likely **not** in Proton GE 10-34
-    (verify).
+  - It landed in the Wine 10.7 dev cycle, so it is in Wine 11 / Proton 11. **Corrected 2026-11-29:** Valve's Wine
+    had it already, so GE-Proton10-34 has it too (`STATUS.md` fact 2). On GE 10, `WINE_DISABLE_KERNEL_WRITEWATCH=1`
+    is the A/B for the asks, not a GE 11 run.
   - Re-run the baseline unchanged on Proton Experimental 11 (or GE 11) with kernel ≥ 6.7, and compare
     `mean_ask_ms`.
   - Also check that unprivileged userfaultfd is allowed (`vm.unprivileged_userfaultfd`, or Wine's user-mode-only
