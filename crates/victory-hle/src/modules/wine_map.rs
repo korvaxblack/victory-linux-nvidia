@@ -410,14 +410,10 @@ impl Direct {
         // unmapped it): the file's pages first, then the host's books; nothing but the address
         // the title asked for is touched.
         unsafe {
-            let at = (self.mmap)(
-                base as *mut c_void,
-                len,
-                PROT_READ | PROT_WRITE,
-                MAP_SHARED | MAP_FIXED,
-                fd,
-                offset as i64,
-            );
+            // (Counted with the views it stands for: `VICTORY_WINE_COUNT=1`'s map group.)
+            let at = victory_gpu::wincount::host_map(|| {
+                (self.mmap)(base as *mut c_void, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, offset as i64)
+            });
             if at as usize != base {
                 return false;
             }

@@ -180,6 +180,18 @@ pub fn import(name: &str, address: usize) -> usize {
     wrapper(index)
 }
 
+/// A mapping call made outside the import table (`victory-hle`'s
+/// `wine_map`: the C library's `mmap` under Wine with
+/// `VICTORY_WINE_MAP=1`), counted into the `map` group with the views it
+/// stands for. The commit and decommit that go with it count under `alloc`
+/// through the import table as ever.
+pub fn host_map<T>(call: impl FnOnce() -> T) -> T {
+    if !on() {
+        return call();
+    }
+    counted(MAP, call)
+}
+
 /// A fault our handler looks at: `look` is the handler (`crate::watch`).
 #[inline]
 pub(crate) fn fault<T>(look: impl FnOnce() -> T) -> T {
