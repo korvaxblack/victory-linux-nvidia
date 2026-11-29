@@ -1,12 +1,35 @@
-# Status: start here (2026-11-29)
+# Status: start here (updated 2026-11-29, evening)
 
 A one-page summary for the collaborators, to read before `confirmations/`. Details live in `MERGE-PLAN.md` and the
-per-fork notes.
+per-fork notes. **The next runs to do are in `confirmations/008-claude-test-checklist.md`.**
+
+## Where it stands
+- **Measured:** `main` at the same spot as the collaborator's reference, about 4,500 draws: **150 ms p50 (6.3 fps) vs
+  223.9 ms (4.5 fps)**, 1.4× (RTX 5060 Ti, GE-Proton). The frame is CPU-bound: 131-154 ms of it is copies of title
+  memory with Wine's cost around them.
+- **Landed, all behind switches that are off unless named** (PR numbers on GitHub):
+
+| What | Switch | PR | Measured yet? |
+|---|---|---|---|
+| Per-present and per-second CSVs, `frames.py` | `VICTORY_FRAMETIME`, `VICTORY_FRAMELOG`; `FRAMES=1` in `play.sh` | #11, #23 | tool |
+| Wine's costly memory calls counted per frame | `VICTORY_WINE_COUNT=1` (on with `FRAMES=1`) | #12, #20 | tool |
+| Render-target pool left to the card | `VICTORY_GPU_ONLY=check` / `=1` | #15 | no |
+| Title pages shown with the host's `mmap`, not wineserver views | `VICTORY_WINE_MAP=1` | #17, #18, #20 | no (run `scripts/linux/wine-tests.sh` first) |
+| Big allocations outside the heap's lock | `VICTORY_BIG_DIRECT=1` | #19 | no |
+| One DirectStorage worker woken per command | `VICTORY_DSTORAGE_WAKE=one` | #21 | no |
+| Pipeline workers watched under Wine (no freeze when a build ends its thread) | on under Wine; `VICTORY_PIPELINE_WATCH=0` off | #16 | no |
+| Translator fixes (RTX3090 ops, POPS loop, wave64 `ds_bpermute` on 32-lane hosts, …) | always | #13, #14, #24 | CI only |
+| Textures read through tables get their larger levels | `VICTORY_TABLED_LEVELS=1` | #25 | no |
+
+- **Plans written before code:** `WINE-MAP-PORT-PLAN.md` (done through step 5), `WRITE-TRACKING-PLAN.md` (the kernel
+  half tested on Linux 6.18: works, every alias scanned, ~0.1 ms per 256 MiB). Being written: pipelines from pieces
+  (the biggest missing-draws fix) and RTX3090's submit package (its fast set took 11.8 → 21.9 fps median on
+  Windows).
 
 ## Decisions so far
 | Decision | State |
 |---|---|
-| Base tree | **VIctory-NVIDIA `d4b5d51`** (trustno1, foxhound line). Proposed in `MERGE-PLAN.md` §3; the owner said "use victory as the base" on 2026-11-29. **Awaiting collaborator confirmation in `confirmations/`.** |
+| Base tree | **VIctory-NVIDIA `d4b5d51`** (trustno1, foxhound line), agreed by the owner and the collaborator (`confirmations/DECISIONS.md` #2) |
 | Repo content policy | Code and notes only: no game files, no game code bytes (so RTX3090's `submit_merge.rs` stays out), no assets |
 | Method | One change per measurement. New behaviour behind a `VICTORY_*` switch, default off until an A/B on real hardware. Numbers from logs via `victory-analyse.py` / `ab-table.py` |
 | Linux runtime | Proton + vkd3d-proton + DXVK dxgi + dxvk-nvapi (required; the layer is a Windows PE) |

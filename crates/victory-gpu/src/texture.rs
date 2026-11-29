@@ -2153,6 +2153,22 @@ pub(crate) fn is_staged(resource: This) -> bool {
     map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
 }
 
+/// Whether `resource` has a staging buffer that holds its host copy's
+/// levels from `first` on and was made for the copy it has now. A table
+/// draw's buffer begins at the first level of that draw's view, so a buffer
+/// there does not say the larger levels another view shows were ever
+/// filled. MTrv0/VIctory-AMD-UM 0074263a.
+pub(crate) fn staged_covers(resource: This, first: u32) -> bool {
+    // Asked before the table is locked, as in [`staging`].
+    let Some(copy) = crate::resource::host_copy(resource) else {
+        return false;
+    };
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()
+        .and_then(|map| map.get(&(resource as usize)))
+        .is_some_and(|s| s.first <= first.max(copy.base) && s.serial == copy.serial)
+}
+
 /// The bytes of a title texture's memory, and whether all of it is mapped,
 /// if the texture has been staged for upload.
 /// (Whether it is mapped is asked only if `ask`; else it counts as mapped.)
