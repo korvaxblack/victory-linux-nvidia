@@ -31,9 +31,6 @@
 //! through only from there (syscall user dispatch; one made from our own code
 //! would be taken for a Windows one).
 
-// Until `xmem` shows and hides pages through it (step 3 of the plan).
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex};
@@ -479,7 +476,16 @@ pub(crate) fn spaces() -> std::sync::MutexGuard<'static, Spaces> {
 
 /// Whether `at` lies in a reservation that stands for a placeholder.
 pub(crate) fn holds(at: usize) -> bool {
-    ANY.load(std::sync::atomic::Ordering::Relaxed) && spaces().piece(at).is_some()
+    piece(at).is_some()
+}
+
+/// The piece of a reservation that stands for a placeholder holding `at`:
+/// its start and bytes (one flag load while there is none).
+pub(crate) fn piece(at: usize) -> Option<(usize, usize)> {
+    if !ANY.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    spaces().piece(at)
 }
 
 impl Spaces {
