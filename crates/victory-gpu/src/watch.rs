@@ -409,6 +409,58 @@ fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     out
 }
 
+/// The host kernel's own tracking of writes to the title's views, in the
+/// guards' stead: under Wine with `VICTORY_WINE_MAP=1` and
+/// `VICTORY_WRITE_TRACK=scan` (off by default) the runtime shows the title's
+/// pages with the host's `mmap` and has Linux note the writes to them
+/// (`victory-hle`'s `wine_map`, `notes/WRITE-TRACKING-PLAN.md`). No block is
+/// made read-only for it and no write faults; the answer names 4 KiB pages,
+/// as the write watch's does. Where it gives none the guards answer, as
+/// before: what the guards have not made clean they tell as written, and
+/// what the kernel was not asked about it tells as written, so a range may
+/// go from either to the other at any asking.
+pub struct WriteTrack {
+    /// `(start, end)` in a view space: the 64 KiB pages written since each
+    /// was last asked about here, by number and in order, with their parts:
+    /// written through any address that shows them, or shown anew, or
+    /// [`WriteTrack::told`]. `None`: not known (memory of another kind in
+    /// the range, or the kernel refused).
+    pub written: fn(usize, usize) -> Option<Vec<(usize, u16)>>,
+    /// `(address, bytes)`: written in a way the kernel does not see there
+    /// (through a view of the runtime's own). Told at the next asking.
+    pub told: fn(usize, usize),
+}
+
+static WRITE_TRACK: std::sync::OnceLock<WriteTrack> = std::sync::OnceLock::new();
+
+/// The runtime has the host's kernel track writes to the title's views
+/// ([`WriteTrack`]).
+pub fn use_write_track(hooks: WriteTrack) {
+    let _ = WRITE_TRACK.set(hooks);
+}
+
+/// [`kernel_written`] of view memory the host's kernel tracks
+/// ([`WriteTrack`]). Not of a range with views in the runtime's books alone
+/// ([`SoftViews`]): those are no mappings, and only the guards know them.
+fn scanned(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    let track = WRITE_TRACK.get()?;
+    if !in_view_space(first * PAGE) || !soft_runs(first * PAGE, (last - first) * PAGE).is_empty() {
+        return None;
+    }
+    (track.written)(first * PAGE, last * PAGE)
+}
+
+/// `[at, at + len)` is, or is about to be, written in a way the host's
+/// kernel may not see ([`WriteTrack::told`]): where a guard would be opened.
+fn scan_told(at: usize, len: usize) {
+    if let Some(track) = WRITE_TRACK.get()
+        && len != 0
+        && in_view_space(at)
+    {
+        (track.told)(at, len);
+    }
+}
+
 thread_local! {
     /// Room for the kernel's answer.
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -420,6 +472,9 @@ thread_local! {
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    if let Some(pages) = scanned(first, last) {
+        return Some(pages);
+    }
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -2986,6 +3041,7 @@ pub fn writing(at: usize, len: usize) {
     if gpu_only_checked(at, len) {
         gpu_only_check_write(1, at, 0);
     }
+    scan_told(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3104,6 +3160,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
+        scan_told(at, len);
         WRITTEN[0].fetch_add(1, Relaxed);
         WRITTEN[1].fetch_add(len as u64, Relaxed);
     } else {
@@ -5912,6 +5969,125 @@ mod many_askers_tests {
         assert!(title_beside.into_inner() > 0, "nothing of the title's was put in beside the guards");
         // (The view stays: at its address other tests' memory would be told
         // of these writes.)
+    }
+
+    /// The gate with the host kernel's tracking in the guards' stead
+    /// ([`super::use_write_track`]; under Wine `VICTORY_WRITE_TRACK=scan`):
+    /// pages shown at three addresses, written through any and asked about at
+    /// another, by eight threads. The tracking here is a stand-in that keeps
+    /// what the real one promises (`victory_core::linux_abi::Tracker`, tried
+    /// against the kernel there): for each address, the parts written through
+    /// any address of the page since that one was last asked about. Nothing
+    /// is guarded for it; a write told by word alone counts; the parts are
+    /// 4 KiB; and when the tracking gives no answer the guards take over.
+    #[test]
+    fn no_write_through_another_view_is_lost_with_the_kernels_tracking() {
+        use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering::SeqCst};
+        const PAGES: usize = 12;
+        const VIEWS: usize = 3;
+        const THREADS: usize = 8;
+        static BASE: [AtomicUsize; VIEWS] = [const { AtomicUsize::new(0) }; VIEWS];
+        static PENDING: [[AtomicU16; PAGES]; VIEWS] = [const { [const { AtomicU16::new(0) }; PAGES] }; VIEWS];
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        static REFUSES: AtomicBool = AtomicBool::new(false);
+        // As the kernel: noted before the write is in, at the address it goes through; and as
+        // the tracker: told at every address of the page.
+        fn mark(page: usize, part: usize) {
+            for pending in &PENDING {
+                pending[page].fetch_or(1 << part, SeqCst);
+            }
+        }
+        fn view_of(at: usize) -> Option<(usize, usize)> {
+            let view = (0..VIEWS).find(|&view| (BASE[view].load(SeqCst)..BASE[view].load(SeqCst) + PAGES * PAGE).contains(&at))?;
+            Some((view, at - BASE[view].load(SeqCst)))
+        }
+        fn written(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
+            let (view, from) = view_of(start).filter(|_| !REFUSES.load(SeqCst))?;
+            ASKED.fetch_add(1, SeqCst);
+            let pages = from / PAGE..(from + end - start).div_ceil(PAGE).min(PAGES);
+            Some(pages.map(|page| ((start - from) / PAGE + page, PENDING[view][page].swap(0, SeqCst))).filter(|w| w.1 != 0).collect())
+        }
+        fn told(at: usize, len: usize) {
+            if let Some((_, from)) = view_of(at) {
+                (from / super::KERNEL_PAGE..(from + len).div_ceil(super::KERNEL_PAGE)).for_each(|k| mark(k / super::PARTS, k % super::PARTS));
+            }
+        }
+        super::use_write_track(super::WriteTrack { written, told });
+        // Committed memory in a view space, as a page shown with the host's `mmap` is to Wine.
+        // SAFETY: memory of our own, which stays.
+        let all: [usize; VIEWS] = std::array::from_fn(|view| unsafe {
+            let at = VirtualAlloc(std::ptr::null(), PAGES * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert!(at != 0 && at.is_multiple_of(PAGE));
+            super::title_view_space(at, PAGES * PAGE, true);
+            BASE[view].store(at, SeqCst);
+            at
+        });
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                s.spawn(move || {
+                    let mut last = [[0u64; PAGES]; VIEWS];
+                    let mut seed = t as u64 * 7919 + 1;
+                    let mut next = |n: usize| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        (seed >> 33) as usize % n
+                    };
+                    for _ in 0..2000 {
+                        let (page, part) = (next(PAGES), next(super::PARTS));
+                        let (from, to) = (page - next(page.min(3) + 1), page + 1 + next((PAGES - page).min(3)));
+                        let (through, asked) = (all[next(VIEWS)], next(VIEWS));
+                        let word = through + page * PAGE + part * super::KERNEL_PAGE + t * 8;
+                        // Through the address, or by a way only our word tells of, before or after.
+                        match next(4) {
+                            0 => super::writing(word, 8),
+                            1 => super::title_memory_written(word, 8, true),
+                            _ => mark(page, part),
+                        }
+                        // SAFETY: committed memory of ours.
+                        unsafe { (word as *mut u64).write_volatile(1) };
+                        let (now, written) = writes(all[asked] + from * PAGE, all[asked] + to * PAGE, true).expect("a view");
+                        let number = written.iter().find(|w| w.0 == all[asked] / PAGE + page).map_or(0, |w| w.1);
+                        assert!(number > last[asked][page], "page {page}, through {through:x}, asked at {:x}: {number} is not after {}", all[asked], last[asked][page]);
+                        last[asked][from..to].fill(now);
+                    }
+                });
+            }
+        });
+        assert!(ASKED.load(SeqCst) > 0, "the tracking was not asked");
+        assert!(all.iter().all(|&at| !super::guarded(at, at + PAGES * PAGE)), "a block was guarded all the same");
+        // One byte: its 4 KiB part of the page, for a copy that took the page before.
+        let (taken, _) = writes(all[1], all[1] + PAGES * PAGE, true).expect("a view");
+        mark(2, 5);
+        let (_, written) = writes(all[1], all[1] + PAGES * PAGE, true).expect("a view");
+        assert!(written.iter().any(|&(page, at)| page == all[1] / PAGE + 2 && at > taken));
+        let parts = super::parts_written(&[(all[1] / PAGE + 2, taken)]);
+        assert!(parts == [1 << 5] || !super::parts_on(), "{parts:x?}");
+        // Not asked of it: memory that is in no view space, and a range with a view in the
+        // runtime's books alone, which is no mapping the kernel could note writes to. There the
+        // guards answer.
+        let (at, end) = (all[2], all[2] + PAGES * PAGE);
+        let asked = ASKED.load(SeqCst);
+        super::title_view_space(at, PAGES * PAGE, false);
+        assert!(writes(at, end, true).is_none(), "private memory in no view space is no view");
+        super::title_view_space(at, PAGES * PAGE, true);
+        super::test_books::books();
+        let books = || super::test_books::IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        books().push((at + 2 * PAGE, PAGE, 0));
+        assert!(writes(at, end, true).is_some() && super::guarded(at, end), "the guards did not answer");
+        books().retain(|view| view.0 != at + 2 * PAGE);
+        assert_eq!(ASKED.load(SeqCst), asked);
+        // The tracking answers no more (the kernel refused a call): the guards do, telling
+        // everything once, and from then on what faults.
+        REFUSES.store(true, SeqCst);
+        let (taken, _) = writes(all[0], all[0] + PAGES * PAGE, true).expect("a view");
+        assert!(super::guarded(all[0], all[0] + PAGES * PAGE), "the guards did not take over");
+        let (_, written) = writes(all[0], all[0] + PAGES * PAGE, true).expect("a view");
+        assert!(written.iter().all(|w| w.1 <= taken), "{written:?} after {taken}");
+        // SAFETY: committed memory of ours.
+        unsafe { ((all[0] + 4 * PAGE) as *mut u64).write_volatile(2) };
+        let (_, written) = writes(all[0], all[0] + PAGES * PAGE, true).expect("a view");
+        assert!(written.iter().any(|&(page, at)| page == all[0] / PAGE + 4 && at > taken), "{written:?}");
+        // (The memory stays, and stays a view space: other tests' memory at its addresses would
+        // be told of these writes.)
     }
 
     /// A range of a placeholder with views in it is known whole, its holes

@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Runs the memory tests that only mean something under Wine, under a Proton
-# build, twice: as on Windows, and with VICTORY_WINE_MAP=1 (the title's pages
-# shown with the host's mmap; notes/WINE-MAP-PORT-PLAN.md).
+# build, three times: as on Windows; with VICTORY_WINE_MAP=1 (the title's pages
+# shown with the host's mmap; notes/WINE-MAP-PORT-PLAN.md); and with
+# VICTORY_WRITE_TRACK=scan as well (the host's kernel notes the writes to those
+# pages; notes/WRITE-TRACKING-PLAN.md). It first prints what that plan's open
+# questions ask of this box. Paste all of the output.
 #
 # Usage:
 #   PROTON=~/.steam/root/compatibilitytools.d/GE-Proton11-14 \
@@ -41,9 +44,41 @@ run() {
     echo "=== $label"
     if "$@"; then echo "--- $label: passed"; else echo "--- $label: FAILED"; status=1; fi
 }
-for map in "" 1; do
-    name="VICTORY_WINE_MAP=${map:-unset}"
-    run "xmem and wine_map tests, $name" env VICTORY_WINE_MAP="$map" "$WINE" "$HLE" modules::xmem modules::wine_map --test-threads=1
-    run "watch tests, $name" env VICTORY_WINE_MAP="$map" "$WINE" "$GPU" watch:: --test-threads=1
+# What VICTORY_WRITE_TRACK=scan needs of the host, for the plan's open questions
+# (notes/WRITE-TRACKING-PLAN.md, section 7). The tests of the third pass decide;
+# these lines say why, if they fail.
+host_facts() {
+    echo "=== the host, for VICTORY_WRITE_TRACK=scan"
+    local kernel
+    kernel="$(uname -r)"
+    if [ "$(printf '%s\n6.7\n' "$kernel" | sort -V | head -1)" = "6.7" ]; then
+        echo "kernel $kernel: 6.7 or later, has PAGEMAP_SCAN (only 6.18 was tried)"
+    else
+        echo "kernel $kernel: OLDER than 6.7, no PAGEMAP_SCAN: the third pass's tracking test will fail, and the title would be guarded"
+    fi
+    echo "vm.unprivileged_userfaultfd = $(cat /proc/sys/vm/unprivileged_userfaultfd 2>/dev/null || echo '?') (0 is enough: only user-mode faults are asked for)"
+    echo "shared-memory huge pages: $(cat /sys/kernel/mm/transparent_hugepage/shmem_enabled 2>/dev/null || echo '?') (other than [never]: writes may be told 2 MiB at a time)"
+    echo "swap: $(awk 'NR > 1 { n++; kb += $3 } END { printf "%d area(s), %d MiB", n, kb / 1024 }' /proc/swaps 2>/dev/null || echo '?') (a written page the kernel drops under pressure must still be told: the tracker tries that when it starts)"
+    echo "vm.max_map_count = $(cat /proc/sys/vm/max_map_count 2>/dev/null || echo '?') (VICTORY_WINE_MAP=1 makes a mapping a shown block, 50,000 and more in the world; tracking adds none)"
+    if [ -e /run/pressure-vessel ] || [ -n "${PRESSURE_VESSEL_RUNTIME:-}" ]; then
+        echo "container: the Steam runtime (it may filter userfaultfd; play.sh runs outside it)"
+    else
+        echo "container: none seen"
+    fi
+    echo "runner: $(basename "$PROTON") (GE-Proton 11 keeps sections in memfds, which can be tracked; 10 in files on disk, which cannot)"
+}
+host_facts
+
+# VICTORY_WINE_MAP and VICTORY_WRITE_TRACK of each pass.
+for switches in ":" "1:" "1:scan"; do
+    map="${switches%%:*}"
+    track="${switches##*:}"
+    name="VICTORY_WINE_MAP=${map:-unset} VICTORY_WRITE_TRACK=${track:-unset}"
+    set -- env VICTORY_WINE_MAP="$map" VICTORY_WRITE_TRACK="$track"
+    run "xmem tests, $name" "$@" "$WINE" "$HLE" modules::xmem --test-threads=1
+    # (Shown as they print: what showing a page costs with and without the
+    # kernel's tracking, and the step the kernel refused if it did.)
+    run "wine_map tests, $name" "$@" "$WINE" "$HLE" modules::wine_map --test-threads=1 --nocapture
+    run "watch tests, $name" "$@" "$WINE" "$GPU" watch:: --test-threads=1
 done
 exit "$status"

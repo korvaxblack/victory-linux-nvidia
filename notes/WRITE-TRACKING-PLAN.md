@@ -1,11 +1,88 @@
 # Plan: a write-tracking provider for the title's views under Wine (`PAGEMAP_SCAN`)
 
-Status: plan only, written before any code (claude, 2026-11-29), as `MERGE-PLAN.md` Phase 2 asks ("plan in writing
-before coding"). It builds on WINE_MAP (`notes/WINE-MAP-PORT-PLAN.md`, steps 1-5 in PRs #17, #18, #20) and on the
+Status: written before any code (claude, 2026-11-29), as `MERGE-PLAN.md` Phase 2 asks ("plan in writing
+before coding"). The groundwork is built since ("What is built", below); nothing has run under Wine yet. It builds on WINE_MAP (`notes/WINE-MAP-PORT-PLAN.md`, steps 1-5 in PRs #17, #18, #20) and on the
 analysis in `GUARD-HANDOFF-REVIEW.md` §3 and `COMPAT-PACKAGE-REVIEW.md` (option e).
 
 **Kernel API details were first written from memory of the kernel's documentation; step 0 and the kernel half of
 step 1 have since been done** (below, "Findings so far").
+
+## What is built (2026-11-29, the P9 groundwork PR), and what is left
+Steps 0 to 4 as far as they go without the tester's box. Off unless `VICTORY_WINE_MAP=1 VICTORY_WRITE_TRACK=scan`.
+- **`victory-core`'s `linux_abi`** (builds and is tested natively; the PE uses it through the C library's `syscall`):
+  the kernel's numbers and structs, and a `Tracker`. It registers and protects each mapping it is given
+  (`show`), keeps which file block every address shows, and answers `written(start, end)` with 64 KiB blocks and
+  their 4 KiB parts. Asking about a range scans every address of its pages in one locked step and keeps what it
+  finds *for each address* until that address is asked about. So no asking can clear another's answer, and no
+  alias knowledge is needed in `watch.rs`.
+- **Things the kernel test showed, and what was done about each** (each has a native test):
+  - A scan with `PM_SCAN_WP_MATCHING` passes over a mapping that is not registered and says "nothing written".
+    Every scan sets `PM_SCAN_CHECK_WPASYNC`, which makes that an error; an error ends the tracking for good and
+    the guards answer.
+  - A view that goes takes the kernel's note of its writes with it. `hide` scans it first and tells what it finds
+    at the other addresses of its pages.
+  - A page shown anew holds other bytes with no write: `show` notes it to be told whole once (as a guard's
+    "not clean").
+  - A written page the kernel drops from the page tables (memory pressure; tried with `MADV_DONTNEED`) is still
+    "written" on 6.18. The tracker tries this when it starts. A kernel that forgets is asked for "written or not
+    there" from then on (`Tracker::exact` is false, logged), which copies more and loses nothing.
+  - Protection changes (`mprotect`, what Wine's commit and `VirtualProtect` come to) keep the notes. A kernel
+    write (`read` into the page) is noted. A write through no mapping (`pwrite` to the file) is not; nothing here
+    does that.
+- **`wine_map.rs`:** finds `syscall` and `__errno_location` beside `mmap`; makes the tracker after its own probe;
+  `show` and `hide` go through it; answers the GPU side only for ranges that lie wholly in spaces with no memory
+  the title committed there itself (`Spaces::only_views`); a released piece is forgotten.
+- **`watch.rs`** (kept small: an upstream sync will rewrite parts of it): `WriteTrack`, `use_write_track`, one
+  early return in `kernel_written`, and a word to the tracker where a guard would be opened for a write the
+  kernel does not see (`writing`, `title_memory_written`). `guard()` is untouched and is the fall-back:
+  whatever the tracker does not answer (it refused, memory of another kind, views in the books alone) is
+  guarded as before. A range can go from one to the other at any asking, because each tells as written what it
+  has not itself seen clean.
+- **Run so far, besides the native tests:** all of `scripts/linux/wine-tests.sh` under the distribution's Wine 9.0
+  (not Proton; Linux 6.18, as root). The tracker starts there, `the_kernel_notes_writes_to_shown_pages` passes with
+  the kernel's "written" exact, and showing and hiding one block takes about 7 microseconds with tracking against
+  about 3 without (two runs: 6.9 and 7.1 against 2.5 and 3.2). (Three `watch` tests about placeholders fail on that Wine with and without this change; `main` fails
+  the same three there.)
+- **Tracked view memory now answers like write-watched memory**, not like guarded memory, in one respect: a
+  submission's one asking (`ask_once`) can hold it, and then a page shown or written during the submission is
+  told at the next submission's asking, as for any write-watched range.
+- **Left:**
+  1. The runs on the tester's box (below): nothing has run under Proton, or with the title.
+  2. A row for `playtest.sh` once `winemap` passes:
+     `writetrack|VICTORY_GPU_ONLY=1 VICTORY_WINE_MAP=1 VICTORY_WRITE_TRACK=scan|no|writes to title pages noted by the host's kernel: protect_n, faults_n, ask_ms, copy_mb, lock_wait_ms; once with VICTORY_UPCOPY_CHECK=1`.
+  3. Counters of its own (scans, pages found, show/hide calls): left out here because another change is adding
+     counters to the same files. The two calls a show adds are already in `VICTORY_WINE_COUNT`'s map group.
+  4. Speed, only if step 5 shows the need: the tracker has one lock, held through a scan; the quick "nothing
+     new" answer (`nothing_new`, `published`) does not know tracked ranges, so each asking of one is a scan
+     unless the submission's one asking (`ask_once`) holds it.
+  5. With `VICTORY_SOFT_VIEWS` (the launcher sets `copies`), ranges with views in the books alone stay with the
+     guards. How much of a frame that is, is not known.
+
+## Questions only the tester's box can answer, and the check for each
+`scripts/linux/wine-tests.sh` prints the host's side of 1 to 5 and runs the tests in a third pass.
+1. **Is the kernel new enough, and does it let an unprivileged process have this?** (OQ2, risk 5.) The script
+   prints the kernel and `vm.unprivileged_userfaultfd`; the tracker's trial at its start decides, and
+   `the_kernel_notes_writes_to_shown_pages` fails with the step and error number if it is refused.
+2. **Does GE-Proton let the C library's `syscall` through, run as `play.sh` runs it?** (OQ3.) Same test. Under
+   the Steam runtime it is a question only if the title is ever started there.
+3. **Are Wine's sections memfds on the tester's runner?** (OQ1; the review says yes for GE-Proton 11, no for 10.)
+   Same test: registering a page of a section fails on a disk file. With the title running:
+   `grep -c 'memfd:wine-mapping' /proc/<pid>/maps`.
+4. **Do Wine's commit and protection calls keep the kernel's notes, and is a file read into a page a write?**
+   (Risk 4, OQ5.) Same test, both.
+5. **What do the two calls a show adds cost?** (OQ4.) `what_showing_a_block_costs` prints microseconds per
+   show and hide, in the second pass without tracking and in the third with.
+6. **Do Wine's own write watch and this one live in one process?** (Risk 4, answered from source in the
+   review.) The xmem tests of the third pass run with both.
+7. **Is "written" exact on that kernel?** The same test prints it. Swap and huge pages for shared memory are
+   printed by the script (risk 6).
+8. **With the title** (after the `winemap` run passes): the row above against `winemap`. `protect_n` and
+   `faults_n` should fall towards zero for view memory; `copy_mb` should fall (4 KiB parts) and must not rise;
+   `ask_ms` and `lock_wait_ms` say what the scans and the tracker's lock cost; the log's first lines say whether
+   the tracker started, and a later warning whether the kernel refused a call. One run with
+   `VICTORY_UPCOPY_CHECK=1` for the picture.
+9. **How often does the title commit memory of its own in a space?** Such ranges stay with the guards. The log
+   line "memory asked for in a placeholder's place" counts them.
 
 ## Findings so far (2026-11-29, Linux 6.18, Ubuntu 24.04's 6.8 UAPI headers)
 - **Step 0:** the headers match what this plan uses: `PAGEMAP_SCAN` = `_IOWR('f', 16, struct pm_scan_arg)`,

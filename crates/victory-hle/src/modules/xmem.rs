@@ -214,6 +214,10 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && direct {
         wine_map::spaces().made(at as usize, size);
+    } else if !at.is_null() && kind & MEM_COMMIT != 0 && wine_map::holds(at as usize) {
+        // Memory of the title's own in such a reservation: no page shown, and
+        // the kernel's note of writes (`VICTORY_WRITE_TRACK=scan`) is not of it.
+        wine_map::spaces().committed(at as usize, size);
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
