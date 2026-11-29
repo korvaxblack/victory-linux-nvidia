@@ -9429,6 +9429,7 @@ impl Batch {
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
+        crate::wincount::refresh_asked(to - from);
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
@@ -10471,8 +10472,10 @@ impl Meter {
         crate::shadow::back_line(frames);
         let (split, after_send_ms) = submit_split_line(frames);
         let wine = crate::wincount::take();
+        let counted = crate::wincount::take_counted();
         if crate::wincount::on() {
             crate::wincount::line(&wine, frames);
+            crate::wincount::counted_line(&counted, frames);
         }
         crate::watch::gpu_only_check_line();
         if crate::framelog::windows_on() {
@@ -10502,6 +10505,7 @@ impl Meter {
                     ram: panel::process_memory(),
                     vram: vram.unwrap_or_default(),
                     wine,
+                    counted,
                     vram_terms: crate::resource::room_terms(vram).map_or([0; 4], |t| [t[2], t[3], t[4], t[7]]),
                 },
             );
@@ -12976,6 +12980,24 @@ mod refresh_tests {
             // A longer range was never taken whole.
             assert!(!copy.nothing_new(region, 6 * PAGE));
         }
+    }
+
+    /// What a refresh is asked to bring up to date is counted for the frame
+    /// log (`VICTORY_WINE_COUNT=1`), whatever it then finds to copy.
+    #[test]
+    fn what_a_refresh_is_asked_for_is_counted() {
+        let _counting = crate::wincount::armed();
+        let region = title(8 * PAGE, false);
+        // SAFETY: the test's own memory.
+        unsafe { std::ptr::write_bytes(region as *mut u8, 1, 8 * PAGE) };
+        let copy = Shadow::unbacked(region as u64, memory(8 * PAGE), (8 * PAGE) as u64, false);
+        let asked = || crate::wincount::counted_so_far(0).1;
+        let before = asked();
+        Batch::update(&copy, region + 500, region + 500 + 5 * PAGE);
+        // Nothing was written since: nothing to copy, and asked for all the same.
+        Batch::update(&copy, region + 500, region + 500 + 5 * PAGE);
+        // (Other tests' refreshes can only add.)
+        assert!(asked() - before >= 2 * 5 * PAGE as u64, "{} then {}", before, asked());
     }
 
     /// Of a copy in the card's memory only the dwords title memory changed go

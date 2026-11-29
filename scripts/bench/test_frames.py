@@ -3,6 +3,7 @@
 import io
 import math
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -243,6 +244,77 @@ class Report(unittest.TestCase):
         text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
         self.assertIn("Wine calls per frame (1 s after 10 s): not counted (VICTORY_WINE_COUNT=1", text)
         self.assertIn("ms per frame (1 s after 10 s): frame 90.0", text)
+
+    def test_what_is_counted_beside_wines_calls_is_reported(self):
+        cols = ["at_s", "frames", "frame_ms", "copy_mb", "protect_n", "protect_ms"]
+        new = ["sync_wake_n", "sync_wake_ms", "sync_reset_n", "sync_reset_ms", "sync_wait_n", "heap_alloc_n", "heap_free_n"]
+        for name in frames.LOCK_WAITS:
+            new += [f"{name}_wait_n", f"{name}_wait_ms"]
+        new.append("refresh_asked_mb")
+        def row(at, n_frames, **values):  # noqa: E306
+            line = {c: 0 for c in cols + new}
+            line.update(at_s=at, frames=n_frames, frame_ms=150, protect_n=100, protect_ms=4, **values)
+            return ",".join(str(line[c]) for c in cols + new)
+        steady = dict(sync_reset_n=12, sync_reset_ms=0.036, sync_wait_n=800, heap_alloc_n=52000, heap_free_n=51900,
+                      guards_wait_n=450, guards_wait_ms=58, journal_read_wait_n=3, journal_read_wait_ms=0.1,
+                      journal_note_wait_n=1, journal_note_wait_ms=0.05, copy_mb=94)
+        # Before 10 s it does not count; after it, two windows of 6 and 2 frames: weighted by frames.
+        csv_text = "\n".join([
+            ",".join(cols + new),
+            row(5, 6, sync_wake_n=9999, sync_wake_ms=9999, refresh_asked_mb=9999),
+            row(11, 6, sync_wake_n=400, sync_wake_ms=2.0, ranges_wait_n=16, ranges_wait_ms=3.0, refresh_asked_mb=3900, **steady),
+            row(12, 2, sync_wake_n=480, sync_wake_ms=2.4, ranges_wait_n=32, ranges_wait_ms=7.0, refresh_asked_mb=4040, **steady),
+        ]) + "\n"
+        write(self.dir.name, "play.framelog.csv", csv_text)
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertIn("kernel objects per frame (2 s after 10 s): wakes 420 (2.1 ms, 5 us each); resets 12 (0.0 ms, "
+                      "3 us each); waits 800 (not timed)\n", text)
+        self.assertIn("heap calls per frame (2 s after 10 s): 52000 allocations, 51900 frees\n", text)
+        self.assertIn("lock waits per frame, all threads (2 s after 10 s): guards 450 (58.00 ms); journal_read 3 "
+                      "(0.10 ms); journal_note 1 (0.05 ms); ranges 20 (4.00 ms)\n", text)
+        self.assertIn("refresh asked for per frame (2 s after 10 s): 3935.0 MB, copied 94.0 MB\n", text)
+        self.assertNotIn("not in this framelog", text)
+        # The lines come after Wine's calls and before the waits.
+        order = [text.index(part) for part in ("Wine calls per frame", "kernel objects per frame", "heap calls per frame",
+                                               "lock waits per frame", "refresh asked for per frame", "ms per frame (")]
+        self.assertEqual(order, sorted(order))
+        # Calls that were never made have no time each.
+        write(self.dir.name, "play.framelog.csv", ",".join(cols + new) + "\n" + row(11, 5) + "\n")
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertIn("kernel objects per frame (1 s after 10 s): wakes 0 (0.0 ms); resets 0 (0.0 ms); waits 0 (not timed)", text)
+
+    def test_a_framelog_of_a_build_before_the_new_columns_says_so(self):
+        # Counted, by a build that had Wine's calls on memory only.
+        write(self.dir.name, "play.framelog.csv", "at_s,frames,protect_n,protect_ms,frame_ms,copy_mb\n11,5,100,4,90,94\n")
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertIn("Wine calls per frame (1 s after 10 s): protect 100 (4.0 ms, 40 us each)\n", text)
+        self.assertIn("kernel objects, heap calls, lock waits, refresh asked for: not in this framelog (a build before "
+                      "these columns)\n", text)
+        self.assertNotIn("kernel objects per frame", text)
+        # Not counted at all: the one line says so, and none of the others is there.
+        write(self.dir.name, "play.framelog.csv", "at_s,frames,protect_n,protect_ms,sync_wake_n,frame_ms\n11,5,0,0,0,90\n")
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertIn("Wine calls per frame (1 s after 10 s): not counted (VICTORY_WINE_COUNT=1", text)
+        self.assertNotIn("kernel objects", text)
+        self.assertNotIn("heap calls", text)
+
+    def test_the_columns_the_report_reads_are_the_layers(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "framelog.rs")) as f:
+            source = f.read()
+        block = re.search(r"pub\(crate\) const COLUMNS: \[&str; (\d+)\] = \[(.*?)^\];", source, re.S | re.M)
+        columns = re.findall(r'^\s*"([a-z0-9_]+)",$', block.group(2), re.M)
+        self.assertEqual(len(columns), int(block.group(1)))
+        read = [f"{name}_{kind}" for name in frames.WINE_CALLS for kind in ("n", "ms")]
+        read += [f"{name}_{kind}" for _, name in frames.SYNC_CALLS for kind in ("n", "ms")]
+        read += [f"{name}_wait_{kind}" for name in frames.LOCK_WAITS for kind in ("n", "ms")]
+        read += ["sync_wait_n", "heap_alloc_n", "heap_free_n", "refresh_asked_mb", "copy_mb"]
+        read += list(frames.WAIT_COLUMNS) + list(frames.MEMORY_COLUMNS)
+        self.assertEqual([name for name in read if name not in columns], [])
+        # What was added last is at the end: an older file's columns keep their places.
+        self.assertEqual(columns[62], "vram_textures_mb")
+        self.assertEqual(columns[63], "sync_wake_n")
+        self.assertEqual(columns[-1], "refresh_asked_mb")
 
     def test_no_framelog_beside_says_so(self):
         text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])

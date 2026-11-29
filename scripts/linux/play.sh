@@ -25,7 +25,8 @@
 #   scripts/bench/frames.py report): what to send back, without paths.
 #   FRAMES=1      benchmark logs beside the run's log: VICTORY_FRAMETIME (a line
 #                 a present) and VICTORY_FRAMELOG (a line a second, with Wine's
-#                 memory calls counted: VICTORY_WINE_COUNT=1), read by
+#                 memory calls, the calls on events and semaphores, the heap's
+#                 calls and the lock waits counted: VICTORY_WINE_COUNT=1), read by
 #                 scripts/bench/frames.py; a Unix path set in either variable
 #                 is handed to Wine as Z:\...
 #   Any VICTORY_*, VKD3D_*, DXVK_*, WINE* variable already set wins over the

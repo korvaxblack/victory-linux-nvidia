@@ -8,6 +8,15 @@
   beside the log (part of P5: the report half, not the new counters);
 - `STATUS.md` corrected (§0 item 2).
 
+**Done since (P5's counters):** §1.3's first four rows are columns at the end of `VICTORY_FRAMELOG`, in the diag and
+the release build alike, under `VICTORY_WINE_COUNT=1`, and `frames.py report` prints them:
+- `sync_wake_n/_ms` (`SetEvent`, `ReleaseSemaphore`), `sync_reset_n/_ms` (`ResetEvent`), `sync_wait_n` (the `WaitFor…`
+  calls, counted and not timed): the layer's calls and the title's imports. A call another module makes (vkd3d-proton
+  setting a fence's event) is not counted;
+- `heap_alloc_n`, `heap_free_n`: calls of our allocator (a reallocation is one allocation);
+- `ranges_wait_n/_ms`, `journal_read_wait_n/_ms`, `journal_note_wait_n/_ms`, `guards_wait_n/_ms`: waits of all threads;
+- `refresh_asked_mb`: what `Batch::update` was asked for, beside `copy_mb`, what it copied.
+
 A review and a plan. No code changed. Read at `main` `c66dfe81`. Nothing here was run with the title: there is no GPU
 and no game on the review machine. Every number is quoted from a note, a commit or a source line, and every estimate
 is marked as one.

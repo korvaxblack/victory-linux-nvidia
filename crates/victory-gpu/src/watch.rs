@@ -249,14 +249,18 @@ fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
     use std::sync::atomic::Ordering::Relaxed;
     let began = std::time::Instant::now();
     let got = f();
+    let ns = began.elapsed().as_nanos() as u64;
     WAITS[what][0].fetch_add(1, Relaxed);
-    WAITS[what][1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    WAITS[what][1].fetch_add(ns, Relaxed);
+    // (The frame log's columns: `VICTORY_WINE_COUNT=1`.)
+    crate::wincount::lock_waited(what, ns);
     got
 }
 
+/// (Timed for the frame log's columns with `VICTORY_WINE_COUNT=1`, else run as it is.)
 #[cfg(not(feature = "diagnostics"))]
-fn waited<T>(_: usize, f: impl FnOnce() -> T) -> T {
-    f()
+fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
+    crate::wincount::lock_wait(what, f)
 }
 
 /// [`WAITS`], taken, for the log: per frame.
@@ -6207,5 +6211,22 @@ mod ask_holds {
         assert!(done.load(SeqCst));
         // And all of them are let go.
         drop(Askings::hold(vec![(AT, AT + 20)]));
+    }
+
+    /// A wait for one of these locks goes into the frame log's counts with
+    /// its time (`VICTORY_WINE_COUNT=1`), in every build.
+    #[test]
+    fn a_wait_for_a_lock_is_counted_for_the_frame_log() {
+        let _counting = crate::wincount::armed();
+        assert_eq!(crate::wincount::LOCKS[3], "guards");
+        let ([waits, ns], _) = crate::wincount::counted_so_far(3);
+        let got = super::waited(3, || {
+            std::thread::sleep(Duration::from_millis(5));
+            7
+        });
+        assert_eq!(got, 7);
+        let ([waits_now, ns_now], _) = crate::wincount::counted_so_far(3);
+        // (Other tests' waits can only add.)
+        assert!(waits_now > waits && ns_now - ns >= 5_000_000, "{waits} {ns} then {waits_now} {ns_now}");
     }
 }

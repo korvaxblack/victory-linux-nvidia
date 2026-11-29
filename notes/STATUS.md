@@ -14,7 +14,7 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`.
 | What | Switch | PR | Measured yet? |
 |---|---|---|---|
 | Per-present and per-second CSVs, `frames.py` | `VICTORY_FRAMETIME`, `VICTORY_FRAMELOG`; `FRAMES=1` in `play.sh` | #11, #23 | tool |
-| Wine's costly memory calls counted per frame | `VICTORY_WINE_COUNT=1` (on with `FRAMES=1`) | #12, #20 | tool |
+| Wine's costly memory calls counted per frame; beside them the calls on events and semaphores, our heap calls, the waits for the write trackers' locks and the megabytes of refresh asked for (`CPU-WINE-REVIEW.md` P5), in the framelog and the report | `VICTORY_WINE_COUNT=1` (on with `FRAMES=1`) | #12, #20, #34 | tool |
 | Render-target pool left to the card | `VICTORY_GPU_ONLY=check` / `=1` | #15 | no |
 | Title pages shown with the host's `mmap`, not wineserver views | `VICTORY_WINE_MAP=1` | #17, #18, #20 | no (run `scripts/linux/wine-tests.sh` first) |
 | Big allocations outside the heap's lock | `VICTORY_BIG_DIRECT=1` (release builds only: the diag build's allocator is the counting one, `bigalloc.rs:298`) | #19 | no |
