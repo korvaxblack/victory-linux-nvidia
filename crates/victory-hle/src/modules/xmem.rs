@@ -2930,8 +2930,21 @@ mod tests {
     #[test]
     fn title_committed_counts_a_committed_region() {
         const SIZE: usize = 64 << 20;
-        // SAFETY: a fresh reservation of our own, released below.
-        let p = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        // Below 1 TiB, where the title's memory is placed: a plain allocation
+        // may land above it (Windows CI put one at 0x1b0_32e2_0000).
+        let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: std::ptr::null_mut(),
+            HighestEndingAddress: (CONSOLE_ADDRESS_END - 1) as *mut c_void,
+            Alignment: 0,
+        };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        // SAFETY: a fresh reservation of our own, released below; the parameter
+        // points at `requirements`, which outlives the call.
+        let p = unsafe {
+            VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE, &mut parameter, 1)
+        };
         assert!(!p.is_null());
         assert!((p as usize) + SIZE <= CONSOLE_ADDRESS_END, "allocated above 1 TiB: {p:?}");
         let mut m = MEMORY_BASIC_INFORMATION::default();
