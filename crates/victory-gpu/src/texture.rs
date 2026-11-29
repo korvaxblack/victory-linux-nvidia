@@ -1453,6 +1453,35 @@ fn movie_alpha_plane_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI
 }
 
 #[cfg(test)]
+mod tabled_levels_tests {
+    use super::staging_covers;
+
+    /// `VICTORY_TABLED_LEVELS=1` (PR #25): a slot picked by index counts as
+    /// uploaded only if its texture's staging buffer holds the levels the
+    /// slot shows, of the copy the texture has now.
+    #[test]
+    fn a_staging_buffer_covers_the_levels_a_slot_shows_of_the_copy_it_has_now() {
+        // A buffer from level 0 holds what any view shows.
+        assert!(staging_covers(0, 7, 0, 0, 7));
+        assert!(staging_covers(0, 7, 3, 0, 7));
+        // A table draw's buffer begins at its own view's first level: a slot
+        // showing the larger levels before it reads levels never filled.
+        assert!(staging_covers(2, 7, 2, 0, 7));
+        assert!(staging_covers(2, 7, 4, 0, 7));
+        assert!(!staging_covers(2, 7, 0, 0, 7), "levels 0 and 1 were never staged");
+        assert!(!staging_covers(2, 7, 1, 0, 7));
+        // The copy holds levels from its base on: a view from below the base
+        // reads from the base.
+        assert!(staging_covers(2, 7, 0, 2, 7));
+        assert!(!staging_covers(3, 7, 0, 2, 7), "the copy's level 2 was never staged");
+        // A buffer made for the copy the texture had before it grew holds
+        // nothing of this one.
+        assert!(!staging_covers(0, 6, 0, 0, 7));
+        assert!(!staging_covers(0, 8, 0, 0, 7));
+    }
+}
+
+#[cfg(test)]
 mod movie_plane_tests {
     use super::movie_alpha_plane_format;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UINT};
@@ -2166,7 +2195,17 @@ pub(crate) fn staged_covers(resource: This, first: u32) -> bool {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref()
         .and_then(|map| map.get(&(resource as usize)))
-        .is_some_and(|s| s.first <= first.max(copy.base) && s.serial == copy.serial)
+        .is_some_and(|s| staging_covers(s.first, s.serial, first, copy.base, copy.serial))
+}
+
+/// [`staged_covers`]' rule: a staging buffer that begins at level
+/// `staged_first`, made for the host copy numbered `staged_serial`, holds
+/// what a slot showing levels from `first` on reads of the copy the texture
+/// has now (numbered `serial`, its levels from `base` on): it begins at or
+/// before the first level the copy has of them, and it was made for this very
+/// copy, not for one the texture had before it grew.
+fn staging_covers(staged_first: u32, staged_serial: u64, first: u32, base: u32, serial: u64) -> bool {
+    staged_first <= first.max(base) && staged_serial == serial
 }
 
 /// The bytes of a title texture's memory, and whether all of it is mapped,

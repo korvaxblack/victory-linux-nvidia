@@ -3087,6 +3087,38 @@ mod tests {
         info
     }
 
+    /// In a reservation that stands for placeholders (`wine_map`, PR #20) any
+    /// reserved range inside one piece takes a mapping as it is; past the
+    /// piece's end, over committed memory, or with no piece there, only a
+    /// placeholder that is exactly the range does.
+    #[test]
+    fn a_reserved_range_in_a_piece_takes_a_mapping() {
+        const K64: usize = 64 << 10;
+        // SAFETY: a reservation of the test's own, released below.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 8 * K64, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(at, 0);
+        // No piece: a range inside a plain reservation is no placeholder.
+        assert!(!one_placeholder_there(at + K64, K64));
+        // A piece over the first half of the reservation.
+        wine_map::spaces().made(at, 4 * K64);
+        assert!(one_placeholder_there(at + K64, K64), "a reserved range in the piece");
+        assert!(one_placeholder_there(at, 4 * K64), "the whole piece");
+        assert!(one_placeholder_there(at + K64, 3 * K64), "to the piece's end");
+        // Reserved on past the piece's end, but that is another piece's or none.
+        assert!(!one_placeholder_there(at + 2 * K64, 4 * K64), "past the piece's end");
+        // SAFETY: inside the test's own reservation.
+        let committed = unsafe { VirtualAlloc((at + 2 * K64) as *const c_void, K64, MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!committed.is_null());
+        assert!(!one_placeholder_there(at + 2 * K64, K64), "committed memory");
+        assert!(!one_placeholder_there(at + K64, 2 * K64), "a range that runs into committed memory");
+        assert!(one_placeholder_there(at + K64, K64), "still, beside it");
+        // Released: the plain rule again.
+        assert_eq!(wine_map::spaces().released(at), Some(4 * K64));
+        assert!(!one_placeholder_there(at + K64, K64));
+        // SAFETY: the test's own reservation, nothing else in it.
+        unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    }
+
     /// A committed private region below 1 TiB is counted as the title's, and its
     /// release takes it off again; the count is the whole of it, not a part.
     #[test]

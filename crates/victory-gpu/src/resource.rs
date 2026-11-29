@@ -2381,6 +2381,15 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 8]> {
     )
 }
 
+/// The frame log's four VRAM columns of [`room_terms`]' eight, in their
+/// order: the free part of the texture blocks (`vram_blocks_free_mb`), what is
+/// kept for card copies of title buffers (`vram_card_copies_mb`) and for
+/// render targets (`vram_targets_mb`), and the textures' bytes
+/// (`vram_textures_mb`). Zeros without the terms.
+pub(crate) fn framelog_vram_terms(terms: Option<[u64; 8]>) -> [u64; 4] {
+    terms.map_or([0; 4], |t| [t[2], t[3], t[4], t[7]])
+}
+
 /// [`room`] as it was at most a tenth of a second ago, for a question
 /// asked of many textures a frame ([`room`] asks the system each time).
 #[cfg(windows)]
@@ -6385,5 +6394,20 @@ float4 lit() : SV_Target { return 1.0; }
         resource_release(newer);
         resource_release(older);
         assert!(TARGET_TEXTURES[1].load(Relaxed) >= released + 2);
+    }
+}
+
+#[cfg(test)]
+mod framelog_vram_tests {
+    use super::framelog_vram_terms;
+
+    /// The frame log's VRAM columns take the right four of the room's eight
+    /// terms (PR #23): blocks free, card copies, targets, textures.
+    #[test]
+    fn the_framelogs_vram_columns_are_the_rooms_terms_in_order() {
+        // budget, use, blocks free, card copies, targets, line, line less headroom, textures
+        let terms = [16_000, 9_000, 700, 1_200, 2_048, 11_520, 11_000, 6_000];
+        assert_eq!(framelog_vram_terms(Some(terms)), [700, 1_200, 2_048, 6_000]);
+        assert_eq!(framelog_vram_terms(None), [0; 4]);
     }
 }

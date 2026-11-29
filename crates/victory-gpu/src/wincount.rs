@@ -812,4 +812,36 @@ mod tests {
              journal_read 2 (0.10 ms), journal_note 1 (0.05 ms), guards 450 (60.00 ms); refreshes asked for 3935.0 MB"
         );
     }
+
+    /// A mapping made outside the import table (`victory-hle`'s `wine_map`:
+    /// the C library's `mmap` under Wine, PR #20) is counted in the map group
+    /// while counting is on, and gives its answer through either way.
+    #[test]
+    fn a_host_mapping_is_counted_with_the_maps() {
+        let _one = armed();
+        struct BackOn;
+        impl Drop for BackOn {
+            fn drop(&mut self) {
+                ON.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _back_on = BackOn;
+        let mut answer = 0;
+        let n = calls_in(MAP, || answer = host_map(|| 41) + 1);
+        assert_eq!(answer, 42);
+        assert!(n >= 1, "counted in the map group");
+        ON.0.store(false, Ordering::SeqCst);
+        // Off: given through and not counted. (Another test's thread that saw the
+        // counting on a moment ago may still add its one: a look that finds a
+        // change is taken again, as above.)
+        let mut uncounted = false;
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if calls_in(MAP, || assert_eq!(host_map(|| 5), 5)) == 0 {
+                uncounted = true;
+                break;
+            }
+        }
+        assert!(uncounted, "counted while off");
+    }
 }
