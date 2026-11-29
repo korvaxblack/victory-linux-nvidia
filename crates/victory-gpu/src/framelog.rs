@@ -8,8 +8,9 @@
 //! - `VICTORY_FRAMELOG=<file>`: a line for every window of the frame meter
 //!   (about a second): the spread of the frame times, what the meter
 //!   measured per frame over the window (the submitting thread's split, the
-//!   card's clock, copies, draws), then the process's memory and the
-//!   card's. The log's lines give these numbers once every five seconds and
+//!   card's clock, copies, draws), the process's memory and the card's,
+//!   and the kernel calls on memory (`crate::wincount`,
+//!   `VICTORY_WINE_COUNT=1`; zeros without it). The log's lines give these numbers once every five seconds and
 //!   only in words; this has every window, in columns ([`COLUMNS`]).
 //!
 //! Off without the variables: a present costs one load of a `OnceLock`.
@@ -215,11 +216,14 @@ pub(crate) struct Window {
     /// `Host::video_memory`: the card's budget and use, then the PC's
     /// memory shared with the card, budget and use, bytes.
     pub(crate) vram: [u64; 4],
+    /// Kernel calls on memory over the window, by group (`crate::wincount`,
+    /// `VICTORY_WINE_COUNT=1`; zeros without it): calls and milliseconds.
+    pub(crate) wine: [(u64, f64); 6],
 }
 
 /// The columns of `VICTORY_FRAMELOG`, in order. `at_s` is the end of the
 /// window, in seconds since the log's first window began.
-pub(crate) const COLUMNS: [&str; 47] = [
+pub(crate) const COLUMNS: [&str; 59] = [
     "at_s",
     "frames",
     "fps",
@@ -267,6 +271,18 @@ pub(crate) const COLUMNS: [&str; 47] = [
     "vram_used_mb",
     "vram_budget_mb",
     "shared_used_mb",
+    "protect_n",
+    "protect_ms",
+    "query_n",
+    "query_ms",
+    "watch_n",
+    "watch_ms",
+    "map_n",
+    "map_ms",
+    "alloc_n",
+    "alloc_ms",
+    "faults_n",
+    "faults_ms",
 ];
 
 impl Window {
@@ -280,6 +296,9 @@ impl Window {
         let busy = if frame_ms > 0.0 { (100.0 * (1.0 - self.card[0] / frame_ms)).clamp(0.0, 100.0) } else { 0.0 };
         let mb = |bytes: u64| (bytes >> 20) as f64;
         let p = &self.spread;
+        let w = &self.wine;
+        let n = |g: usize| w[g].0 as f64 / frames;
+        let ms = |g: usize| w[g].1 / frames;
         [
             at_s,
             f64::from(self.frames),
@@ -328,6 +347,18 @@ impl Window {
             mb(self.vram[1]),
             mb(self.vram[0]),
             mb(self.vram[3]),
+            n(0),
+            ms(0),
+            n(1),
+            ms(1),
+            n(2),
+            ms(2),
+            n(3),
+            ms(3),
+            n(4),
+            ms(4),
+            n(5),
+            ms(5),
         ]
     }
 
@@ -496,6 +527,7 @@ mod tests {
             ram: (6 << 30, 9 << 30),
             vram: [30 << 30, 12 << 30, 16 << 30, 1 << 30],
             pipelines_making: 4,
+            wine: [(5000, 25.0), (100, 1.0), (50, 5.0), (10, 0.5), (0, 0.0), (250, 2.5)],
             ..Window::default()
         };
         let mut line = String::new();
@@ -514,6 +546,9 @@ mod tests {
         assert_eq!((get("draws"), get("dropped"), get("pipelines_making")), ("4000", "3", "4"));
         assert_eq!((get("ram_resident_mb"), get("ram_commit_mb")), ("6144", "9216"));
         assert_eq!((get("vram_used_mb"), get("vram_budget_mb"), get("shared_used_mb")), ("12288", "30720", "1024"));
+        // Per frame, of the window's 50.
+        assert_eq!((get("protect_n"), get("protect_ms"), get("query_n"), get("watch_ms")), ("100", "0.500", "2", "0.100"));
+        assert_eq!((get("map_n"), get("alloc_n"), get("faults_n"), get("faults_ms")), ("0.200", "0", "5", "0.050"));
     }
 
     #[test]

@@ -87,6 +87,14 @@ impl HostPolicy {
                 return Some(ours);
             }
         }
+        // With VICTORY_WINE_COUNT=1, the kernel calls on memory are counted.
+        #[cfg(windows)]
+        if let ImportSymbol::Name { name, .. } = symbol {
+            let counted = victory_gpu::wincount::import(name, address);
+            if counted != address {
+                return Some(counted);
+            }
+        }
         // With a timeline asked for, what threads wait with is wrapped.
         #[cfg(all(windows, feature = "diagnostics"))]
         if let ImportSymbol::Name { name, .. } = symbol {

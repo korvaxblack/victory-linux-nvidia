@@ -10324,6 +10324,10 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         let (split, after_send_ms) = submit_split_line(frames);
+        let wine = crate::wincount::take();
+        if crate::wincount::on() {
+            crate::wincount::line(&wine, frames);
+        }
         if crate::framelog::windows_on() {
             crate::framelog::window(
                 now,
@@ -10349,6 +10353,7 @@ impl Meter {
                     pipelines_making: crate::pipeline::making(),
                     ram: panel::process_memory(),
                     vram: host().and_then(|h| h.video_memory()).unwrap_or_default(),
+                    wine,
                 },
             );
         }
