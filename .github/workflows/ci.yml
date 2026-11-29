@@ -76,4 +76,6 @@ jobs:
       # either heap: the allocators' tests alone, the default tests of this
       # crate do not build its diagnostics code.
       - name: Tests, the diagnostics allocator on either heap
-        run: cargo test -p victory-gpu --locked --lib --features diagnostics,mimalloc -- heap:: bigalloc:: copystat:: the_allocators_calls_are_counted
+        # (A block: "heap:: " in a plain YAML value would read as a key.)
+        run: |
+          cargo test -p victory-gpu --locked --lib --features diagnostics,mimalloc -- heap:: bigalloc:: copystat:: the_allocators_calls_are_counted
