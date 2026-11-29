@@ -827,6 +827,18 @@ fn drained() {
     super::library::save(false);
 }
 
+/// Whether the host is Wine (its ntdll says which version). From
+/// anoyarou/VIctory-RDNA4-linux `pipeline/make.rs`.
+pub(crate) fn on_wine() -> bool {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    static WINE: OnceLock<bool> = OnceLock::new();
+    // SAFETY: plain lookups in ntdll, always loaded.
+    *WINE.get_or_init(|| unsafe {
+        GetModuleHandleA(windows::core::s!("ntdll.dll"))
+            .is_ok_and(|ntdll| GetProcAddress(ntdll, windows::core::s!("wine_get_version")).is_some())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
