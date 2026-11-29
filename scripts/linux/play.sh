@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Runs victory.exe under a Proton build on Linux, the way `victory play` runs it
+# on Windows: the same 48 tuned defaults, plus the Wine/vkd3d-proton/NVIDIA
+# settings the Linux path needs.
+#
+# Usage:
+#   PROTON=~/.steam/root/compatibilitytools.d/GE-Proton11-14 \
+#   GAME_EXE=/path/to/the/title.exe \
+#   scripts/linux/play.sh [--series-s|--series-x] [--dry-run] [-- <args for the title>]
+#
+# Environment (all optional except PROTON and GAME_EXE):
+#   PROTON        Proton or GE-Proton folder (holds `proton` and files/bin/wine)
+#   GAME_EXE      the title's executable (your own copy; never inside this repo)
+#   VICTORY_EXE   victory.exe to run (default: the diag build, then release)
+#   DLL_DIR       folder with vkd3d-proton's d3d12.dll + d3d12core.dll (upstream
+#                 master), dxgi.dll from the Proton tree and d3dcompiler_47.dll;
+#                 copied beside victory.exe when set
+#   VL_HOME       where prefixes and logs go (default ~/.local/share/victory-linux)
+#   PREFIX        Wine prefix (default $VL_HOME/prefix-<Proton version>)
+#   NET=1         allow network access (default: none, loopback only, via
+#                 `unshare -rn`; the title's crash reporter sends data out)
+#   Any VICTORY_*, VKD3D_*, DXVK_*, WINE* variable already set wins over the
+#   defaults below.
+#
+# Nothing here is title-specific: no paths, names or bytes of a game.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+CONSOLE=series-x
+DRY=0
+TITLE_ARGS=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --series-s) CONSOLE=series-s ;;
+        --series-x) CONSOLE=series-x ;;
+        --dry-run) DRY=1 ;;
+        --) shift; TITLE_ARGS=("$@"); break ;;
+        *) echo "ERROR: unknown argument '$1' (see --help)" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+fail() { echo "ERROR: $*" >&2; exit 1; }
+
+: "${PROTON:?set PROTON to a Proton or GE-Proton folder}"
+: "${GAME_EXE:?set GAME_EXE to the title executable}"
+WINE="$PROTON/files/bin/wine"
+if [ "$DRY" -eq 0 ]; then
+    [ -x "$WINE" ] || fail "no $WINE: is PROTON a Proton folder?"
+    [ -f "$GAME_EXE" ] || fail "GAME_EXE '$GAME_EXE' is not a file"
+    case "$(realpath "$GAME_EXE")/" in
+        "$REPO_DIR"/*) fail "GAME_EXE is inside the repository; keep game files outside it (docs/asset-policy.md)" ;;
+    esac
+fi
+
+if [ -z "${VICTORY_EXE:-}" ]; then
+    for build in diag release; do
+        candidate="$REPO_DIR/target/x86_64-pc-windows-msvc/$build/victory.exe"
+        if [ -f "$candidate" ]; then VICTORY_EXE="$candidate"; break; fi
+    done
+fi
+[ -n "${VICTORY_EXE:-}" ] || VICTORY_EXE="$REPO_DIR/target/x86_64-pc-windows-msvc/diag/victory.exe"
+[ "$DRY" -eq 1 ] || [ -f "$VICTORY_EXE" ] || fail "no victory.exe: build it with scripts/linux/build-xwin.sh --diag"
+
+VL_HOME="${VL_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/victory-linux}"
+PROTON_VERSION="$(awk '{print $2}' "$PROTON/version" 2>/dev/null || echo unknown)"
+PREFIX="${PREFIX:-$VL_HOME/prefix-$PROTON_VERSION}"
+LOG_DIR="$VL_HOME/logs"
+
+# Sets a variable only when the caller has not set it.
+default() { if [ -z "${!1+x}" ]; then export "$1=$2"; fi; }
+
+# 1. The defaults `victory play` applies on Windows (apps/victory/src/play.rs,
+#    SETTINGS), read from the source so they never drift from it.
+SETTINGS="$(sed -n '/^const SETTINGS/,/^];/p' "$REPO_DIR/apps/victory/src/play.rs" \
+    | grep -o '("VICTORY_[A-Z0-9_]*", "[^"]*")' \
+    | sed -E 's/\("([^"]+)", "([^"]*)"\)/\1 \2/')"
+[ -n "$SETTINGS" ] || fail "could not read SETTINGS from apps/victory/src/play.rs"
+while read -r key value; do default "$key" "$value"; done <<< "$SETTINGS"
+
+# 2. Wine and vkd3d-proton: the recipe tested on an RTX 5060 Ti (README,
+#    "Running on Linux"). Native D3D12/DXGI beside victory.exe, Microsoft's
+#    d3dcompiler_47 for the layer's run-time HLSL (indirect.rs), dxvk-nvapi.
+default WINEDEBUG "-all"
+default WINEDLLOVERRIDES "d3d12,d3d12core,dxgi,d3d11,d3d10core=n,b;d3dcompiler_47=n;nvapi,nvapi64=n"
+default VKD3D_CONFIG "ignore_shared_fence,descriptor_heap"
+default VKD3D_FEATURE_LEVEL "12_2"
+default VKD3D_SHADER_CACHE_PATH "$VL_HOME/vkd3d-cache"
+
+# 3. NVIDIA under Wine run directly (`proton run` exits 1 for victory.exe, so
+#    PROTON_ENABLE_NVAPI does nothing here): DXVK's dxgi hides an NVIDIA card
+#    as AMD unless told otherwise, which turns off DLSS and frame generation.
+default DXVK_ENABLE_NVAPI "1"
+default DXVK_CONFIG "dxgi.hideNvidiaGpu = False"
+
+export WINEPREFIX="$PREFIX/pfx"
+GAME_WIN="Z:$(realpath -m "$GAME_EXE" | sed 's|/|\\|g')"
+CMD=("$WINE" "$VICTORY_EXE" run "$GAME_WIN" --console "$CONSOLE" --execute)
+if [ ${#TITLE_ARGS[@]} -gt 0 ]; then CMD+=(-- "${TITLE_ARGS[@]}"); fi
+NETWORK="none (unshare -rn; NET=1 allows it)"
+[ "${NET:-0}" = 1 ] && NETWORK="allowed (NET=1)"
+
+if [ "$DRY" -eq 1 ]; then
+    echo "proton   $PROTON ($PROTON_VERSION)"
+    echo "prefix   $WINEPREFIX"
+    echo "network  $NETWORK"
+    echo "command  ${CMD[*]}"
+    env | grep -E '^(VICTORY_|VKD3D_|DXVK_|WINE)' | sort
+    exit 0
+fi
+
+# The prefix: Proton builds it (vkd3d-proton, DXVK, and dxvk-nvapi with
+# PROTON_ENABLE_NVAPI) once, then the title runs on Proton's wine.
+if [ ! -d "$PREFIX/pfx" ]; then
+    echo "making the Proton prefix in $PREFIX"
+    mkdir -p "$PREFIX"
+    STEAM_COMPAT_DATA_PATH="$PREFIX" STEAM_COMPAT_CLIENT_INSTALL_PATH="${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$HOME/.local/share/Steam}" \
+        PROTON_ENABLE_NVAPI=1 unshare -rn "$PROTON/proton" run cmd /c exit || true
+fi
+
+if [ -n "${DLL_DIR:-}" ]; then
+    for dll in d3d12.dll d3d12core.dll dxgi.dll d3dcompiler_47.dll; do
+        if [ -f "$DLL_DIR/$dll" ]; then cp -f "$DLL_DIR/$dll" "$(dirname "$VICTORY_EXE")/"; fi
+    done
+fi
+
+mkdir -p "$LOG_DIR" "$VKD3D_SHADER_CACHE_PATH"
+LOG="$LOG_DIR/play-$(date +%Y%m%d-%H%M%S).log"
+echo "log      $LOG"
+echo "network  $NETWORK"
+{
+    echo "# $(date -Is) victory-linux play.sh, $(git -C "$REPO_DIR" log -1 --format='%h %s' 2>/dev/null || echo 'no git')"
+    echo "# proton $PROTON ($PROTON_VERSION), prefix $WINEPREFIX, console $CONSOLE"
+    env | grep -E '^(VICTORY_|VKD3D_|DXVK_|WINE)' | sort | sed 's/^/# /'
+} > "$LOG"
+cd "$(dirname "$VICTORY_EXE")"
+if [ "${NET:-0}" = 1 ]; then
+    "${CMD[@]}" 2>&1 | tee -a "$LOG"
+else
+    unshare -rn sh -c 'ip link set lo up 2>/dev/null; exec "$@"' sh "${CMD[@]}" 2>&1 | tee -a "$LOG"
+fi
+exit "${PIPESTATUS[0]}"

@@ -27,6 +27,16 @@ one commit per change.
 - **Next:** a Linux cross-build with `cargo-xwin` (as VIctory-RDNA4-linux's `scripts/linux/build-xwin.sh` does), and
   a Linux launcher. These are phase 0 items in `notes/MERGE-PLAN.md`.
 
+## Running it on Linux (short)
+```bash
+XWIN_ACCEPT_LICENSE=1 scripts/linux/build-xwin.sh --diag      # victory.exe, built on Linux
+PROTON=<a GE-Proton folder> GAME_EXE=<your title's .exe> DLL_DIR=<vkd3d-proton master + dxgi + d3dcompiler_47> \
+    scripts/linux/play.sh --series-s                          # --dry-run shows what it would do
+```
+`play.sh` applies the launcher's 48 defaults from `apps/victory/src/play.rs`, the Wine and vkd3d-proton settings,
+and NVIDIA's DXVK settings. It runs without network by default, and writes a log per run under
+`~/.local/share/victory-linux/logs`. Any variable you set yourself wins.
+
 ## Licence
 GPL-3.0, inherited from the base (`LICENSE`). `crates/victory-formats/src/bcpack-tables.bin` holds texture-format
 constant tables, inherited from upstream. It is plain data, and the base documents it as its one asset-policy
