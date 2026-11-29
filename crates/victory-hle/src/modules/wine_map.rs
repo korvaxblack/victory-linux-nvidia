@@ -30,11 +30,19 @@
 //! `mmap` is the C library's, found in this process: Wine lets system calls
 //! through only from there (syscall user dispatch; one made from our own code
 //! would be taken for a Windows one).
+//!
+//! With `VICTORY_WRITE_TRACK=scan` as well (off by default; the plan is
+//! `notes/WRITE-TRACKING-PLAN.md`): the host's kernel notes the writes to the
+//! pages shown this way ([`Tracker`], through the C library's `syscall`), and
+//! the GPU side asks it which were written in place of guarding them
+//! (`victory_gpu::WriteTrack`). If the kernel refuses, at the start or at any
+//! call after, the guards answer as before.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex};
 
+use victory_core::linux_abi::{Errno, Sys, Syscall, Tracker};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
@@ -57,6 +65,9 @@ struct Direct {
     mmap: Mmap,
     close: Close,
     handle_to_fd: HandleToFd,
+    sys: Sys,
+    /// The kernel's note of the writes to what is shown ([`track`]).
+    track: Option<Tracker>,
 }
 
 /// What is needed, if all of it is there and a page shown this way reads and
@@ -75,8 +86,9 @@ static DIRECT: LazyLock<Option<Direct>> = LazyLock::new(|| {
     let found = find().and_then(|direct| probe(&direct).map(|()| direct));
     let ms = began.elapsed().as_millis() as u64;
     match found {
-        Ok(direct) => {
+        Ok(mut direct) => {
             tracing::info!(ms, "title pages are shown with the host's mmap, beside Wine's server (VICTORY_WINE_MAP=1)");
+            direct.track = track(direct.sys);
             Some(direct)
         }
         Err(why) => {
@@ -94,6 +106,57 @@ fn asked(value: Option<&std::ffi::OsStr>) -> bool {
 /// Whether pages are shown this way.
 pub(crate) fn on() -> bool {
     DIRECT.is_some()
+}
+
+/// The kernel's tracking of writes to the pages shown, if
+/// `VICTORY_WRITE_TRACK=scan` asks for it and this kernel has it (Linux 6.7
+/// or later, and a C library whose `syscall` Wine lets through); the GPU side
+/// is told to ask it. Otherwise the pages are guarded, as before.
+fn track(sys: Sys) -> Option<Tracker> {
+    if std::env::var_os("VICTORY_WRITE_TRACK").is_none_or(|v| v != "scan") {
+        return None;
+    }
+    match Tracker::new(sys) {
+        Ok(tracker) => {
+            let exact = tracker.exact();
+            tracing::info!(exact, "writes to title pages are noted by the host's kernel, not by guards (VICTORY_WRITE_TRACK=scan)");
+            victory_gpu::use_write_track(victory_gpu::WriteTrack { written, told });
+            Some(tracker)
+        }
+        Err((step, errno)) => {
+            tracing::warn!(step, errno, "VICTORY_WRITE_TRACK=scan: the host's kernel cannot note writes to title pages; they are guarded");
+            None
+        }
+    }
+}
+
+fn tracker() -> Option<&'static Tracker> {
+    DIRECT.as_ref()?.track.as_ref()
+}
+
+/// For `victory_gpu::WriteTrack`: what the kernel says was written of
+/// `[start, end)`. Only of a range in which there is nothing but pages shown
+/// here ([`Spaces::only_views`]); `None` else, and when the kernel refused.
+fn written(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
+    let tracker = tracker()?;
+    if !spaces().only_views(start, end) {
+        return None;
+    }
+    let written = tracker.written(start, end);
+    if let (None, Some((step, errno))) = (&written, tracker.failure()) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(step, errno, "the host's kernel notes writes to title pages no more; they are guarded from here on (VICTORY_WRITE_TRACK=scan)")
+        });
+    }
+    written
+}
+
+/// For `victory_gpu::WriteTrack`: written by a way the kernel does not see.
+fn told(at: usize, len: usize) {
+    if let Some(tracker) = tracker() {
+        tracker.told(at, len);
+    }
 }
 
 /// A file of the host's, by its path there.
@@ -287,21 +350,23 @@ fn find() -> Result<Direct, &'static str> {
         return Err("more than one libc.so.6 is mapped in this process");
     }
     let file = host_file(path).map_err(|_| "the C library's file cannot be read")?;
-    let values =
-        symbols(&file, &["mmap", "close"]).ok_or("the C library's symbols were not found")?;
+    let values = symbols(&file, &["mmap", "close", "syscall", "__errno_location"]).ok_or("the C library's symbols were not found")?;
     let at = |value: usize| {
         let at = base + value;
         all.iter()
             .any(|m| m.2 && (m.0..m.1).contains(&at))
             .then_some(at)
     };
-    let (mmap, close) = at(values[0])
-        .zip(at(values[1]))
-        .ok_or("the C library's functions are not where its file says")?;
-    // SAFETY: the addresses of the C library's `mmap` and `close`, in its executable mappings,
-    // called as the host's calling convention has them; and ntdll's export, of this signature.
+    let [Some(mmap), Some(close), Some(syscall), Some(errno)] = [0, 1, 2, 3].map(|i| at(values[i])) else {
+        return Err("the C library's functions are not where its file says");
+    };
+    // SAFETY: the addresses of the C library's `mmap`, `close`, `syscall` and `__errno_location`,
+    // in its executable mappings, called as the host's calling convention has them; and ntdll's
+    // export, of this signature.
     unsafe {
         Ok(Direct {
+            sys: Sys { syscall: std::mem::transmute::<usize, Syscall>(syscall), errno: std::mem::transmute::<usize, Errno>(errno) },
+            track: None,
             mmap: std::mem::transmute::<usize, Mmap>(mmap),
             close: std::mem::transmute::<usize, Close>(close),
             handle_to_fd: std::mem::transmute::<unsafe extern "system" fn() -> isize, HandleToFd>(
@@ -362,7 +427,7 @@ fn probe(direct: &Direct) -> Result<(), &'static str> {
                     "the probe's page is not committed read-write memory to the host, or its protection cannot be changed",
                 );
             }
-            if !hide(at as usize, K64)
+            if !direct.hide(at as usize, K64)
                 || VirtualQuery(at.cast(), &mut info, size_of_val(&info)) == 0
                 || info.State != MEM_RESERVE
             {
@@ -378,7 +443,7 @@ fn probe(direct: &Direct) -> Result<(), &'static str> {
                 return Err("the page beside the probe's is not reserved any more");
             }
             // Shown again, the same bytes.
-            if !direct.show(at as usize, K64, fd, K64 as u64) || at.add(6).read() != 0xa5 || !hide(at as usize, K64) {
+            if !direct.show(at as usize, K64, fd, K64 as u64) || at.add(6).read() != 0xa5 || !direct.hide(at as usize, K64) {
                 return Err("the probe's page was not shown again with its bytes");
             }
             Ok(())
@@ -410,19 +475,33 @@ impl Direct {
         // unmapped it): the file's pages first, then the host's books; nothing but the address
         // the title asked for is touched.
         unsafe {
-            // (Counted with the views it stands for: `VICTORY_WINE_COUNT=1`'s map group.)
-            let at = victory_gpu::wincount::host_map(|| {
-                (self.mmap)(base as *mut c_void, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, offset as i64)
+            let map = || (self.mmap)(base as *mut c_void, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, offset as i64) as usize == base;
+            // (Counted with the views it stands for: `VICTORY_WINE_COUNT=1`'s map group. So are
+            // the two calls that have the kernel note its writes. The descriptor stands for the
+            // file: a section has one, [`fd_of`].)
+            let mapped = victory_gpu::wincount::host_map(|| match &self.track {
+                Some(tracker) => tracker.show(base, len, fd as u64, offset, map),
+                None => map(),
             });
-            if at as usize != base {
+            if !mapped {
                 return false;
             }
             if VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE).is_null() {
-                VirtualFree(base as *mut c_void, len, MEM_DECOMMIT);
+                self.hide(base, len);
                 return false;
             }
         }
         true
+    }
+
+    fn hide(&self, base: usize, len: usize) -> bool {
+        // SAFETY: a range of a reservation of the title's; under Wine a decommit maps fresh
+        // inaccessible memory over it, whatever was there.
+        let unmap = || unsafe { VirtualFree(base as *mut c_void, len, MEM_DECOMMIT) != 0 };
+        match &self.track {
+            Some(tracker) => tracker.hide(base, len, unmap),
+            None => unmap(),
+        }
     }
 }
 
@@ -451,16 +530,17 @@ pub(crate) fn show(base: usize, len: usize, fd: i32, offset: u64) -> bool {
 
 /// Takes away what [`show`] put at `[base, base + len)`: reserved, as before.
 pub(crate) fn hide(base: usize, len: usize) -> bool {
-    // SAFETY: a range of a reservation of the title's; under Wine a decommit maps fresh
-    // inaccessible memory over it, whatever was there.
-    unsafe { VirtualFree(base as *mut c_void, len, MEM_DECOMMIT) != 0 }
+    DIRECT.as_ref().is_some_and(|direct| direct.hide(base, len))
 }
 
 /// The reservations that stand for placeholders, in the pieces the title cut
 /// them into (it splits, joins and releases placeholders as the host has
 /// them): start and bytes.
+///
+/// And the ranges of them in which the title committed memory of its own:
+/// start and bytes, kept until the piece is released.
 #[derive(Default)]
-pub(crate) struct Spaces(BTreeMap<usize, usize>);
+pub(crate) struct Spaces(BTreeMap<usize, usize>, Vec<(usize, usize)>);
 
 static SPACES: LazyLock<Mutex<Spaces>> = LazyLock::new(Default::default);
 /// Whether there is any, for those who ask at every call.
@@ -541,8 +621,32 @@ impl Spaces {
     /// The piece that starts at `at` is the title's no more: its bytes.
     pub(crate) fn released(&mut self, at: usize) -> Option<usize> {
         let len = self.0.remove(&at)?;
+        self.1.retain(|&(start, _)| !(at..at + len).contains(&start));
+        if let Some(tracker) = tracker() {
+            tracker.gone(at, len);
+        }
         victory_gpu::title_view_space(at, len, false);
         Some(len)
+    }
+
+    /// The title committed memory of its own at `[at, at + len)` of a piece
+    /// (where the host would have it replace part of a placeholder).
+    pub(crate) fn committed(&mut self, at: usize, len: usize) {
+        self.1.push((at, len));
+    }
+
+    /// Whether `[start, end)` lies in pieces, with none of it memory the
+    /// title [`committed`](Spaces::committed) there: what is in it is pages
+    /// shown with [`show`], and nothing else can be written.
+    pub(crate) fn only_views(&self, start: usize, end: usize) -> bool {
+        let mut at = start;
+        while at < end {
+            match self.piece(at) {
+                Some((piece, len)) => at = piece + len,
+                None => return false,
+            }
+        }
+        !self.1.iter().any(|&(memory, len)| memory < end && start < memory + len)
     }
 }
 
@@ -567,6 +671,7 @@ mod tests {
             assert!(!on());
             assert!(!holds(0x1_0000_0000));
             assert_eq!(fd_of(std::ptr::null_mut()), None);
+            assert!(tracker().is_none() && written(0x1_0000_0000, 0x1_0001_0000).is_none());
         }
     }
 
@@ -603,6 +708,132 @@ mod tests {
         assert!(!spaces.join(0x10_0000, 0x5_0000));
         assert!(spaces.join(0x10_0000, 0x6_0000));
         assert_eq!(spaces.piece(0x15_0000), Some((0x10_0000, 0x6_0000)));
+    }
+
+    /// Where the kernel's note of writes answers: in pieces only, across
+    /// pieces that touch, and nowhere near memory the title committed there.
+    #[test]
+    fn only_views_are_in_pieces_without_memory_of_the_titles() {
+        let mut spaces = Spaces::default();
+        spaces.0.insert(0x10_0000, 0x4_0000);
+        spaces.0.insert(0x14_0000, 0x4_0000);
+        spaces.0.insert(0x20_0000, 0x4_0000);
+        assert!(spaces.only_views(0x10_0000, 0x18_0000), "two pieces that touch");
+        assert!(spaces.only_views(0x11_0000, 0x12_0000));
+        assert!(!spaces.only_views(0x17_0000, 0x21_0000), "a gap between pieces");
+        assert!(!spaces.only_views(0xf_0000, 0x11_0000) && !spaces.only_views(0x30_0000, 0x31_0000));
+        spaces.committed(0x15_0000, 0x1_0000);
+        assert!(!spaces.only_views(0x10_0000, 0x18_0000) && !spaces.only_views(0x15_8000, 0x15_9000));
+        assert!(spaces.only_views(0x10_0000, 0x15_0000) && spaces.only_views(0x16_0000, 0x18_0000), "beside it");
+        // (Released with its piece. `released` tells the GPU side: not here.)
+        spaces.1.retain(|&(start, _)| !(0x14_0000..0x18_0000).contains(&start));
+        assert!(spaces.only_views(0x10_0000, 0x18_0000));
+    }
+
+    /// Under Wine with `VICTORY_WINE_MAP=1 VICTORY_WRITE_TRACK=scan`
+    /// (`scripts/linux/wine-tests.sh`): the kernel notes writes to pages
+    /// shown here, of a section of Wine's, through Wine's commit and its
+    /// protection calls, and the answer the GPU side gets ([`written`]) tells
+    /// a write at every address of the page. With the switch and no tracker
+    /// the test fails, and says which step the host refused.
+    #[test]
+    fn the_kernel_notes_writes_to_shown_pages() {
+        use victory_core::linux_abi::WHOLE;
+        const K64: usize = 64 << 10;
+        let Some(direct) = DIRECT.as_ref() else {
+            return;
+        };
+        let Some(tracker) = direct.track.as_ref() else {
+            if std::env::var_os("VICTORY_WRITE_TRACK").is_some_and(|v| v == "scan") {
+                panic!("VICTORY_WRITE_TRACK=scan, and the host refused (step, error number): {:?}", Tracker::new(direct.sys).err());
+            }
+            return;
+        };
+        println!("the kernel's write tracking is on; its own \"written\" is enough: {}", tracker.exact());
+        // SAFETY (all): a section, a view and a reservation of our own, used as the title's are.
+        unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_COMMIT, 0, (2 * K64) as u32, std::ptr::null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * K64).Value as *mut u8;
+            let space = VirtualAlloc(std::ptr::null(), 4 * K64, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            let fd = fd_of(section).expect("the section's descriptor");
+            assert!(!view.is_null() && space != 0);
+            spaces().made(space, 4 * K64);
+            // The section's second block at two addresses.
+            let (a, b) = (space, space + 2 * K64);
+            assert!(show(a, K64, fd, K64 as u64) && show(b, K64, fd, K64 as u64));
+            assert_eq!(tracker.failure(), None, "a page of a section of Wine's cannot be tracked (a file on disk, not a memfd?)");
+            let block = |at: usize, parts: u16| Some(vec![(at / K64, parts)]);
+            let write = |at: usize| (at as *mut u8).write_volatile(1);
+            assert_eq!(written(space, space + 4 * K64), Some(vec![(a / K64, WHOLE), (b / K64, WHOLE)]), "shown anew");
+            assert_eq!(written(space, space + 4 * K64), Some(vec![]), "nothing written, and holes between");
+            write(b + 3 * 4096);
+            assert_eq!((written(a, a + K64), written(b, b + K64)), (block(a, 1 << 3), block(b, 1 << 3)), "through the other address");
+            assert_eq!((written(a, a + K64), written(b, b + K64)), (Some(vec![]), Some(vec![])), "once");
+            // Wine's protection calls change nothing of it.
+            let mut old = 0;
+            assert!(VirtualProtect(a as _, K64, PAGE_READONLY, &mut old) != 0 && VirtualProtect(a as _, K64, PAGE_READWRITE, &mut old) != 0);
+            assert_eq!(written(a, a + K64), Some(vec![]));
+            // A file read into the page is a write, whoever of the host does it.
+            let path = std::env::temp_dir().join(format!("victory-write-track-{}.tmp", std::process::id()));
+            std::fs::write(&path, [7u8; 100]).expect("a file");
+            let into = std::slice::from_raw_parts_mut((a + 11 * 4096) as *mut u8, 100);
+            let read = std::io::Read::read(&mut std::fs::File::open(&path).expect("the file"), into);
+            let _ = std::fs::remove_file(&path);
+            assert_eq!((read.ok(), written(a, a + K64), written(b, b + K64)), (Some(100), block(a, 1 << 11), block(b, 1 << 11)));
+            write(a + 5 * 4096);
+            assert_eq!(written(b, b + K64), block(b, 1 << 5));
+            // Through a view of Wine's own the kernel sees nothing here; the GPU side tells it.
+            write(view as usize + K64 + 7 * 4096);
+            assert_eq!((a as *const u8).add(7 * 4096).read_volatile(), 1);
+            assert_eq!(written(a, a + K64), block(a, 1 << 5), "only what was pending there");
+            told(b + 7 * 4096, 1);
+            assert_eq!((written(a, a + K64), written(b, b + K64)), (block(a, 1 << 7), block(b, 1 << 7)));
+            // A view that goes leaves its writes with the other.
+            write(b + 9 * 4096);
+            assert!(hide(b, K64));
+            assert_eq!(written(space, space + 4 * K64), block(a, 1 << 9));
+            // Not answered: past the space, and where the title has memory of its own.
+            assert_eq!(written(space, space + 5 * K64), None);
+            spaces().committed(space + 3 * K64, K64);
+            assert_eq!(written(space, space + 4 * K64), None);
+            assert_eq!(written(a, a + K64), Some(vec![]));
+            assert_eq!(tracker.failure(), None);
+            assert!(hide(a, K64));
+            spaces().released(space);
+            VirtualFree(space as _, 0, MEM_RELEASE);
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
+            close(fd);
+            CloseHandle(section);
+        }
+    }
+
+    /// What showing and hiding one block costs on this host, printed
+    /// (`scripts/linux/wine-tests.sh` shows it for each pass): with
+    /// `VICTORY_WRITE_TRACK=scan` a show is two more calls of the kernel's.
+    /// The title makes 3,000 to 5,500 a second.
+    #[test]
+    fn what_showing_a_block_costs() {
+        const K64: usize = 64 << 10;
+        const TIMES: u32 = 2000;
+        let Some(direct) = DIRECT.as_ref() else {
+            return;
+        };
+        // SAFETY (all): a section and a reservation of our own.
+        unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_COMMIT, 0, K64 as u32, std::ptr::null());
+            let space = VirtualAlloc(std::ptr::null(), K64, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            let fd = fd_of(section).expect("the section's descriptor");
+            let began = std::time::Instant::now();
+            for _ in 0..TIMES {
+                assert!(show(space, K64, fd, 0) && hide(space, K64));
+            }
+            let each = began.elapsed().as_secs_f64() * 1e6 / f64::from(TIMES);
+            let tracked = if direct.track.is_some() { "on" } else { "off" };
+            println!("showing and hiding one block: {each:.1} microseconds, with the kernel's write tracking {tracked}");
+            VirtualFree(space as _, 0, MEM_RELEASE);
+            close(fd);
+            CloseHandle(section);
+        }
     }
 
     #[test]
