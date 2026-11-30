@@ -556,6 +556,30 @@ class Playtest(unittest.TestCase):
         # The card's own time: its stamps (light), and every command timed (slow, so not timed itself).
         self.assertEqual(runs["cardspans"], ["VICTORY_CARD_SPANS=1"])
         self.assertEqual(runs["gputiming"], ["VICTORY_GPU_TIMING=1", "VICTORY_D3D12_DRED=1"])
+        # The picture runs for the coloured strips: the scrub off (the launcher's 1 turned off), its two
+        # corrected forms, and the reflections' miss program run; none by default.
+        self.assertEqual(defaults.get("VICTORY_NAN_SCRUB"), "1", "nanscrub0 is the launcher's value turned off")
+        self.assertEqual(runs["nanscrub0"], ["VICTORY_NAN_SCRUB=0"])
+        self.assertEqual(runs["scrubbits"], ["VICTORY_NAN_SCRUB_BITS=1"])
+        self.assertEqual(runs["scrubinf"], ["VICTORY_NAN_SCRUB_INF=1"])
+        self.assertEqual(runs["raymisskeep"], ["VICTORY_RAYMISS_KEEP=1"])
+        for name in ("nanscrub0", "scrubbits", "scrubinf", "raymisskeep"):
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+        # The bisect of the three refused reflection programs: each run gives one of them the wave-wide
+        # form again and keeps the translator's other twelve without it, as its default list has them.
+        with open(os.path.join(here, "..", "..", "crates", "victory-shader", "src", "emit", "lower.rs")) as f:
+            block = re.search(r"const WIDE_SKIP_DEFAULT: \[&str; (\d+)\] = \[(.*?)\];", f.read(), re.S)
+        listed = re.findall(r'"([0-9a-f]{16})"', block.group(2))
+        self.assertEqual(len(listed), int(block.group(1)))
+        for name, program in (("wide71883", "71883e40620a567a"), ("wide7168d", "7168dd781ca7efb9"),
+                              ("wide34992", "34992f2b65a789a5")):
+            self.assertIn(program, listed)
+            (switch,) = runs[name]
+            key, value = switch.split("=", 1)
+            self.assertEqual(key, "VICTORY_WAVE_WIDE_FALLBACK_SKIP")
+            self.assertEqual(value.split(","), [h for h in listed if h != program], name)
+            self.assertNotIn(name, defaults_listed)
         self.assertEqual(runs["samplemask0"], ["VICTORY_SAMPLE_MASK=0"])
         with tempfile.TemporaryDirectory() as d:
             env = clean_env()

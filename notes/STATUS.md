@@ -29,6 +29,15 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swep
     picture.
   - **Next:** `gpuonly`, `winemap`, then `writetrack`: the kernel noting writes in place of the guards, whose
     protections and faults cost about 40 ms a frame across threads there.
+- **The picture's two leads, read in code** (`PLAYTEST-2026-11-30-5090.md`):
+  - **The coloured strips in strong light:** most likely the NaN scrub the launcher turns on. It zeroes an infinity
+    a channel at a time, so an overflowed warm light turns green or blue. It also zeroes integers whose bits read as
+    NaN.
+    - mandy's corrected forms are ported behind `VICTORY_NAN_SCRUB_BITS=1` and `VICTORY_NAN_SCRUB_INF=1`.
+    - Runs: `nanscrub0`, `scrubbits`, `scrubinf`, `raymisskeep`.
+  - **The missing reflections:** the wave-wide form already makes the halves agree, so the fix is mandy's paired
+    form (`PAIRED-FORM-PLAN.md`, about 2,200 lines). First, the bisect runs `wide71883`, `wide7168d` and `wide34992`
+    say which of the three it is needed for.
 - **Measured on the collaborator's RTX 5060 Ti** (PR #41, at `2314623`):
   - **103.9 ms a frame (9.6 fps) at 4,500 draws**, from about 159 ms at `e381c54` on the same spot.
   - **The write-watch join gap loses at 512 KiB and at 32 MiB**, against 8 MiB, so 8 MiB stays.
