@@ -619,8 +619,19 @@ class Playtest(unittest.TestCase):
         self.assertNotIn("ssrpaired", second_listed)
         # The same with the ray-miss program run: the same translations, and texels written this frame.
         self.assertEqual(runs["pairedmiss"], runs["ssrpaired"] + ["VICTORY_RAYMISS_KEEP=1"])
-        self.assertNotIn("pairedmiss", defaults_listed)
-        self.assertNotIn("pairedmiss", second_listed)
+        # REFLECTIONS-INPUTS-PLAN.md's runs without code: the estimate over the miss's sky light, and
+        # transient targets on pages of their own; both on ssrpaired's translations (runtime switches only).
+        self.assertEqual(runs["pairedest"], runs["pairedmiss"] + ["VICTORY_AMBIENT_SPECULAR=1",
+                                                                  "VICTORY_AMBIENT_SPECULAR_BOUND=1"])
+        self.assertEqual(runs["pairedalias0"], runs["ssrpaired"] + ["VICTORY_ALIAS_TARGETS=0"])
+        for name in ("pairedmiss", "pairedest", "pairedalias0"):
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+        with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "shader_cache.rs")) as f:
+            keyed = re.search(r"const KEYED: \[&str; \d+\] = \[(.*?)\];", f.read(), re.S).group(1)
+        for switch in ("VICTORY_RAYMISS_KEEP", "VICTORY_AMBIENT_SPECULAR", "VICTORY_AMBIENT_SPECULAR_BOUND",
+                       "VICTORY_ALIAS_TARGETS"):
+            self.assertNotIn(f'"{switch}"', keyed, "a runtime switch: no new translation")
         self.assertEqual(runs["samplemask0"], ["VICTORY_SAMPLE_MASK=0"])
         with tempfile.TemporaryDirectory() as d:
             env = clean_env()

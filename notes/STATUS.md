@@ -47,6 +47,8 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swep
     the driver offers it.
   - **The paired form** translated both reflection programs, and the game showed the wave-wide form's artefacts again.
     The lead is what they read: texels nothing writes while the title's ray tracing is off (run `pairedmiss`).
+    `REFLECTIONS-INPUTS-PLAN.md` plans both outcomes; its two runs without code are `pairedest` and
+    `pairedalias0`.
 - **The picture's two leads, read in code** (`PLAYTEST-2026-11-30-5090.md`):
   - **The coloured strips in strong light:** most likely the NaN scrub the launcher turns on. It zeroes an infinity
     a channel at a time, so an overflowed warm light turns green or blue. It also zeroes integers whose bits read as
@@ -93,6 +95,7 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swep
 | The card's own time: runs `cardspans` (its stamps) and `gputiming` (its time by command and pipeline), and their report lines | `VICTORY_CARD_SPANS=1`; `VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1` | #44 | no |
 | mandy's corrections of the NaN scrub: integers keep their bits, an infinity held at 65504; runs for the coloured strips (`nanscrub0`, `scrubbits`, `scrubinf`, `raymisskeep`) and the bisect of the refused reflection programs (`wide71883`, `wide7168d`, `wide34992`) | `VICTORY_NAN_SCRUB_BITS=1`, `VICTORY_NAN_SCRUB_INF=1` | #45 | no |
 | mandy's paired form for named wave64 compute programs on 32-lane hosts (one host thread runs two console lanes; `PAIRED-FORM-PLAN.md`); `victory translate` names each program as the cache does; run `ssrpaired` | `VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5` | #53 | no |
+| Windows in card memory the CPU writes through a resizable BAR, by default on Linux: +23.3 % fps, RAM 29.6 GB at its peak, not 42.8, on the RTX 5090 eGPU (session D); runs `nobar`, `pairedmiss` | `VICTORY_WINDOWS_BAR_MB=6144` (play.sh) | #54 | yes, on Linux |
 
 - **Plans written before code:** `WINE-MAP-PORT-PLAN.md` (done through step 5), `WRITE-TRACKING-PLAN.md` (the kernel
   half tested on Linux 6.18: works, every alias scanned, ~0.1 ms per 256 MiB). Pipelines from pieces: ported (`PIECES.md`). Written,
