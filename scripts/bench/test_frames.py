@@ -393,7 +393,7 @@ log="$logs/play-$PLAY_STAMP.log"
 } > "$log"
 ms=100
 [ -n "${VICTORY_MESH_LINK:-}" ] && ms=80
-[ -n "${VICTORY_WRITE_TRACK:-}" ] && ms=50
+[ -n "${VICTORY_CARD_WINDOWS_MB:-}" ] && ms=50
 {
     echo "frame,at_us,frame_us"
     at=0
@@ -442,13 +442,13 @@ class Playtest(unittest.TestCase):
         self.assertIn("-20.0%", mesh)
 
     def test_a_run_is_compared_with_the_run_its_row_names(self):
-        # writetrack against winemap (the one switch between them), writecheck not timed, base2 against the
-        # baseline; writetrack without a winemap before it says so.
+        # Against the baseline unless its row names another run; "-": not timed. No row of the table names
+        # another run now, so that part is tried on a copy of the script whose cardwindows row names before.
         import subprocess
         here = os.path.dirname(os.path.abspath(__file__))
-        script = os.path.join(here, "..", "linux", "playtest.sh")
+        real = os.path.join(here, "..", "linux", "playtest.sh")
 
-        def session(*runs):
+        def session(script, *runs):
             with tempfile.TemporaryDirectory() as d:
                 fake = write(d, "play.sh", FAKE_PLAY)
                 os.chmod(fake, 0o755)
@@ -461,19 +461,28 @@ class Playtest(unittest.TestCase):
                 with open(os.path.join(d, "logs", out[0])) as f:
                     return {s.split(" ", 1)[0]: s for s in f.read().split("\n== ")[1:]}
 
-        runs = session("winemap", "writetrack", "writecheck", "base2", "gputiming")
-        self.assertEqual(list(runs), ["base", "winemap", "writetrack", "writecheck", "base2", "gputiming"])
-        self.assertIn("frame times: not compared (this run is not timed)", runs["gputiming"])
-        self.assertIn("frame times against base ", runs["winemap"])
-        # 100 ms a frame with winemap, 50 with the kernel's tracking too.
-        self.assertIn("frame times against winemap ", runs["writetrack"])
-        self.assertIn("-50.0%", runs["writetrack"])
+        runs = session(real, "before", "writecheck", "base2", "gputiming", "cardwindows")
+        self.assertEqual(list(runs), ["base", "before", "writecheck", "base2", "gputiming", "cardwindows"])
+        for name in ("before", "base2", "cardwindows"):
+            self.assertIn("frame times against base ", runs[name], name)
+        # 100 ms a frame in the baseline, 50 with the windows on the card.
+        self.assertIn("-50.0%", runs["cardwindows"])
+        for name in ("writecheck", "gputiming"):
+            self.assertIn("frame times: not compared (this run is not timed)", runs[name], name)
+            self.assertNotIn("frames.py compare", runs[name], name)
         self.assertIn("VICTORY_UPCOPY_CHECK=1", runs["writecheck"])
-        self.assertIn("frame times: not compared (this run is not timed)", runs["writecheck"])
-        self.assertNotIn("frames.py compare", runs["writecheck"])
-        self.assertIn("frame times against base ", runs["base2"])
-        alone = session("writetrack")
-        self.assertIn("frame times: not compared (no winemap run before it in this session)", alone["writetrack"])
+        with tempfile.TemporaryDirectory() as tree:
+            os.makedirs(os.path.join(tree, "scripts", "linux"))
+            os.symlink(here, os.path.join(tree, "scripts", "bench"))
+            with open(real) as f:
+                text = f.read()
+            row = next(line for line in text.splitlines() if line.startswith("cardwindows|"))
+            copy = write(os.path.join(tree, "scripts", "linux"), "playtest.sh", text.replace(row, row + "|before"))
+            runs = session(copy, "before", "cardwindows")
+            self.assertIn("frame times against before ", runs["cardwindows"])
+            self.assertIn("-50.0%", runs["cardwindows"])
+            alone = session(copy, "cardwindows")
+            self.assertIn("frame times: not compared (no before run before it in this session)", alone["cardwindows"])
 
     def test_a_switch_set_already_stops_the_session(self):
         import subprocess
@@ -530,8 +539,21 @@ class Playtest(unittest.TestCase):
         self.assertEqual(runs["batch1"], ["VICTORY_INDIRECT_BATCH=1"])
         self.assertEqual(runs["picked"], ["VICTORY_PICKED_WRITES=1"])
         self.assertEqual(runs["rtresolve"], ["VICTORY_RT_RESOLVE=1"])
-        self.assertIn("fastsync", defaults_listed)
-        self.assertEqual(runs["fastsync"], ["WINEFSYNC=1", "WINEESYNC=1", "WINENTSYNC=1"])
+        # Wine's fast waits, the host's mmap and the kernel noting writes are play.sh's defaults since 2026-12-01:
+        # their runs are gone, and one run turns them all off again.
+        for name in ("fastsync", "gpuonly", "winemap", "writetrack"):
+            self.assertNotIn(name, runs)
+        self.assertEqual(runs["before"], ["VICTORY_GPU_ONLY=0", "VICTORY_WINE_MAP=0", "VICTORY_WRITE_TRACK=off",
+                                          "WINEFSYNC=0", "WINEESYNC=0", "WINENTSYNC=0"])
+        linux = frames.linux_defaults(os.path.join(here, "..", "linux", "play.sh"))
+        for switch in runs["before"][:3]:
+            key, value = switch.split("=", 1)
+            self.assertIn(key, linux)
+            self.assertNotEqual(linux[key], value)
+        # Whether the card waits for the bus or for pixels, on the defaults; none in the default list.
+        self.assertEqual(runs["cardwindows"], ["VICTORY_CARD_WINDOWS_MB=4096"])
+        self.assertEqual(runs["windowsbar"], ["VICTORY_WINDOWS_BAR_MB=6144"])
+        self.assertEqual(runs["native1440"], ["VICTORY_NATIVE_1440P=1"])
         # VICTORY_BIG_DIRECT acts in release builds only (bigalloc.rs); the session's build is the diag one.
         self.assertNotIn("bigdirect", defaults_listed)
         # VICTORY_HEAP=mi acts only in a build with mimalloc linked in (heap.rs), and changes every
@@ -547,11 +569,9 @@ class Playtest(unittest.TestCase):
         self.assertEqual(runs["relay0"], ["VICTORY_RELAY_COPY=0"])
         self.assertEqual(defaults.get("VICTORY_RELAY_COPY"), "1", "relay0 is the launcher's value turned off")
         self.assertNotIn("askgap512", runs)
-        # The kernel's write tracking: after winemap (its switches and one more), never by default.
-        self.assertEqual(runs["writetrack"], runs["winemap"] + ["VICTORY_WRITE_TRACK=scan"])
-        self.assertEqual(runs["writecheck"], runs["writetrack"] + ["VICTORY_UPCOPY_CHECK=1"])
+        self.assertEqual(runs["writecheck"], ["VICTORY_UPCOPY_CHECK=1"])
         self.assertEqual(runs["base2"], [])
-        for name in ("writetrack", "writecheck", "base2", "gpuonly", "winemap", "cardspans", "gputiming"):
+        for name in ("writecheck", "base2", "before", "cardspans", "gputiming", "cardwindows", "windowsbar", "native1440"):
             self.assertNotIn(name, defaults_listed)
         # The card's own time: its stamps (light), and every command timed (slow, so not timed itself).
         self.assertEqual(runs["cardspans"], ["VICTORY_CARD_SPANS=1"])
@@ -566,14 +586,16 @@ class Playtest(unittest.TestCase):
         for name in ("nanscrub0", "scrubbits", "scrubinf", "raymisskeep"):
             self.assertNotIn(name, defaults_listed)
             self.assertNotIn(name, second_listed)
-        # The bisect of the three refused reflection programs: each run gives one of them the wave-wide
-        # form again and keeps the translator's other twelve without it, as its default list has them.
+        # The bisect of the refused reflection programs: each run gives one of them the wave-wide form again
+        # and keeps the translator's others without it, as its default list has them. 7168dd78 has the
+        # wave-wide form since 11-30 (it broke nothing): no longer on the list, and its run is gone.
         with open(os.path.join(here, "..", "..", "crates", "victory-shader", "src", "emit", "lower.rs")) as f:
             block = re.search(r"const WIDE_SKIP_DEFAULT: \[&str; (\d+)\] = \[(.*?)\];", f.read(), re.S)
         listed = re.findall(r'"([0-9a-f]{16})"', block.group(2))
         self.assertEqual(len(listed), int(block.group(1)))
-        for name, program in (("wide71883", "71883e40620a567a"), ("wide7168d", "7168dd781ca7efb9"),
-                              ("wide34992", "34992f2b65a789a5")):
+        self.assertNotIn("7168dd781ca7efb9", listed)
+        self.assertNotIn("wide7168d", runs)
+        for name, program in (("wide71883", "71883e40620a567a"), ("wide34992", "34992f2b65a789a5")):
             self.assertIn(program, listed)
             (switch,) = runs[name]
             key, value = switch.split("=", 1)
@@ -672,7 +694,8 @@ class PlaySh(unittest.TestCase):
             calls, _ = self.run_play(d)
         self.assertEqual([c.split(" ")[:2] for c in calls], [["wineserver", "-k"], ["wineserver", "-w"], ["wine", d + "/victory.exe"]])
         self.assertIn(" run Z:", calls[2])
-        self.assertTrue(calls[2].endswith("fsync= esync= ntsync="), calls[2])
+        # Wine's fast waits, on by default since 2026-12-01 (the wineserver is ended with them set too).
+        self.assertTrue(calls[2].endswith("fsync=1 esync=1 ntsync=1"), calls[2])
 
     def test_wines_wait_settings_reach_wine_and_the_report(self):
         with tempfile.TemporaryDirectory() as d:
@@ -718,6 +741,40 @@ class PlaySh(unittest.TestCase):
             _, logs = self.run_play(d, __GL_SHADER_DISK_CACHE_SIZE="5")
             with open(os.path.join(logs, "play-t.log")) as f:
                 self.assertIn("# __GL_SHADER_DISK_CACHE_SIZE=5\n", f.read())
+
+    def test_the_linux_defaults_where_the_kernel_allows_enough_mappings(self):
+        # The host's mmap, the render-target pool left to the card and the kernel noting writes are on by
+        # default where a process may have 262,144 mappings or more; below, they stay off and the run says
+        # why, in the log and the report. A value the caller set wins either way.
+        def head_and_report(d, limit, **extra):
+            limit_file = write(d, "max_map_count", f"{limit}\n")
+            _, logs = self.run_play(d, MAX_MAP_COUNT_FILE=limit_file, **extra)
+            with open(os.path.join(logs, "play-t.log")) as f:
+                head = f.read()
+            with open(os.path.join(logs, "play-t.report.txt")) as f:
+                return head, f.read()
+
+        with tempfile.TemporaryDirectory() as d:
+            head, report = head_and_report(d, 1048576)
+        for line in ("# VICTORY_WINE_MAP=1", "# VICTORY_GPU_ONLY=1", "# VICTORY_WRITE_TRACK=scan", "# WINEFSYNC=1"):
+            self.assertIn(line + "\n", head)
+        self.assertNotIn("# note:", head)
+        # The report counts them as defaults, not as switches of the run's own.
+        self.assertIn("switches beyond the defaults: none\n", report)
+        with tempfile.TemporaryDirectory() as d:
+            head, report = head_and_report(d, 65530)
+        for key in ("VICTORY_WINE_MAP", "VICTORY_GPU_ONLY", "VICTORY_WRITE_TRACK"):
+            self.assertNotIn(f"# {key}=", head)
+        self.assertIn("# WINEFSYNC=1\n", head)
+        self.assertIn("# note: vm.max_map_count is 65530: VICTORY_WINE_MAP", head)
+        self.assertIn("note: vm.max_map_count is 65530: VICTORY_WINE_MAP, VICTORY_GPU_ONLY and VICTORY_WRITE_TRACK stay off", report)
+        with tempfile.TemporaryDirectory() as d:
+            head, _ = head_and_report(d, 1048576, VICTORY_WINE_MAP="0", WINEFSYNC="0")
+        self.assertIn("# VICTORY_WINE_MAP=0\n", head)
+        self.assertIn("# WINEFSYNC=0\n", head)
+        with tempfile.TemporaryDirectory() as d:
+            head, _ = head_and_report(d, "not a number")
+        self.assertIn("# note: vm.max_map_count is 0:", head)
 
     def test_the_log_names_the_exe_that_ran(self):
         # victory.exe here is empty: SHA-256 of no bytes.

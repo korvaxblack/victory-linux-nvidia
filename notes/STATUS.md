@@ -29,6 +29,16 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swep
     picture.
   - **Next:** `gpuonly`, `winemap`, then `writetrack`: the kernel noting writes in place of the guards, whose
     protections and faults cost about 40 ms a frame across threads there.
+- **The second session on the RTX 5090** (2026-11-30, 31 runs, `PLAYTEST-2026-11-30-5090.md`):
+  - **The card is the limit there at 4K:** it works 51 of a 55 ms frame.
+  - **That PC's card is an eGPU on 4 PCIe lanes at Gen 3** (Resizable BAR on), and draws read up to 2.5 GB of title
+    memory across the link (the card keeps 1 GB of windows by default). The link is the likely cause, and the runs
+    `cardwindows`, `windowsbar` and `native1440` tell it from pixels.
+  - **`winemap` won** (+6.5 %). Write tracking and fast waits cut their costs by 75 % and 80 %, with no fps change on a
+    card-bound PC.
+  - **These are Linux defaults now:** Wine's fast waits, and, where `vm.max_map_count` is 262,144 or more, the host's
+    mmap, the render-target pool left to the card and the kernel noting writes. The run `before` turns them off.
+  - **Reflections:** `7168dd78` has the wave-wide form. The other two wait for the paired form.
 - **The picture's two leads, read in code** (`PLAYTEST-2026-11-30-5090.md`):
   - **The coloured strips in strong light:** most likely the NaN scrub the launcher turns on. It zeroes an infinity
     a channel at a time, so an overflowed warm light turns green or blue. It also zeroes integers whose bits read as
@@ -74,6 +84,7 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swep
 | The playtest measures each run's last 60 s (the title screen and load had been measured), with the draws a frame beside; runs `writetrack` (against `winemap`), `writecheck`, `base2`; a failed run keeps its report; the report names the exe's SHA-256, the title's build and the dropped draws' targets; vkd3d in `wine-tests.sh`'s prefix (`PLAYTEST-2026-11-30-5090.md`) | `scripts/linux/playtest.sh`, `play.sh`, `wine-tests.sh`, `frames.py --last` | #43 | tool |
 | The card's own time: runs `cardspans` (its stamps) and `gputiming` (its time by command and pipeline), and their report lines | `VICTORY_CARD_SPANS=1`; `VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1` | #44 | no |
 | mandy's corrections of the NaN scrub: integers keep their bits, an infinity held at 65504; runs for the coloured strips (`nanscrub0`, `scrubbits`, `scrubinf`, `raymisskeep`) and the bisect of the refused reflection programs (`wide71883`, `wide7168d`, `wide34992`) | `VICTORY_NAN_SCRUB_BITS=1`, `VICTORY_NAN_SCRUB_INF=1` | #45 | no |
+| mandy's paired form for named wave64 compute programs on 32-lane hosts (one host thread runs two console lanes; `PAIRED-FORM-PLAN.md`); `victory translate` names each program as the cache does; run `ssrpaired` | `VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5` | (this PR) | no |
 
 - **Plans written before code:** `WINE-MAP-PORT-PLAN.md` (done through step 5), `WRITE-TRACKING-PLAN.md` (the kernel
   half tested on Linux 6.18: works, every alias scanned, ~0.1 ms per 256 MiB). Pipelines from pieces: ported (`PIECES.md`). Written,

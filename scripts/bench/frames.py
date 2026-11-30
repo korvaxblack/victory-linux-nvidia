@@ -308,6 +308,17 @@ def launcher_defaults(play_rs):
     return dict(pairs)
 
 
+def linux_defaults(play_sh):
+    """The switches scripts/linux/play.sh sets by default on Linux beyond the launcher's
+    table (`default VICTORY_... "value"` lines; values with a path or a variable left out)."""
+    try:
+        with open(play_sh) as f:
+            text = f.read()
+    except OSError:
+        return {}
+    return dict(re.findall(r'^\s*default (VICTORY_[A-Z0-9_]+) "([^"$/]*)"\s*$', text, re.M))
+
+
 def report(path, defaults):
     """The lines of a report on the run whose log is `path` (play.sh's)."""
     raw = complete_lines(path)
@@ -362,6 +373,10 @@ def report(path, defaults):
         if defaults.get(m.group(1)) != m.group(2):
             switches.append(f"{m.group(1)}={m.group(2)}")
     out.append("switches beyond the defaults: " + (" ".join(switches) if switches else "none"))
+    # What play.sh said of the run's setup (a default it left off, and why).
+    for h in head:
+        if h.startswith("note: "):
+            out.append(scrub(h, 300))
     # (crates/victory-gpu/src/heap.rs says it once, with the first frame line.)
     heap = last(HEAP_LINE)
     out.append(
@@ -599,6 +614,7 @@ def main(argv=None):
     if args.cmd == "report":
         here = os.path.dirname(os.path.abspath(__file__))
         defaults = launcher_defaults(os.path.join(here, "..", "..", "apps", "victory", "src", "play.rs"))
+        defaults.update(linux_defaults(os.path.join(here, "..", "linux", "play.sh")))
         out.write("\n".join(report(args.file, defaults)) + "\n")
         return
     if args.cmd == "summary":

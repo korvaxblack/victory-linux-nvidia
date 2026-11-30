@@ -938,10 +938,13 @@ pub(super) fn program_name() -> String {
 /// The reflections' programs (`sr_tracing:CS_RayPrePass_Opaque_SSR`, `sr_denoising:CS_TemporalResolve*`):
 /// in the wave-wide form they wrote garbage colour into every glossy surface (green floors, glitter in
 /// windows, 2026-11-28); left without it, as before that form, reflections are right.
-const WIDE_SKIP_DEFAULT: [&str; 13] = [
+/// `7168dd781ca7efb9` is not among them since 2026-11-30: given the wave-wide form alone (the other
+/// twelve without it) it broke nothing on an RTX 5090, where `71883e40620a567a` gave glowing green and
+/// red eyes and `34992f2b65a789a5` red and green strips on glass (`notes/PLAYTEST-2026-11-30-5090.md`).
+const WIDE_SKIP_DEFAULT: [&str; 12] = [
     "068786c4b7e04851", "0ffd3b911e35e7d0", "1069ceb574bc92ca", "34992f2b65a789a5", "3c9d23fa83d63d43",
-    "4031c6c05fa7ec48", "441c0b3940ddfa2d", "6547aeeef562cc81", "7168dd781ca7efb9", "71883e40620a567a",
-    "780546beec578f2c", "81c535cf85fd9fd5", "cdaa46da629ca631",
+    "4031c6c05fa7ec48", "441c0b3940ddfa2d", "6547aeeef562cc81", "71883e40620a567a", "780546beec578f2c",
+    "81c535cf85fd9fd5", "cdaa46da629ca631",
 ];
 
 /// Whether the program being translated ([`with_program`]) is one of

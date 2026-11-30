@@ -9,12 +9,12 @@
 # RUN is one of the names --list shows (default: the runs marked "default", in that
 # order). The baseline runs first whatever is named. These runs are never in the
 # default list:
-#   gpuonly   only once the gpucheck run's report says 0 writes by title code
-#   winemap   only once scripts/linux/wine-tests.sh passed
-#   writetrack only after winemap, in the same session: it is compared with
-#             winemap, not the baseline (notes/WRITE-TRACKING-PLAN.md)
-#   writecheck the same with every copy sent up checked: for the picture and the
-#             report's up-copy check lines, not timed
+#   before    the Linux defaults of before 2026-12-01 (fast waits, the host's mmap
+#             and the kernel noting writes are play.sh's defaults since)
+#   writecheck every copy sent up checked: for the picture and the report's up-copy
+#             check lines, not timed
+#   cardwindows, windowsbar, native1440: whether the card waits for the bus or is
+#             held back by pixels (an eGPU's narrow link: notes/PLAYTEST-2026-11-30-5090.md)
 #   base2     the baseline again, last: what two runs with nothing changed differ
 #             by, which a difference has to beat
 #   cardspans how long the card itself works, by its own timestamps: whether play
@@ -22,8 +22,8 @@
 #   gputiming the card's time by command and by pipeline; slow, so not timed
 #   nanscrub0, scrubbits, scrubinf, raymisskeep: for the coloured strips in strong
 #             light (the picture, at a spot that shows them; notes/PLAYTEST-2026-11-30-5090.md)
-#   wide71883, wide7168d, wide34992: which of the three refused reflection programs the
-#             wave-wide form breaks (the picture, at glossy floors and windows)
+#   wide71883, wide34992: the two refused reflection programs given the wave-wide
+#             form again (11-30: each breaks the picture; 7168dd78 did not, and has it now)
 #   ssrpaired the two reflection programs the wave-wide form breaks, in the paired form
 #             instead (notes/PAIRED-FORM-PLAN.md; the picture, at glossy floors, windows
 #             and faces)
@@ -72,21 +72,20 @@ heapmi|VICTORY_HEAP=mi|no|mimalloc as the heap of the layer in place of the one 
 dswake|VICTORY_DSTORAGE_WAKE=one|yes|one DirectStorage worker woken per command (008 run 6)
 batch1|VICTORY_INDIRECT_BATCH=1|yes|a dispatch ends a batch of clamped indirect arguments (the launcher sets 2, which keeps it open until the title waits): whether the sea surface still drops out for a frame, and what it costs (011)
 picked|VICTORY_PICKED_WRITES=1|yes|buffers shaders write through views they pick are declared: torn or flashing triangles (011)
-fastsync|WINEFSYNC=1 WINEESYNC=1 WINENTSYNC=1|yes|Wine fast waits, set as the proton launcher sets them for every game (play.sh sets none): frame times, and the waits per frame in the report (012)
 rtresolve|VICTORY_RT_RESOLVE=1|yes|ray-tracing resolve passes run, every ray a miss: magenta blocks and stepped bars in shade; its first run builds ~1,000 more pipelines, so its frame times are slow at first (011)
-gpuonly|VICTORY_GPU_ONLY=1|no|the render-target pool left to the card (008 run 3)
-winemap|VICTORY_GPU_ONLY=1 VICTORY_WINE_MAP=1|no|title pages mapped by the host (008 run 5)
-writetrack|VICTORY_GPU_ONLY=1 VICTORY_WINE_MAP=1 VICTORY_WRITE_TRACK=scan|no|writes to title pages noted by the host kernel, not by guards (WRITE-TRACKING-PLAN.md): protect and faults per frame should fall towards zero, copy must not rise; after winemap, against it|winemap
-writecheck|VICTORY_GPU_ONLY=1 VICTORY_WINE_MAP=1 VICTORY_WRITE_TRACK=scan VICTORY_UPCOPY_CHECK=1|no|the same, every copy sent up checked against title memory: the picture, and the up-copy check lines of the report; not timed (the check is slow)|-
+writecheck|VICTORY_UPCOPY_CHECK=1|no|every copy sent up checked against title memory, on the defaults (the kernel noting writes among them): the picture, and the up-copy check lines of the report; not timed (the check is slow)|-
 base2||no|the baseline again, last: what two runs with nothing changed differ by, which a difference has to beat
 cardspans|VICTORY_CARD_SPANS=1|no|how long the card itself works on our submissions, by its own timestamps (the report card stamps line): whether play waits for the card or for the processor; two timestamp lists around each submission, so a little slower
 nanscrub0|VICTORY_NAN_SCRUB=0|no|the NaN scrub off (the launcher sets 1): do the coloured strips in strong light go, or turn into black or white blotches? It is part of the shader key, so every shader is translated again and the first minutes are slow
 scrubbits|VICTORY_NAN_SCRUB_BITS=1|no|an image store keeps the bits of an integer (a mask with every bit set, a packed texel), only the NaN and infinities arithmetic makes are scrubbed (mandy 60507626e): the picture where the strips are; shaders translated again
 scrubinf|VICTORY_NAN_SCRUB_INF=1|no|an infinity held at 65504 with its sign, not made 0 a channel at a time (mandy 9c31718bc): does an overflowing warm light keep its colour instead of turning green or blue; shaders translated again
 raymisskeep|VICTORY_RAYMISS_KEEP=1|no|the reflections ray-miss program run (left out by default): coloured sparkles on glossy or backlit surfaces turning into white grain mean texels the left-out miss never writes
-wide71883|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,34992f2b65a789a5,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,7168dd781ca7efb9,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631|no|one of the three refused reflection programs, 71883e40 (the opaque temporal resolve), given the wave-wide form again (the other twelve of the launcher list stay without it): green floors or glitter in windows mean this one is what broke the reflections on 11-28; shaders translated again
-wide7168d|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,34992f2b65a789a5,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,71883e40620a567a,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631|no|one of the three refused reflection programs, 7168dd78, given the wave-wide form again (the other twelve of the launcher list stay without it): green floors or glitter in windows mean this one is what broke the reflections on 11-28; shaders translated again
-wide34992|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,7168dd781ca7efb9,71883e40620a567a,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631|no|one of the three refused reflection programs, 34992f2b, given the wave-wide form again (the other twelve of the launcher list stay without it): green floors or glitter in windows mean this one is what broke the reflections on 11-28; shaders translated again
+wide71883|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,34992f2b65a789a5,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631|no|one of the two refused reflection programs, 71883e40 (the opaque temporal resolve), given the wave-wide form again (the other eleven of the translator list stay without it): what it breaks (11-30: glowing green and red eyes); shaders translated again
+wide34992|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,71883e40620a567a,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631|no|one of the two refused reflection programs, 34992f2b, given the wave-wide form again (the other eleven of the translator list stay without it): what it breaks (11-30: red and green strips on glass); shaders translated again
+before|VICTORY_GPU_ONLY=0 VICTORY_WINE_MAP=0 VICTORY_WRITE_TRACK=off WINEFSYNC=0 WINEESYNC=0 WINENTSYNC=0|no|the Linux defaults before 2026-12-01 (no fast waits, no host mmap, guards in place of the kernel noting writes): what the defaults buy on this PC; on one whose processor is its limit, the most
+cardwindows|VICTORY_CARD_WINDOWS_MB=4096|no|up to 4 GB of the title memory its draws read (windows) kept on the card, not 1 GB: on a narrow link (an eGPU, 4 lanes) whether the card waits for the bus; the report card idle and fps
+windowsbar|VICTORY_WINDOWS_BAR_MB=6144|no|windows in card memory the processor writes through a resizable BAR (no copy of them in RAM): the same question by the other road, and less RAM; the log says whether the card offers it (card memory the CPU maps)
+native1440|VICTORY_NATIVE_1440P=1|no|the picture made at 2560x1440, not 3840x2160 (less than half the pixels): whether the card is held back by pixels; fps and card idle
 ssrpaired|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5|no|the two refused reflection programs translated in the paired form (one host thread runs two console lanes): reflections at glossy floors and windows, no glowing eyes, no strips on glass; shaders translated again
 gputiming|VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1|no|each list of a submission run and timed on its own, every command noted: the card time by command and by pipeline in the report, the heaviest first; slow (the lists do not overlap, and every command is written out), so not timed|-
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
