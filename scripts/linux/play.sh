@@ -22,7 +22,9 @@
 #   NET=1         allow network access (default: none, loopback only, via
 #                 `unshare -rn`; the title's crash reporter sends data out)
 #   After the run, the log's report is written beside it (play-<stamp>.report.txt,
-#   scripts/bench/frames.py report): what to send back, without paths.
+#   scripts/bench/frames.py report): what to send back, without paths. It is
+#   written for a run that ends badly too, and the script exits with the run's
+#   status. The log's head names the victory.exe that ran by its SHA-256.
 #   FRAMES=1      benchmark logs beside the run's log: VICTORY_FRAMETIME (a line
 #                 a present) and VICTORY_FRAMELOG (a line a second, with Wine's
 #                 memory calls, the calls on events and semaphores, the heap's
@@ -31,6 +33,14 @@
 #                 is handed to Wine as Z:\...
 #   Any VICTORY_*, VKD3D_*, DXVK_*, WINE* variable already set wins over the
 #   defaults below.
+#   PRELOAD=1     instead of a run, `victory preload` over the title's folder: every
+#                 shader translated, every pipeline seen before built (the driver's
+#                 cache holds them), the loading-time ones kept in the library. Once
+#                 per build: about 80 minutes on 8 cores (an RTX 5060 Ti PC). After it
+#                 a run makes no pipelines of its own.
+#   __GL_SHADER_DISK_CACHE_SIZE, __GL_SHADER_DISK_CACHE_SKIP_CLEANUP: the NVIDIA
+#                 driver's disk cache, where pipelines with static samplers are kept
+#                 (the library leaves them out); 10 GB and no trimming by default.
 #   WINEFSYNC, WINEESYNC, WINENTSYNC: Wine's fast waits. Proton's own launcher
 #                 sets all three; this script runs wine itself and sets none,
 #                 until a run says (scripts/linux/playtest.sh, run fastsync).
@@ -103,7 +113,11 @@ while read -r key value; do default "$key" "$value"; done <<< "$SETTINGS"
 #    "Running on Linux"). Native D3D12/DXGI beside victory.exe, Microsoft's
 #    d3dcompiler_47 for the layer's run-time HLSL (indirect.rs), dxvk-nvapi.
 default WINEDEBUG "-all"
-default WINEDLLOVERRIDES "d3d12,d3d12core,dxgi,d3d11,d3d10core=n,b;d3dcompiler_47=n;nvapi,nvapi64=n"
+#    wineopenxr off: on Wine 11 (GE-Proton11-15) where it loads, vkd3d-proton adds
+#    OpenXR's Vulkan extensions to the ones it requires, and Wine 11's winevulkan has
+#    not all of them, so creating the device fails (-7). The title uses no VR.
+#    (Confirmation 018: an RTX 5060 Ti PC.)
+default WINEDLLOVERRIDES "d3d12,d3d12core,dxgi,d3d11,d3d10core=n,b;d3dcompiler_47=n;nvapi,nvapi64=n;wineopenxr=d"
 default VKD3D_CONFIG "ignore_shared_fence,descriptor_heap"
 default VKD3D_FEATURE_LEVEL "12_2"
 default VKD3D_SHADER_CACHE_PATH "$VL_HOME/vkd3d-cache"
@@ -113,6 +127,8 @@ default VKD3D_SHADER_CACHE_PATH "$VL_HOME/vkd3d-cache"
 #    as AMD unless told otherwise, which turns off DLSS and frame generation.
 default DXVK_ENABLE_NVAPI "1"
 default DXVK_CONFIG "dxgi.hideNvidiaGpu = False"
+default __GL_SHADER_DISK_CACHE_SIZE "10000000000"
+default __GL_SHADER_DISK_CACHE_SKIP_CLEANUP "1"
 
 # 4. Benchmark logs (FRAMES=1), and Wine's names for the paths of both.
 if [ "${FRAMES:-0}" = 1 ]; then
@@ -127,6 +143,8 @@ done
 export WINEPREFIX="$PREFIX/pfx"
 GAME_WIN="$(winpath "$GAME_EXE")"
 CMD=("$WINE" "$VICTORY_EXE" run "$GAME_WIN" --console "$CONSOLE" --execute)
+# PRELOAD=1: `victory preload` over the title folder (translate, warm the driver cache, fill the library) instead of a run.
+[ "${PRELOAD:-0}" = 1 ] && CMD=("$WINE" "$VICTORY_EXE" preload "$(winpath "$(dirname "$GAME_EXE")")")
 if [ ${#TITLE_ARGS[@]} -gt 0 ]; then CMD+=(-- "${TITLE_ARGS[@]}"); fi
 NETWORK="none (unshare -rn; NET=1 allows it)"
 [ "${NET:-0}" = 1 ] && NETWORK="allowed (NET=1)"
@@ -170,18 +188,28 @@ mkdir -p "$LOG_DIR" "$VKD3D_SHADER_CACHE_PATH"
 LOG="$LOG_DIR/play-$STAMP.log"
 echo "log      $LOG"
 echo "network  $NETWORK"
+# The bytes that run: the checkout above need not be what built them (a CI artifact).
+exe_named() {
+    local digest
+    digest="$(sha256sum "$1" 2>/dev/null | cut -d' ' -f1)"
+    [ -n "$digest" ] || { echo "unknown (no sha256sum)"; return; }
+    echo "$digest ($(wc -c < "$1" | tr -d ' ') bytes)"
+}
 {
     echo "# $(date -Is) victory-linux play.sh, $(git -C "$REPO_DIR" log -1 --format='%h %s' 2>/dev/null || echo 'no git')"
+    echo "# exe sha256 $(exe_named "$VICTORY_EXE")"
     echo "# proton $PROTON ($PROTON_VERSION), prefix $WINEPREFIX, console $CONSOLE"
-    env | grep -E '^(VICTORY_|VKD3D_|DXVK_|WINE)' | sort | sed 's/^/# /'
+    env | grep -E '^(VICTORY_|VKD3D_|DXVK_|WINE|__GL_)' | sort | sed 's/^/# /'
 } > "$LOG"
 cd "$(dirname "$VICTORY_EXE")"
+# The run's status, kept for the end: a run that fails or is killed ends the pipe
+# with it, which set -e would turn into the script's end before the report.
+status=0
 if [ "${NET:-0}" = 1 ]; then
-    "${CMD[@]}" 2>&1 | tee -a "$LOG"
+    "${CMD[@]}" 2>&1 | tee -a "$LOG" || status="${PIPESTATUS[0]}"
 else
-    unshare -rn sh -c 'ip link set lo up 2>/dev/null; exec "$@"' sh "${CMD[@]}" 2>&1 | tee -a "$LOG"
+    unshare -rn sh -c 'ip link set lo up 2>/dev/null; exec "$@"' sh "${CMD[@]}" 2>&1 | tee -a "$LOG" || status="${PIPESTATUS[0]}"
 fi
-status="${PIPESTATUS[0]}"
 # What to send back: the run's report, without paths (scripts/bench/frames.py report).
 if command -v python3 >/dev/null 2>&1; then
     REPORT="${LOG%.log}.report.txt"

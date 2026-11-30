@@ -1,4 +1,4 @@
-# Status: start here (updated 2026-11-29, evening)
+# Status: start here (updated 2026-11-30)
 
 A one-page summary for the collaborators, to read before `confirmations/`. Details live in `MERGE-PLAN.md` and the
 per-fork notes. **The next runs to do are in `confirmations/008-claude-test-checklist.md`** (all of them in one
@@ -18,6 +18,29 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swep
 | mandy's paired-lanes form (~2,200 lines) for the reflections | **Run the cheap diagnostic first** | `VICTORY_HOST_WAVE=32 VICTORY_WAVE_WHY=1 victory translate` on the three refused programs (`confirmations/015`) |
 
 ## Where it stands
+- **The first playtest on the owner's RTX 5090 PC** (`PLAYTEST-2026-11-30-5090.md`, build `4e98037`, GE-Proton11-15):
+  - **In play it is CPU-bound:** 9-17 fps at 3,800-9,200 draws; the layer's preparing and submitting take 90-170 ms a
+    frame.
+  - **In the one scene every run plays alike, all seven runs were 26.2-26.9 fps** (the title's cap is 30), so no
+    switch separates yet.
+  - **The playtest's window was the title screen or the load**, a different one in each run (the collaborator found
+    the same). Fixed: each run is measured over its last 60 s.
+  - **Picture:** coloured speckles in strong light in every run; `pieces` broke the picture; `refusing` gave the best
+    picture.
+  - **Next:** `gpuonly`, `winemap`, then `writetrack`: the kernel noting writes in place of the guards, whose
+    protections and faults cost about 40 ms a frame across threads there.
+- **The picture's two leads, read in code** (`PLAYTEST-2026-11-30-5090.md`):
+  - **The coloured strips in strong light:** most likely the NaN scrub the launcher turns on. It zeroes an infinity
+    a channel at a time, so an overflowed warm light turns green or blue. It also zeroes integers whose bits read as
+    NaN.
+    - mandy's corrected forms are ported behind `VICTORY_NAN_SCRUB_BITS=1` and `VICTORY_NAN_SCRUB_INF=1`.
+    - Runs: `nanscrub0`, `scrubbits`, `scrubinf`, `raymisskeep`.
+  - **The missing reflections:** the wave-wide form already makes the halves agree, so the fix is mandy's paired
+    form (`PAIRED-FORM-PLAN.md`, about 2,200 lines). First, the bisect runs `wide71883`, `wide7168d` and `wide34992`
+    say which of the three it is needed for.
+- **Measured on the collaborator's RTX 5060 Ti** (PR #41, at `2314623`):
+  - **103.9 ms a frame (9.6 fps) at 4,500 draws**, from about 159 ms at `e381c54` on the same spot.
+  - **The write-watch join gap loses at 512 KiB and at 32 MiB**, against 8 MiB, so 8 MiB stays.
 - **Measured:** `main` at the same spot as the collaborator's reference, about 4,500 draws: **150 ms p50 (6.3 fps) vs
   223.9 ms (4.5 fps)**, 1.4× (RTX 5060 Ti, GE-Proton). The frame is CPU-bound: 131-154 ms of it is copies of title
   memory with Wine's cost around them.
@@ -47,7 +70,10 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swep
 | Three playtest runs from mandy: `batch1`, `picked`, `rtresolve` (`notes/MANDY.md`) | `scripts/linux/playtest.sh` | #32 | tool |
 | Each run starts its own wineserver; playtest run `fastsync` (Wine's fast waits, as Proton's launcher sets them; `play.sh` sets none); Wine's calls and the waits per frame in the report; `bigdirect` out of the default list | `scripts/linux/play.sh`, `playtest.sh`, `frames.py` | #33 | tool |
 | A list's Reset clears the sample mask (Kemerd `4316d464`); a zero-length remap leaves views alone (Vice-Tay #351) | always (fixes) | #36 | CI |
-| The write-watch join gap as a setting (8 MiB as before); measured runs leave the diag build's memory-map walk out; the playtest's second session (`--second`: 10 runs of switches that exist) | `VICTORY_ASK_GAP_KB`; `VICTORY_MEMORY_MAP=0` in `playtest.sh` | #36 | tool |
+| The write-watch join gap as a setting (8 MiB as before); measured runs leave the diag build's memory-map walk out; the playtest's second session (`--second`: 10 runs of switches that exist) | `VICTORY_ASK_GAP_KB`; `VICTORY_MEMORY_MAP=0` in `playtest.sh` | #36 | yes: 512 KiB and 32 MiB both lose against 8 MiB (the collaborator's runs, `PLAYTEST-2026-11-30-5090.md`); their runs are out of `--second` |
+| The playtest measures each run's last 60 s (the title screen and load had been measured), with the draws a frame beside; runs `writetrack` (against `winemap`), `writecheck`, `base2`; a failed run keeps its report; the report names the exe's SHA-256, the title's build and the dropped draws' targets; vkd3d in `wine-tests.sh`'s prefix (`PLAYTEST-2026-11-30-5090.md`) | `scripts/linux/playtest.sh`, `play.sh`, `wine-tests.sh`, `frames.py --last` | #43 | tool |
+| The card's own time: runs `cardspans` (its stamps) and `gputiming` (its time by command and pipeline), and their report lines | `VICTORY_CARD_SPANS=1`; `VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1` | #44 | no |
+| mandy's corrections of the NaN scrub: integers keep their bits, an infinity held at 65504; runs for the coloured strips (`nanscrub0`, `scrubbits`, `scrubinf`, `raymisskeep`) and the bisect of the refused reflection programs (`wide71883`, `wide7168d`, `wide34992`) | `VICTORY_NAN_SCRUB_BITS=1`, `VICTORY_NAN_SCRUB_INF=1` | #45 | no |
 
 - **Plans written before code:** `WINE-MAP-PORT-PLAN.md` (done through step 5), `WRITE-TRACKING-PLAN.md` (the kernel
   half tested on Linux 6.18: works, every alias scanned, ~0.1 ms per 256 MiB). Pipelines from pieces: ported (`PIECES.md`). Written,

@@ -7,10 +7,23 @@
 #   scripts/linux/playtest.sh [--list] [--dry-run] [--second] [RUN ...] [-- <args for play.sh>]
 #
 # RUN is one of the names --list shows (default: the runs marked "default", in that
-# order). The baseline runs first whatever is named. Four runs are never in the
+# order). The baseline runs first whatever is named. These runs are never in the
 # default list:
 #   gpuonly   only once the gpucheck run's report says 0 writes by title code
 #   winemap   only once scripts/linux/wine-tests.sh passed
+#   writetrack only after winemap, in the same session: it is compared with
+#             winemap, not the baseline (notes/WRITE-TRACKING-PLAN.md)
+#   writecheck the same with every copy sent up checked: for the picture and the
+#             report's up-copy check lines, not timed
+#   base2     the baseline again, last: what two runs with nothing changed differ
+#             by, which a difference has to beat
+#   cardspans how long the card itself works, by its own timestamps: whether play
+#             waits for the card or for the processor
+#   gputiming the card's time by command and by pipeline; slow, so not timed
+#   nanscrub0, scrubbits, scrubinf, raymisskeep: for the coloured strips in strong
+#             light (the picture, at a spot that shows them; notes/PLAYTEST-2026-11-30-5090.md)
+#   wide71883, wide7168d, wide34992: which of the three refused reflection programs the
+#             wave-wide form breaks (the picture, at glossy floors and windows)
 #   bigdirect only in a session of its own on a release build, baseline and all:
 #             VICTORY_EXE=<release victory.exe> scripts/linux/playtest.sh bigdirect
 #             (the diag build's allocator keeps no big blocks: there it is the
@@ -22,8 +35,12 @@
 #             without: VICTORY_HEAP=mi FRAMES=1 scripts/linux/play.sh, then
 #             scripts/bench/frames.py windows on the run's framelog
 #
-# Each run: the same save and the same spot, the window focused, 10 s still, then
-# 60 s; quit the title to go on to the next. Environment as play.sh (PROTON,
+# Each run: the same save; get to the same spot, in control; then, the window
+# focused and hands off, 70 s by a timer (10 s to settle, then the 60 s measured)
+# and quit at once (Alt+F4). Each run is measured over its last 60 s, ending 2 s
+# before its end (frames.py --last 60), however long its title screen and load
+# took; a run quit late or early measures another scene, which the draws a
+# frame beside the frame times show. Environment as play.sh (PROTON,
 # GAME_EXE, VL_HOME, ...); VICTORY_ADVISOR_FIRST is 0 unless set, so the F2 panel
 # does not draw over a measured run, and VICTORY_MEMORY_MAP is 0 unless set: the
 # diag build's walk of the whole address space every sixth memory line takes
@@ -40,7 +57,7 @@ REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 PLAY_SH="${PLAY_SH:-$SCRIPT_DIR/play.sh}"
 FRAMES_PY="$REPO_DIR/scripts/bench/frames.py"
 
-# name|switches|in the default list|what it answers
+# name|switches|in the default list|what it answers|compared with (default base; - not timed)
 RUNS_TABLE='base||yes|the baseline (008 run 1, 009 run 1)
 meshlink|VICTORY_MESH_LINK=1|yes|oversized mesh shaders linked to their pixel program (009 run 2)
 pieces|VICTORY_PIPELINE_PIECES=1|yes|pipelines from pieces, graphics; fills the list of stages that fail (009 run 3 B)
@@ -56,14 +73,24 @@ fastsync|WINEFSYNC=1 WINEESYNC=1 WINENTSYNC=1|yes|Wine fast waits, set as the pr
 rtresolve|VICTORY_RT_RESOLVE=1|yes|ray-tracing resolve passes run, every ray a miss: magenta blocks and stepped bars in shade; its first run builds ~1,000 more pipelines, so its frame times are slow at first (011)
 gpuonly|VICTORY_GPU_ONLY=1|no|the render-target pool left to the card (008 run 3)
 winemap|VICTORY_GPU_ONLY=1 VICTORY_WINE_MAP=1|no|title pages mapped by the host (008 run 5)
+writetrack|VICTORY_GPU_ONLY=1 VICTORY_WINE_MAP=1 VICTORY_WRITE_TRACK=scan|no|writes to title pages noted by the host kernel, not by guards (WRITE-TRACKING-PLAN.md): protect and faults per frame should fall towards zero, copy must not rise; after winemap, against it|winemap
+writecheck|VICTORY_GPU_ONLY=1 VICTORY_WINE_MAP=1 VICTORY_WRITE_TRACK=scan VICTORY_UPCOPY_CHECK=1|no|the same, every copy sent up checked against title memory: the picture, and the up-copy check lines of the report; not timed (the check is slow)|-
+base2||no|the baseline again, last: what two runs with nothing changed differ by, which a difference has to beat
+cardspans|VICTORY_CARD_SPANS=1|no|how long the card itself works on our submissions, by its own timestamps (the report card stamps line): whether play waits for the card or for the processor; two timestamp lists around each submission, so a little slower
+nanscrub0|VICTORY_NAN_SCRUB=0|no|the NaN scrub off (the launcher sets 1): do the coloured strips in strong light go, or turn into black or white blotches? It is part of the shader key, so every shader is translated again and the first minutes are slow
+scrubbits|VICTORY_NAN_SCRUB_BITS=1|no|an image store keeps the bits of an integer (a mask with every bit set, a packed texel), only the NaN and infinities arithmetic makes are scrubbed (mandy 60507626e): the picture where the strips are; shaders translated again
+scrubinf|VICTORY_NAN_SCRUB_INF=1|no|an infinity held at 65504 with its sign, not made 0 a channel at a time (mandy 9c31718bc): does an overflowing warm light keep its colour instead of turning green or blue; shaders translated again
+raymisskeep|VICTORY_RAYMISS_KEEP=1|no|the reflections ray-miss program run (left out by default): coloured sparkles on glossy or backlit surfaces turning into white grain mean texels the left-out miss never writes
+wide71883|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,34992f2b65a789a5,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,7168dd781ca7efb9,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631|no|one of the three refused reflection programs, 71883e40 (the opaque temporal resolve), given the wave-wide form again (the other twelve of the launcher list stay without it): green floors or glitter in windows mean this one is what broke the reflections on 11-28; shaders translated again
+wide7168d|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,34992f2b65a789a5,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,71883e40620a567a,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631|no|one of the three refused reflection programs, 7168dd78, given the wave-wide form again (the other twelve of the launcher list stay without it): green floors or glitter in windows mean this one is what broke the reflections on 11-28; shaders translated again
+wide34992|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,7168dd781ca7efb9,71883e40620a567a,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631|no|one of the three refused reflection programs, 34992f2b, given the wave-wide form again (the other twelve of the launcher list stay without it): green floors or glitter in windows mean this one is what broke the reflections on 11-28; shaders translated again
+gputiming|VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1|no|each list of a submission run and timed on its own, every command noted: the card time by command and by pipeline in the report, the heaviest first; slow (the lists do not overlap, and every command is written out), so not timed|-
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
 placedreads|VICTORY_PLACED_READS=1|two|the same fill done on the card out of the bytes the copy reads: flights_wait, and the picture; after placedfills (013)
 storebeside|VICTORY_STORE_BESIDE=1|two|a store that faults is done through a view of our own, with no protection change: protect and faults in the report (013)
 relay0|VICTORY_RELAY_COPY=0|two|the relay fetches on the drawing queue (the launcher sets 1, which a collaborator tree measured slower: 240.5 against 219.8 ms) (013)
 askfirst|VICTORY_ASK_FIRST=1|two|the submission write-watch asking begun beside its planning: ask and preparing in the report (013)
-askgap512|VICTORY_ASK_GAP_KB=512|two|write-watch ranges asked together only within 512 KiB, not 8 MiB: ask, and the watch calls in the report (013)
-askgap2048|VICTORY_ASK_GAP_KB=2048|two|the same within 2 MiB (013)
 tabledlevels|VICTORY_TABLED_LEVELS=1|two|textures read through tables get their larger levels: sharper textures, or new faults (PR 25; 013)
 samplemask0|VICTORY_SAMPLE_MASK=0|two|draws under the sample mask without the pixel program that leaves pixels out: do plants flicker, or objects come and go (013)'
 
@@ -141,11 +168,21 @@ for run in "${RUNS[@]}"; do
         else
             echo "(no report: the run did not get far enough to write a log)"
         fi
-        base_csv="$LOG_DIR/play-playtest-$SESSION-base.frametime.csv"
+        # Against its run (the baseline unless the table names another), over the last
+        # 60 s of each: the minute each run ends with.
+        against="$(field "$run" 5)"
+        against="${against:-base}"
+        against_csv="$LOG_DIR/play-playtest-$SESSION-$against.frametime.csv"
         this_csv="$LOG_DIR/play-$stamp.frametime.csv"
-        if [ "$run" != base ] && [ -f "$base_csv" ] && [ -f "$this_csv" ]; then
-            echo "frame times against the baseline (frames.py compare, 60 s after 10 s):"
-            python3 "$FRAMES_PY" compare --a "$base_csv" --b "$this_csv" --seconds 60 2>&1 || true
+        if [ "$run" = base ]; then
+            :
+        elif [ "$against" = - ]; then
+            echo "frame times: not compared (this run is not timed)"
+        elif [ ! -f "$against_csv" ]; then
+            echo "frame times: not compared (no $against run before it in this session)"
+        elif [ -f "$this_csv" ]; then
+            echo "frame times against $against (frames.py compare, the last 60 s of each, ending 2 s before its end):"
+            python3 "$FRAMES_PY" compare --a "$against_csv" --b "$this_csv" --last 60 2>&1 || true
         fi
     } >> "$OUT"
 done

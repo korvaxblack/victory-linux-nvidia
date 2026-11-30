@@ -45,6 +45,49 @@ env GAMEID=umu-default \
 Logs are in the prefix, under
 `drive_c/users/steamuser/AppData/Local/victory/logs`.
 
+## With `scripts/linux/play.sh` on GE-Proton11-15 (an RTX 5090 PC, 2026-11-29)
+
+`scripts/linux/play.sh` is how the Linux path is run and measured now
+(`scripts/linux/playtest.sh` runs one switch at a time through it). Found on a
+PC with an RTX 5090, an RTX 4060 and an AMD integrated GPU (KDE Plasma 6.8 on
+Wayland, NVIDIA 620.73.04, kernel 7.3.6):
+
+- **GE-Proton's files are named for the architecture now:**
+  `GE-Proton11-15-x86_64.tar.gz` and `GE-Proton11-15-x86_64.sha512sum` (the
+  names without `-x86_64` are not found). The archive unpacks to
+  `GE-Proton11-15-x86_64/`.
+- **A card that cannot present to an X11 window.** For the 5090, `vulkaninfo`
+  listed only the display and Wayland surfaces (the 4060 and the integrated GPU
+  listed X11's too), whichever card ran the desktop. With `DISPLAY` set, the
+  swap chain is refused ("Surface is not supported for presentation") and the
+  window flickers white while the layer retries each second. With `DISPLAY`
+  unset, Wine uses its Wayland driver, and the title runs:
+
+  ```sh
+  env -u DISPLAY scripts/linux/play.sh
+  ```
+- **Which card the layer takes:** the first with 2 GB or more that a monitor is
+  on. RADV reports an integrated GPU's memory as about two thirds of the RAM
+  plus its carve-out, so an integrated GPU with the monitor on it is taken over
+  an NVIDIA card with none. The log names the card taken
+  (`adapter=... own_memory_mb=...`). On that PC, moving the desktop to the 5090
+  took SDDM's Wayland login screen (a file in `/etc/sddm.conf.d`) and
+  `KWIN_DRM_DEVICES`: KDE's default X11 login screen lights only the boot GPU.
+- **Quitting:** under the Wayland driver the window has no title bar. Alt+F4
+  (or the compositor's close) ends the title cleanly ("window closed:
+  suspending the title"), and the run's report is written.
+- **Pads:** the layer reads a DualSense itself, and it connected in every run
+  inside `play.sh`'s no-network sandbox (`unshare -rn`). A pad read through
+  Wine's XInput was not seen inside the sandbox on another PC; `NET=1` runs
+  with network, and with that pad.
+- **`scripts/linux/wine-tests.sh`** copies vkd3d's DLLs from the Proton tree
+  into its own prefix: without them, every test program failed to start on
+  GE-Proton11-15.
+- **A measured run:** keep the title's window focused (an unfocused window ran
+  at 0.4 fps on another PC). `playtest.sh` measures each run over its last
+  60 s: get to the same spot in control, keep hands off for 70 s (10 to settle,
+  60 measured), then quit at once.
+
 ## Shader compiler crash with proton-cachyos
 
 | Proton | vkd3d-proton | What happened |

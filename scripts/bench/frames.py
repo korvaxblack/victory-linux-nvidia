@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Reads the benchmark logs victory.exe writes (crates/victory-gpu/src/framelog.rs).
 
-  frames.py summary RUN.frametime.csv [--skip S] [--seconds S]
+  frames.py summary RUN.frametime.csv [--skip S] [--seconds S | --last S [--end-skip E]]
       frame-time spread of one run (VICTORY_FRAMETIME)
-  frames.py compare --a A1.csv [A2.csv ...] --b B1.csv [B2.csv ...] [--skip S] [--seconds S]
+  frames.py compare --a A1.csv [A2.csv ...] --b B1.csv [B2.csv ...] [--skip S] [--seconds S | --last S [--end-skip E]]
       A against B; with repeats, each side is the mean of its runs, with the
-      range of the runs beside it (the noise a difference has to beat)
-  frames.py windows RUN.framelog.csv [--skip S] [--seconds S]
+      range of the runs beside it (the noise a difference has to beat); with
+      a per-second log beside every file (RUN.framelog.csv), the draws a frame
+      over the same span too: two runs that measured different scenes show it
+  frames.py windows RUN.framelog.csv [--skip S] [--seconds S | --last S [--end-skip E]]
       per-second log (VICTORY_FRAMELOG): the mean of every column, and the
       peak of the memory columns
   frames.py report RUN.log
@@ -14,13 +16,17 @@
       the switches beyond the launcher's defaults and Wine's wait settings, the
       heap the layer ran on (VICTORY_HEAP), the frame line, refused and lost pipelines, pipelines from pieces, the
       readings the next ports wait for, and errors; from the per-second log
-      beside it (RUN.framelog.csv, FRAMES=1), per frame over the run's 60 s
-      after 10 s: Wine's calls on memory, the calls on events and semaphores,
+      beside it (RUN.framelog.csv, FRAMES=1), per frame over the run's last 60 s
+      (ending 2 s before its end): Wine's calls on memory, the calls on events and semaphores,
       the heap's calls, the waits for the write trackers' locks, the refresh
       asked for, and the waits. Paths are left out.
 
 --skip drops the first S seconds (warm-up; default 10), --seconds keeps the
-S seconds after that (default: all). Definitions:
+S seconds after that (default: all). --last S keeps instead the S seconds that
+end --end-skip E seconds (default 2: the quitting) before the file's last line.
+A run whose title screen and load take as long as the player takes is measured
+there: scripts/linux/playtest.sh's runs end with their measured minute.
+Definitions:
   1% low   = 1000 / mean of the slowest 1 % of frame times (0.1% likewise)
   pNN      = the frame time NN % of frames are at or under (nearest rank)
 Standard library only.
@@ -63,9 +69,42 @@ def complete_lines(path):
     return [line.rstrip("\r") for line in lines[:-1]]
 
 
-def read_times(path, skip_s=10.0, seconds=None):
-    """Frame times (ms) of a VICTORY_FRAMETIME file, inside the kept span."""
-    times = []
+# --last's span ends this many seconds before a file's last line: the seconds
+# of quitting (Alt+F4, the title suspending) are not the run's.
+END_SKIP_S = 2.0
+
+
+def in_span(points, skip_s=10.0, seconds=None, last=None, end_skip=END_SKIP_S):
+    """The values of `points` ((seconds, value), in time order) inside the kept span:
+    after the first `skip_s` seconds (`seconds` of them, or all), or with `last`,
+    the `last` seconds that end `end_skip` seconds before the last point."""
+    if last is not None:
+        if not points:
+            return []
+        stop = points[-1][0] - end_skip
+        return [v for at_s, v in points if stop - last < at_s <= stop]
+    kept = []
+    for at_s, v in points:
+        if at_s < skip_s:
+            continue
+        if seconds is not None and at_s > skip_s + seconds:
+            break
+        kept.append(v)
+    return kept
+
+
+def span_words(skip_s=10.0, seconds=None, last=None, end_skip=END_SKIP_S):
+    """The kept span, in words for a message."""
+    if last is not None:
+        return f"the last {last:g} s ending {end_skip:g} s before the end"
+    if seconds is not None:
+        return f"the {seconds:g} s after the first {skip_s:g} s"
+    return f"what follows the first {skip_s:g} s"
+
+
+def read_times(path, skip_s=10.0, seconds=None, last=None, end_skip=END_SKIP_S):
+    """Frame times (ms) of a VICTORY_FRAMETIME file, inside the kept span ([`in_span`])."""
+    points = []
     rows = csv.DictReader(complete_lines(path))
     if rows.fieldnames is None or not {"at_us", "frame_us"} <= set(rows.fieldnames):
         raise ValueError(f"{path}: not a VICTORY_FRAMETIME file (want at_us,frame_us)")
@@ -75,12 +114,8 @@ def read_times(path, skip_s=10.0, seconds=None):
             frame_ms = int(row["frame_us"]) / 1e3
         except (TypeError, ValueError):
             continue  # not a frame's line
-        if at_s < skip_s:
-            continue
-        if seconds is not None and at_s > skip_s + seconds:
-            break
-        times.append(frame_ms)
-    return times
+        points.append((at_s, frame_ms))
+    return in_span(points, skip_s, seconds, last, end_skip)
 
 
 def percentile(sorted_ms, q):
@@ -120,9 +155,9 @@ def summarize(times):
     ]
 
 
-def read_windows(path, skip_s=10.0, seconds=None):
-    """The rows of a VICTORY_FRAMELOG file inside the kept span, as dicts of floats."""
-    rows = []
+def read_windows(path, skip_s=10.0, seconds=None, last=None, end_skip=END_SKIP_S):
+    """The rows of a VICTORY_FRAMELOG file inside the kept span ([`in_span`]), as dicts of floats."""
+    points = []
     reader = csv.DictReader(complete_lines(path))
     if reader.fieldnames is None or "at_s" not in reader.fieldnames:
         raise ValueError(f"{path}: not a VICTORY_FRAMELOG file (want at_s,...)")
@@ -131,12 +166,45 @@ def read_windows(path, skip_s=10.0, seconds=None):
             values = {k: float(v) for k, v in row.items() if k is not None}
         except (TypeError, ValueError):
             continue  # not a window's line
-        if values["at_s"] < skip_s:
-            continue
-        if seconds is not None and values["at_s"] > skip_s + seconds:
-            break
-        rows.append(values)
-    return rows
+        points.append((values["at_s"], values))
+    return in_span(points, skip_s, seconds, last, end_skip)
+
+
+def framelog_beside(path):
+    """The per-second log play.sh writes beside a run's frame times or log
+    (RUN.frametime.csv, RUN.log: RUN.framelog.csv), if there is one."""
+    for end in (".frametime.csv", ".log"):
+        if path.endswith(end):
+            beside = path[: -len(end)] + ".framelog.csv"
+            return beside if os.path.exists(beside) else None
+    return None
+
+
+def draws_beside(path, skip_s=10.0, seconds=None, last=None, end_skip=END_SKIP_S):
+    """The draws a frame over the kept span, from the per-second log beside a
+    run's frame times; None without one, or without a draws column."""
+    beside = framelog_beside(path)
+    if not beside:
+        return None
+    try:
+        rows = read_windows(beside, skip_s, seconds, last, end_skip)
+    except ValueError:
+        return None
+    if not rows or "draws" not in rows[0]:
+        return None
+    return dict(window_means(rows)[0]).get("draws")
+
+
+def compare_draws(a_paths, b_paths, **span):
+    """The row compare adds when every file has a per-second log beside it: the
+    draws a frame of each side, as compare's rows are, or None."""
+    a = [draws_beside(p, **span) for p in a_paths]
+    b = [draws_beside(p, **span) for p in b_paths]
+    if not a or not b or any(v is None for v in a + b):
+        return None
+    am, bm = sum(a) / len(a), sum(b) / len(b)
+    change = (bm - am) / am * 100.0 if am else math.nan
+    return ("draws/frame (framelog)", am, (min(a), max(a)), bm, (min(b), max(b)), change)
 
 
 def window_means(rows):
@@ -202,6 +270,23 @@ FRAME = re.compile(
 
 # The line that names the heap the layer's allocator runs on (heap.rs, `line`).
 HEAP_LINE = "the process's allocator: "
+# victory.exe's line on the title's executable (apps/victory/src/run.rs): the label of
+# a known build (victory-game's KNOWN_BUILDS) or "unknown", and the BLAKE3 hash.
+TITLE_BUILD = re.compile(r"^build\s+(.+?) \(([0-9a-fA-F]{64})\)\s*$")
+# A frame line's list of what the draws dropped without a host pipeline were aimed
+# at (host.rs; the diag build), the most per frame first.
+DROPPED_AT = re.compile(r"^dropped ([\d.]+)/frame without a host pipeline: (.+)$")
+# How many of those the report names.
+DROPPED_SHOWN = 10
+# VICTORY_GPU_TIMING (copystat.rs): the card's time over all commands, then the heaviest
+# commands by pipeline, one line each, after every frame line.
+CARD_BY_COMMAND_ALL = "the card's time by command (timing run), all "
+CARD_BY_COMMAND = re.compile(
+    r"the card's time by command \(timing run\): ([\d.]+) ms a frame in ([\d.]+) commands a frame, "
+    r"the longest ([\d.]+) ms: (.+)$"
+)
+# How many of the heaviest commands the report names.
+CARD_COMMANDS_SHOWN = 10
 
 
 def scrub(text, most=400):
@@ -245,10 +330,28 @@ def report(path, defaults):
     built = next((h for h in head if "victory-linux play.sh," in h), None)
     if built:
         out.append("build: " + scrub(built.split("victory-linux play.sh, ", 1)[1]))
+    # The bytes that ran (play.sh names victory.exe by its SHA-256): the checkout above
+    # need not be what built them.
+    exe = next((h for h in head if h.startswith("exe sha256 ")), None)
+    out.append("exe: " + (scrub(exe[len("exe "):]) if exe else "not named (a play.sh from before it named the exe)"))
     proton = next((h for h in head if h.startswith("proton ")), None)
     if proton:
         version = re.search(r"\(([^)]*)\)", proton)
         out.append("proton: " + scrub(version.group(1) if version else "?"))
+    # Whether the launcher knew the title's executable: only a known build gets its patches,
+    # the stall watchdog's among them.
+    title = next((m for m in map(TITLE_BUILD.match, lines) if m), None)
+    if title is None:
+        out.append("title: no build line (did victory.exe read the title?)")
+    elif title.group(1) == "unknown":
+        out.append(
+            f"title: an unknown build (BLAKE3 {title.group(2).lower()}): no title patches, so the stall watchdog stays armed"
+        )
+    else:
+        out.append(
+            f"title: the known build ({scrub(title.group(1), 80)}): its patches, the stall watchdog's among them "
+            "(VICTORY_KEEP_WATCHDOG keeps the watchdog)"
+        )
     sync = sorted(f"{m.group(1)}={m.group(2)}" for m in map(WINE_SYNC.match, head) if m)
     out.append("wine wait settings: " + (" ".join(sync) if sync else "none set"))
     switches = []
@@ -277,6 +380,21 @@ def report(path, defaults):
         )
     else:
         out.append("frame line: none (did the title reach a frame?)")
+    aimed = {}
+    for _, text in messages:
+        m = DROPPED_AT.match(text)
+        if m:
+            why = scrub(m.group(2), 160)
+            aimed[why] = max(aimed.get(why, 0.0), float(m.group(1)))
+    if aimed:
+        out.append(
+            f"dropped draws by what they were aimed at ({len(aimed)} named; the most per frame in any frame line, "
+            f"the first {min(len(aimed), DROPPED_SHOWN)}):"
+        )
+        for why, n in sorted(aimed.items(), key=lambda kv: (-kv[1], kv[0]))[:DROPPED_SHOWN]:
+            out.append(f"  {n:.1f}/frame {why}")
+    else:
+        out.append("dropped draws by what they were aimed at: no line (the diag build logs them with its frame lines)")
 
     mesh = count("host mesh pipeline refused")
     other = count("host pipeline refused")  # (the mesh line reads "host mesh pipeline refused")
@@ -311,6 +429,25 @@ def report(path, defaults):
     gpu_only = last("VICTORY_GPU_ONLY=check:")
     if gpu_only:
         out.append("GPU_ONLY check: " + scrub(gpu_only))
+    # VICTORY_UPCOPY_CHECK=1 (host/upcheck.rs): its last word in flight and at rest, and how
+    # many copies it named.
+    sent = last("up-copy check: ", "sent up again")
+    if sent:
+        older = count("up-copy check: older values sent up")
+        out.append(f"up-copy check: {scrub(sent.split('up-copy check: ', 1)[1], 240)} (the last); {older} lines name older values sent up")
+    rest = last("up-copy check at rest: ")
+    if rest:
+        stale = count("up-copy check at rest, stale:")
+        out.append(f"up-copy check at rest: {scrub(rest.split('up-copy check at rest: ', 1)[1], 240)} (the last); {stale} stale copies named")
+    misplaced = count("up-copy check, a copy out of place") + count("up-copy check, copies out of place")
+    if misplaced:
+        out.append(f"up-copy check: {misplaced} lines on copies out of place")
+    # The card's own work (VICTORY_CARD_SPANS=1, host/spans.rs): the frame line's clock counts
+    # time with work of ours queued, waits included; these stamps count the card working.
+    stamps = last("the card's own stamps per frame:")
+    if stamps:
+        out.append("card stamps (the last): " + scrub(stamps.split("the card's own stamps per frame: ", 1)[1], 300))
+    out.extend(card_by_command(messages))
 
     by_address = last("title memory by address:", "copies in all")
     m = by_address and re.search(r"(\d+) copies in all; per frame ([\d.]+) dispatches that read", by_address)
@@ -340,6 +477,21 @@ def report(path, defaults):
             shown.append(text)
     for text in shown[:5]:
         out.append("  " + text)
+    return out
+
+
+def card_by_command(messages):
+    """The report's lines on VICTORY_GPU_TIMING: the card's time over all commands as the
+    last frame line gave it, and the heaviest commands of that line, the heaviest first."""
+    at = max((i for i, (_, text) in enumerate(messages) if CARD_BY_COMMAND_ALL in text), default=None)
+    if at is None:
+        return []
+    out = ["card time by command (the last): " + scrub(messages[at][1].split(CARD_BY_COMMAND_ALL, 1)[1], 400)]
+    # (Other threads' lines can fall between them: the ones after the last total are its batch.)
+    heaviest = [m for m in (CARD_BY_COMMAND.search(text) for _, text in messages[at + 1:]) if m]
+    for m in heaviest[:CARD_COMMANDS_SHOWN]:
+        out.append(f"  {float(m.group(1)):.2f} ms in {float(m.group(2)):.1f} a frame (longest {float(m.group(3)):.2f}): "
+                   + scrub(m.group(4), 200))
     return out
 
 
@@ -377,21 +529,28 @@ def counted_beside(means, span):
     return out
 
 
-def per_frame(log_path, skip_s=10.0, seconds=60.0):
+# The span of the report's lines per frame: the minute a playtest run ends with.
+REPORT_LAST_S = 60.0
+
+
+def per_frame(log_path, skip_s=10.0, seconds=60.0, last=REPORT_LAST_S, end_skip=END_SKIP_S):
     """Lines on the per-second log beside a run's log (play.sh names it RUN.framelog.csv):
     Wine's calls, what is counted beside them and the waits, per frame, over the span
-    playtest.sh compares."""
-    beside = log_path[: -len(".log")] + ".framelog.csv" if log_path.endswith(".log") else None
-    if not beside or not os.path.exists(beside):
+    playtest.sh compares (the run's last minute; with `last` None, `seconds` after `skip_s`)."""
+    beside = framelog_beside(log_path) if log_path.endswith(".log") else None
+    if not beside:
         return ["per frame: no framelog beside the log (FRAMES=1 writes it)"]
     try:
-        rows = read_windows(beside, skip_s, seconds)
+        rows = read_windows(beside, skip_s, seconds, last, end_skip)
     except ValueError:
         rows = []
     if not rows:
-        return [f"per frame: no framelog lines after the first {skip_s:g} s"]
+        return [f"per frame: no framelog lines in {span_words(skip_s, seconds, last, end_skip)}"]
     means = dict(window_means(rows)[0])
-    span = f"{len(rows)} s after {skip_s:g} s"
+    if last is not None:
+        span = f"last {len(rows)} s, ending {end_skip:g} s before the end"
+    else:
+        span = f"{len(rows)} s after {skip_s:g} s"
     out = []
     if any(means.get(f"{name}_n", 0.0) > 0 for name in WINE_CALLS):
         parts = []
@@ -413,20 +572,29 @@ def per_frame(log_path, skip_s=10.0, seconds=60.0):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
+    def spans(q):
+        q.add_argument("--skip", type=float, default=10.0)
+        q.add_argument("--seconds", type=float)
+        q.add_argument("--last", type=float, help="the S seconds that end --end-skip before the file's end")
+        q.add_argument("--end-skip", type=float, default=END_SKIP_S)
+
     for name in ("summary", "windows"):
         q = sub.add_parser(name)
         q.add_argument("file")
-        q.add_argument("--skip", type=float, default=10.0)
-        q.add_argument("--seconds", type=float)
+        spans(q)
     r = sub.add_parser("report")
     r.add_argument("file")
     c = sub.add_parser("compare")
     c.add_argument("--a", nargs="+", required=True)
     c.add_argument("--b", nargs="+", required=True)
-    c.add_argument("--skip", type=float, default=10.0)
-    c.add_argument("--seconds", type=float)
+    spans(c)
     args = p.parse_args(argv)
     out = sys.stdout
+    if args.cmd != "report" and args.last is not None and args.seconds is not None:
+        p.error("--last and --seconds are two spans: name one")
+    span = {} if args.cmd == "report" else dict(
+        skip_s=args.skip, seconds=args.seconds, last=args.last, end_skip=args.end_skip)
+    words = "" if args.cmd == "report" else span_words(**span)
 
     if args.cmd == "report":
         here = os.path.dirname(os.path.abspath(__file__))
@@ -434,28 +602,32 @@ def main(argv=None):
         out.write("\n".join(report(args.file, defaults)) + "\n")
         return
     if args.cmd == "summary":
-        times = read_times(args.file, args.skip, args.seconds)
+        times = read_times(args.file, **span)
         if not times:
-            sys.exit(f"{args.file}: no frames after the first {args.skip:g} s")
+            sys.exit(f"{args.file}: no frames in {words}")
         table([(n, fmt(v)) for n, v in summarize(times)], out)
     elif args.cmd == "windows":
-        rows = read_windows(args.file, args.skip, args.seconds)
+        rows = read_windows(args.file, **span)
         if not rows:
-            sys.exit(f"{args.file}: no windows after the first {args.skip:g} s")
+            sys.exit(f"{args.file}: no windows in {words}")
         means, peaks = window_means(rows)
         out.write(f"{len(rows)} windows; means (per-frame columns weighted by frames):\n")
         table([(n, fmt(v)) for n, v in means], out)
         out.write("peaks:\n")
         table([(n, fmt(v)) for n, v in peaks], out)
     else:
-        a = [read_times(f, args.skip, args.seconds) for f in args.a]
-        b = [read_times(f, args.skip, args.seconds) for f in args.b]
+        a = [read_times(f, **span) for f in args.a]
+        b = [read_times(f, **span) for f in args.b]
         for name, runs in (("A", zip(args.a, a)), ("B", zip(args.b, b))):
             for f, t in runs:
                 if not t:
-                    sys.exit(f"{name}: {f}: no frames after the first {args.skip:g} s")
+                    sys.exit(f"{name}: {f}: no frames in {words}")
         lines = [("", f"A ({len(a)})", "A range", f"B ({len(b)})", "B range", "B vs A")]
-        for name, am, (alo, ahi), bm, (blo, bhi), change in compare(a, b):
+        rows = compare(a, b)
+        draws = compare_draws(args.a, args.b, **span)
+        if draws:
+            rows.append(draws)
+        for name, am, (alo, ahi), bm, (blo, bhi), change in rows:
             lines.append((
                 name,
                 fmt(am),
