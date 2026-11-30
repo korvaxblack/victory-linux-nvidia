@@ -24,6 +24,9 @@
 #             light (the picture, at a spot that shows them; notes/PLAYTEST-2026-11-30-5090.md)
 #   wide71883, wide7168d, wide34992: which of the three refused reflection programs the
 #             wave-wide form breaks (the picture, at glossy floors and windows)
+#   ssrpaired the two reflection programs the wave-wide form breaks, in the paired form
+#             instead (notes/PAIRED-FORM-PLAN.md; the picture, at glossy floors, windows
+#             and faces)
 #   bigdirect only in a session of its own on a release build, baseline and all:
 #             VICTORY_EXE=<release victory.exe> scripts/linux/playtest.sh bigdirect
 #             (the diag build's allocator keeps no big blocks: there it is the
@@ -84,6 +87,7 @@ raymisskeep|VICTORY_RAYMISS_KEEP=1|no|the reflections ray-miss program run (left
 wide71883|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,34992f2b65a789a5,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,7168dd781ca7efb9,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631|no|one of the three refused reflection programs, 71883e40 (the opaque temporal resolve), given the wave-wide form again (the other twelve of the launcher list stay without it): green floors or glitter in windows mean this one is what broke the reflections on 11-28; shaders translated again
 wide7168d|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,34992f2b65a789a5,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,71883e40620a567a,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631|no|one of the three refused reflection programs, 7168dd78, given the wave-wide form again (the other twelve of the launcher list stay without it): green floors or glitter in windows mean this one is what broke the reflections on 11-28; shaders translated again
 wide34992|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,7168dd781ca7efb9,71883e40620a567a,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631|no|one of the three refused reflection programs, 34992f2b, given the wave-wide form again (the other twelve of the launcher list stay without it): green floors or glitter in windows mean this one is what broke the reflections on 11-28; shaders translated again
+ssrpaired|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5|no|the two refused reflection programs translated in the paired form (one host thread runs two console lanes): reflections at glossy floors and windows, no glowing eyes, no strips on glass; shaders translated again
 gputiming|VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1|no|each list of a submission run and timed on its own, every command noted: the card time by command and by pipeline in the report, the heaviest first; slow (the lists do not overlap, and every command is written out), so not timed|-
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
