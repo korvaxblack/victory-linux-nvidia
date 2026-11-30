@@ -92,8 +92,11 @@ Wayland, NVIDIA 620.73.04, kernel 7.3.6):
   ```
 - **An eGPU or a narrow slot:** this layer reads title memory across the PCIe link every frame, where PC games keep
   theirs on the card, so the link's width shows in fps. `nvidia-smi -q` shows the link (`Link Width`, current against
-  max) and Resizable BAR (`BAR1 Memory Usage`, the card's whole memory when it is on). The playtest runs
-  `cardwindows` and `windowsbar` keep more of it on the card.
+  max) and Resizable BAR (`BAR1 Memory Usage`, the card's whole memory when it is on). With Resizable BAR on,
+  `play.sh` keeps the title memory draws read in the card's memory (`VICTORY_WINDOWS_BAR_MB=6144`): on an RTX 5090
+  eGPU on 4 lanes at Gen 3 it gave 23 % more fps and 13 GB less RAM. The log says whether the driver offers it
+  (`card memory the CPU maps supported=true`). Without Resizable BAR the playtest run `cardwindows` keeps more of
+  it on the card by copies.
 - **A measured run:** keep the title's window focused (an unfocused window ran
   at 0.4 fps on another PC). `playtest.sh` measures each run over its last
   60 s: get to the same spot in control, keep hands off for 70 s (10 to settle,

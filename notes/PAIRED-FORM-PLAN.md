@@ -11,6 +11,12 @@ Steps 1-3 and 5 are done, and step 4 was not needed. Not yet run:
 - DXIL validation;
 - the real programs: the playtest run `ssrpaired`.
 
+**Session D (2026-11-30, `PLAYTEST-2026-11-30-5090.md`):** both programs took the paired form on the owner's PC
+(`wave Some(32)`, nothing refused), and in the game they showed both of the wave-wide form's artefacts again,
+with a mosaic of other textures on skin. Two different forms giving the same picture points away from the wave
+translation, to what the programs read: texels nothing writes while the title's ray tracing is off (the run
+`pairedmiss`). `VICTORY_PAIRED_FOR` stays unset by default.
+
 The plan as written before the code follows.
 
 ## The problem
