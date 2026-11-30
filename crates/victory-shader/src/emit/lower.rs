@@ -103,12 +103,58 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
 }
 
-/// `VICTORY_NAN_SCRUB=1` (off by default): see `Lower::scrub_nan`. Ported
+/// `VICTORY_NAN_SCRUB=1` (off by default; the launcher sets it): see `Lower::scrub_nan`. Ported
 /// from rorodev6's victory-nvidia-megafork.
 pub(crate) fn nan_scrub() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_SCRUB.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
 }
+
+/// `VICTORY_NAN_SCRUB_BITS=1` (off by default; acts with `VICTORY_NAN_SCRUB=1`): the 32 bits an
+/// image store writes where no float instruction of the program made them keep their bits but
+/// for the ones a GPU's arithmetic gives for "no number" and the infinities
+/// (`Lower::scrub_nan_bits`). Off, every image store is scrubbed as a float, as before: an
+/// integer whose bits read as NaN (a mask with every bit set, a small negative number) is
+/// stored as 0. Part of the shader cache key. From ProjectLeonida/mandy `60507626e`.
+fn nan_scrub_bits() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_SCRUB_BITS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB_BITS").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_NAN_SCRUB_INF=1` (off by default; acts with `VICTORY_NAN_SCRUB=1`): an infinity is held
+/// at the largest finite half-float of its sign, 65504, instead of made 0. The scrub works a
+/// channel at a time, so a 0 darkens the one channel that overflowed and leaves the others: an
+/// overflowing warm light comes out green or blue. NaN is 0 either way. Part of the shader
+/// cache key. From ProjectLeonida/mandy `9c31718bc`.
+fn nan_scrub_holds_infinity() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_SCRUB_INF.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB_INF").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`nan_scrub`], for its thread only.
+    pub(super) static TEST_NAN_SCRUB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`nan_scrub_bits`], for its thread only.
+    pub(super) static TEST_NAN_SCRUB_BITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`nan_scrub_holds_infinity`], for its thread only.
+    pub(super) static TEST_NAN_SCRUB_INF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bits of 65504.0, the largest finite 16-bit float.
+const HALF_MAX: u32 = 0x477F_E000;
 
 /// Whether the title dispatches the program by a count of threads whose last
 /// group may be partial: the structure builder's programs of one dimension.
@@ -5098,20 +5144,83 @@ impl<'a> Lower<'a> {
     }
 
     /// With `VICTORY_NAN_SCRUB=1`, `f` or 0 where it is NaN or an infinity. Used on the
-    /// colours pixel shaders write and on float image stores: one such value reaching the
-    /// title's bloom, blur or the upscaler spreads into black patches that stay in its
-    /// history (black blobs on NVIDIA). Not what the console does, so it is a switch.
+    /// colours pixel shaders write and on image stores of floats (16-bit ones, and 32-bit ones
+    /// a float instruction of the program made; other 32-bit data: `scrub_nan_bits`): one
+    /// such value reaching the title's bloom, blur or the upscaler spreads into black patches
+    /// that stay in its history (black blobs on NVIDIA). Not what the console does, so it is
+    /// a switch. With `VICTORY_NAN_SCRUB_INF=1` an infinity is held at 65504 with its sign.
     fn scrub_nan(&mut self, f: V) -> V {
         if !nan_scrub() {
             return f;
         }
-        // |f| >= inf, unordered: true for NaN too (an infinity alone whitened the picture).
         let c = self.cur;
         let a = self.unary(6, f);
         let inf = self.s.m.f32(0x7f80_0000);
-        let bad = self.s.m.cmp(c, pred::UGE, a, inf);
         let zero = self.s.m.f32(0);
-        self.s.m.select(c, bad, zero, f)
+        if !nan_scrub_holds_infinity() {
+            // |f| >= inf, unordered: true for NaN too (an infinity alone whitened the picture).
+            let bad = self.s.m.cmp(c, pred::UGE, a, inf);
+            return self.s.m.select(c, bad, zero, f);
+        }
+        // An infinity is the brightest a colour can be, and made 0 it was the darkest (mandy:
+        // the sun's disc came out black). It is held at the largest finite half-float of its
+        // sign instead: still the brightest, and nothing infinite reaches the bloom or the
+        // exposure. Only an infinity is changed, not every value past 65504: 32-bit float
+        // images come through here too, and a large finite number in one (a far distance) is
+        // data. (NaN is tested in integer arithmetic, as `clamp_hdr` tests it.)
+        let nan = self.is_nan_f32(f);
+        let infinite = self.s.m.cmp(c, pred::OEQ, a, inf);
+        let below = self.s.m.cmp(c, pred::OLT, f, zero);
+        let (top, bottom) = (self.s.m.f32(HALF_MAX), self.s.m.f32(HALF_MAX | 0x8000_0000));
+        let held = self.s.m.select(c, below, bottom, top);
+        let x = self.s.m.select(c, infinite, held, f);
+        self.s.m.select(c, nan, zero, x)
+    }
+
+    /// [`Self::scrub_nan`] of the 32 bits an image store writes where no float instruction
+    /// made them here (a copy, a join, a select, a load, integer code), with
+    /// `VICTORY_NAN_SCRUB_BITS=1`. They may be an integer's: the console converts by the view's
+    /// format, which the translation does not know, and the store passes the bits as they
+    /// are. All-ones and the other patterns with the exponent bits set are common integers (a
+    /// mask with every bit set, small negative numbers): made 0, a mask with every bit set
+    /// comes out empty. So only the bits a GPU's arithmetic gives for "no number" and for an
+    /// infinity are taken: 0x7FFFFFFF (NVIDIA: every NaN its float operations make or pass
+    /// on, as mandy measured), 0x7FC00000 of either sign (AMD, x86), and the two infinities
+    /// (held at 65504 with their sign with `VICTORY_NAN_SCRUB_INF=1`, as `scrub_nan` holds
+    /// them; 0 without). Without `VICTORY_NAN_SCRUB_BITS=1`: [`Self::scrub_nan`], as before.
+    /// From ProjectLeonida/mandy `60507626e` and `9c31718bc`.
+    // shortcut: an integer that is one of those five patterns is still made 0, and a NaN with
+    // other bits (negated last, or loaded and stored without arithmetic) is stored. Exact needs
+    // the view's format.
+    fn scrub_nan_bits(&mut self, f: V) -> V {
+        if !nan_scrub() {
+            return f;
+        }
+        if !nan_scrub_bits() {
+            return self.scrub_nan(f);
+        }
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let mag = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mag);
+        let (inf, quiet, ones) = (self.s.m.i32(0x7F80_0000), self.s.m.i32(0x7FC0_0000), self.s.m.i32(0x7FFF_FFFF));
+        let is_inf = self.s.m.cmp(c, pred::EQ, abs, inf);
+        let is_quiet = self.s.m.cmp(c, pred::EQ, abs, quiet);
+        let is_ones = self.s.m.cmp(c, pred::EQ, bits, ones);
+        let zero = self.s.m.f32(0);
+        if !nan_scrub_holds_infinity() {
+            let bad = self.s.m.bin(c, Bin::Or, is_inf, is_quiet);
+            let bad = self.s.m.bin(c, Bin::Or, bad, is_ones);
+            return self.s.m.select(c, bad, zero, f);
+        }
+        // An infinity is held at 65504 with its sign, as in `scrub_nan`.
+        let (sign, half) = (self.s.m.i32(0x8000_0000), self.s.m.i32(HALF_MAX));
+        let sign = self.s.m.bin(c, Bin::And, bits, sign);
+        let held = self.s.m.bin(c, Bin::Or, sign, half);
+        let held = self.as_float(held);
+        let nan = self.s.m.bin(c, Bin::Or, is_quiet, is_ones);
+        let x = self.s.m.select(c, is_inf, held, f);
+        self.s.m.select(c, nan, zero, x)
     }
 
     fn unary(&mut self, op: u32, f: V) -> V {
@@ -13559,15 +13668,18 @@ impl<'a> Lower<'a> {
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
                     let f32t = self.s.t.f32;
-                    self.s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    let f = self
+                        .s
+                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    // `VICTORY_NAN_SCRUB=1` (see `scrub_nan`): a 16-bit float.
+                    self.scrub_nan(f)
                 } else {
-                    self.float_of(v)?
+                    // `VICTORY_NAN_SCRUB=1`: a float the program computed, or 32 bits that may
+                    // be an integer's (`scrub_nan_bits`).
+                    let known = self.floats.contains_key(&v);
+                    let f = self.float_of(v)?;
+                    if known { self.scrub_nan(f) } else { self.scrub_nan_bits(f) }
                 });
-            }
-            // `VICTORY_NAN_SCRUB=1` (see `scrub_nan`).
-            for v in &mut vals {
-                *v = self.scrub_nan(*v);
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);

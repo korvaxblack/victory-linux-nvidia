@@ -556,6 +556,30 @@ class Playtest(unittest.TestCase):
         # The card's own time: its stamps (light), and every command timed (slow, so not timed itself).
         self.assertEqual(runs["cardspans"], ["VICTORY_CARD_SPANS=1"])
         self.assertEqual(runs["gputiming"], ["VICTORY_GPU_TIMING=1", "VICTORY_D3D12_DRED=1"])
+        # The picture runs for the coloured strips: the scrub off (the launcher's 1 turned off), its two
+        # corrected forms, and the reflections' miss program run; none by default.
+        self.assertEqual(defaults.get("VICTORY_NAN_SCRUB"), "1", "nanscrub0 is the launcher's value turned off")
+        self.assertEqual(runs["nanscrub0"], ["VICTORY_NAN_SCRUB=0"])
+        self.assertEqual(runs["scrubbits"], ["VICTORY_NAN_SCRUB_BITS=1"])
+        self.assertEqual(runs["scrubinf"], ["VICTORY_NAN_SCRUB_INF=1"])
+        self.assertEqual(runs["raymisskeep"], ["VICTORY_RAYMISS_KEEP=1"])
+        for name in ("nanscrub0", "scrubbits", "scrubinf", "raymisskeep"):
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+        # The bisect of the three refused reflection programs: each run gives one of them the wave-wide
+        # form again and keeps the translator's other twelve without it, as its default list has them.
+        with open(os.path.join(here, "..", "..", "crates", "victory-shader", "src", "emit", "lower.rs")) as f:
+            block = re.search(r"const WIDE_SKIP_DEFAULT: \[&str; (\d+)\] = \[(.*?)\];", f.read(), re.S)
+        listed = re.findall(r'"([0-9a-f]{16})"', block.group(2))
+        self.assertEqual(len(listed), int(block.group(1)))
+        for name, program in (("wide71883", "71883e40620a567a"), ("wide7168d", "7168dd781ca7efb9"),
+                              ("wide34992", "34992f2b65a789a5")):
+            self.assertIn(program, listed)
+            (switch,) = runs[name]
+            key, value = switch.split("=", 1)
+            self.assertEqual(key, "VICTORY_WAVE_WIDE_FALLBACK_SKIP")
+            self.assertEqual(value.split(","), [h for h in listed if h != program], name)
+            self.assertNotIn(name, defaults_listed)
         self.assertEqual(runs["samplemask0"], ["VICTORY_SAMPLE_MASK=0"])
         with tempfile.TemporaryDirectory() as d:
             env = clean_env()
@@ -655,6 +679,34 @@ class PlaySh(unittest.TestCase):
             with open(os.path.join(logs, "play-t.report.txt")) as f:
                 report = f.read()
         self.assertIn("victory run report", report)
+
+    def test_preload_runs_victory_preload_over_the_titles_folder(self):
+        # PRELOAD=1: `victory preload <the title's folder>` in place of the run, with the run's environment.
+        with tempfile.TemporaryDirectory() as d:
+            calls, _ = self.run_play(d, PRELOAD="1")
+        folder = "Z:" + os.path.realpath(d).replace("/", "\\")
+        self.assertTrue(calls[-1].startswith(f"wine {d}/victory.exe preload {folder} fsync="), calls[-1])
+        with tempfile.TemporaryDirectory() as d:
+            calls, _ = self.run_play(d)
+        self.assertIn(" run Z:", calls[-1])
+        self.assertNotIn(" preload ", calls[-1])
+
+    def test_the_driver_cache_and_wineopenxr_are_set_and_logged(self):
+        # The NVIDIA driver's disk cache, 10 GB and not trimmed; wineopenxr off (Wine 11 fails to make the
+        # device where it loads). A value the caller set wins, as for every default.
+        with tempfile.TemporaryDirectory() as d:
+            _, logs = self.run_play(d)
+            with open(os.path.join(logs, "play-t.log")) as f:
+                head = f.read()
+        self.assertIn("# __GL_SHADER_DISK_CACHE_SIZE=10000000000\n", head)
+        self.assertIn("# __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1\n", head)
+        overrides = re.search(r"^# WINEDLLOVERRIDES=(.*)$", head, re.M).group(1)
+        self.assertEqual(overrides.split(";")[-1], "wineopenxr=d")
+        self.assertIn("nvapi,nvapi64=n", overrides)
+        with tempfile.TemporaryDirectory() as d:
+            _, logs = self.run_play(d, __GL_SHADER_DISK_CACHE_SIZE="5")
+            with open(os.path.join(logs, "play-t.log")) as f:
+                self.assertIn("# __GL_SHADER_DISK_CACHE_SIZE=5\n", f.read())
 
     def test_the_log_names_the_exe_that_ran(self):
         # victory.exe here is empty: SHA-256 of no bytes.

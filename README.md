@@ -162,10 +162,13 @@ beside the D3D12 DLL set and run it through the Proton `wine`:
 
 ```bash
 WINEPREFIX=<prefix> WINEDEBUG=-all \
-WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3d11,d3d10core=n,b;d3dcompiler_47=n" \
+WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3d11,d3d10core=n,b;d3dcompiler_47=n;wineopenxr=d" \
 VKD3D_CONFIG=ignore_shared_fence,descriptor_heap VKD3D_FEATURE_LEVEL=12_2 \
     <proton>/files/bin/wine ./victory.exe run Z:<path to the title>.exe --console series-s --execute
 ```
+
+(`wineopenxr=d`: on GE-Proton11-15, where it loads, the device is not made; `scripts/linux/play.sh` sets
+all of this, and `PRELOAD=1 scripts/linux/play.sh` builds every pipeline once per build, so runs stop compiling them.)
 
 `--console series-s` asks the layer to present the Series S profile (device type
 0x60); `series-x` presents Series X (0x64). The profile changes memory budgets

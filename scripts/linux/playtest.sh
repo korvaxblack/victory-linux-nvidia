@@ -20,6 +20,10 @@
 #   cardspans how long the card itself works, by its own timestamps: whether play
 #             waits for the card or for the processor
 #   gputiming the card's time by command and by pipeline; slow, so not timed
+#   nanscrub0, scrubbits, scrubinf, raymisskeep: for the coloured strips in strong
+#             light (the picture, at a spot that shows them; notes/PLAYTEST-2026-11-30-5090.md)
+#   wide71883, wide7168d, wide34992: which of the three refused reflection programs the
+#             wave-wide form breaks (the picture, at glossy floors and windows)
 #   bigdirect only in a session of its own on a release build, baseline and all:
 #             VICTORY_EXE=<release victory.exe> scripts/linux/playtest.sh bigdirect
 #             (the diag build's allocator keeps no big blocks: there it is the
@@ -73,6 +77,13 @@ writetrack|VICTORY_GPU_ONLY=1 VICTORY_WINE_MAP=1 VICTORY_WRITE_TRACK=scan|no|wri
 writecheck|VICTORY_GPU_ONLY=1 VICTORY_WINE_MAP=1 VICTORY_WRITE_TRACK=scan VICTORY_UPCOPY_CHECK=1|no|the same, every copy sent up checked against title memory: the picture, and the up-copy check lines of the report; not timed (the check is slow)|-
 base2||no|the baseline again, last: what two runs with nothing changed differ by, which a difference has to beat
 cardspans|VICTORY_CARD_SPANS=1|no|how long the card itself works on our submissions, by its own timestamps (the report card stamps line): whether play waits for the card or for the processor; two timestamp lists around each submission, so a little slower
+nanscrub0|VICTORY_NAN_SCRUB=0|no|the NaN scrub off (the launcher sets 1): do the coloured strips in strong light go, or turn into black or white blotches? It is part of the shader key, so every shader is translated again and the first minutes are slow
+scrubbits|VICTORY_NAN_SCRUB_BITS=1|no|an image store keeps the bits of an integer (a mask with every bit set, a packed texel), only the NaN and infinities arithmetic makes are scrubbed (mandy 60507626e): the picture where the strips are; shaders translated again
+scrubinf|VICTORY_NAN_SCRUB_INF=1|no|an infinity held at 65504 with its sign, not made 0 a channel at a time (mandy 9c31718bc): does an overflowing warm light keep its colour instead of turning green or blue; shaders translated again
+raymisskeep|VICTORY_RAYMISS_KEEP=1|no|the reflections ray-miss program run (left out by default): coloured sparkles on glossy or backlit surfaces turning into white grain mean texels the left-out miss never writes
+wide71883|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,34992f2b65a789a5,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,7168dd781ca7efb9,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631|no|one of the three refused reflection programs, 71883e40 (the opaque temporal resolve), given the wave-wide form again (the other twelve of the launcher list stay without it): green floors or glitter in windows mean this one is what broke the reflections on 11-28; shaders translated again
+wide7168d|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,34992f2b65a789a5,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,71883e40620a567a,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631|no|one of the three refused reflection programs, 7168dd78, given the wave-wide form again (the other twelve of the launcher list stay without it): green floors or glitter in windows mean this one is what broke the reflections on 11-28; shaders translated again
+wide34992|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,7168dd781ca7efb9,71883e40620a567a,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631|no|one of the three refused reflection programs, 34992f2b, given the wave-wide form again (the other twelve of the launcher list stay without it): green floors or glitter in windows mean this one is what broke the reflections on 11-28; shaders translated again
 gputiming|VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1|no|each list of a submission run and timed on its own, every command noted: the card time by command and by pipeline in the report, the heaviest first; slow (the lists do not overlap, and every command is written out), so not timed|-
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
