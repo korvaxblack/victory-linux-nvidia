@@ -98,6 +98,10 @@ mod lds;
 #[cfg(test)]
 mod lds_loop_tests;
 mod lower;
+#[cfg(test)]
+mod paired_lower_tests;
+#[cfg(all(test, windows))]
+mod paired_tests;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -639,6 +643,12 @@ pub(crate) fn with_test_host_wave<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
 /// wave together ([`loops_wave`]) is tried once more without them, as before that step: the
 /// underwater picture's program (`926c46bab3b86bd6`) translated before it and no longer did, so
 /// its dispatch was dropped and diving showed a field of white flares (#539, #570).
+///
+/// A console wave64 compute program on a host of 32-lane waves that `VICTORY_PAIRED_FOR` names
+/// ([`lower::paired_named`]) is tried in the paired form first ([`paired`]): before every other
+/// form, the wave-wide last resort included, so a program its skip list holds gets it too. A
+/// translation of 32-lane waves is the one given; otherwise everything below runs as for any
+/// other program. A program no one names never comes near it.
 pub fn emit(
     c: &Container,
     native: &NativeProgram,
@@ -647,6 +657,19 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    if native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 && lower::paired_named() {
+        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        match paired(c, native, p, why) {
+            Ok((shader, Some(32))) => return Ok(shader),
+            Ok((_, wave)) => {
+                if why {
+                    eprintln!("WAVE64-PAIRED {}: wave {wave:?}, not taken: the other forms are tried", lower::program_name());
+                }
+            }
+            // (said by `paired` under `VICTORY_WAVE_WHY`)
+            Err(_) => {}
+        }
+    }
     let first = emit_once(c, native, p, st, io, res);
     if !matches!(first, Err(ShaderError::Unsupported { .. })) || !loops_wave(native) {
         return first;
@@ -1167,6 +1190,130 @@ fn widen(
     }
 }
 
+/// `p` (a console wave64 compute program on a host of 32-lane waves) in the paired form
+/// (`lower::with_paired_lanes`, `lower/paired.rs`): one host wave of 32 threads for each console
+/// wave of 64, each thread lowering two console lanes, with every per-lane branch taken by the
+/// whole wave ([`structure::structure_wide`]), so that both lanes of a thread always go the same
+/// way and every lane of the host wave is at every place. Its wave-wide values are the host
+/// wave's own, so nothing crosses between host waves through LDS (the wave-wide form's
+/// exchanges, [`widen`]), and a group barrier comes only before an LDS access, where the whole
+/// group is.
+///
+/// Refused for what the form does not take: a program of the structure builder (spilled; its
+/// dispatches are counted in threads), a group that does not fill its console waves, LDS
+/// operations other than dword reads, writes and order-free atomics without a returned value,
+/// LDS past the group's 32 KiB, and a group of several console waves whose host waves would
+/// have to meet at a barrier after they went their own ways (a barrier needs every wave of the
+/// group), or that nothing orders without the wait for the group (`VICTORY_GROUP_SYNC=0`).
+///
+/// Only for the programs `VICTORY_PAIRED_FOR` names ([`emit`]). From ProjectLeonida/mandy
+/// `8d300d783` and `584e8e945` (GPL-3.0; after TaynanGT/Vice-Tay 5e588e8, Geckomacabre and
+/// fxceless, ByFxbian's fxceless/victory-fork #1397, PiloteCode #854 and darkworldhm 840243e2,
+/// and edsuuu/VI-BR-PORT cf3394b for the naming).
+fn paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    why: bool,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let r = paired_form(c, native, p, why);
+    #[cfg(test)]
+    TEST_PAIRED.set(Some(match &r {
+        Ok((_, wave)) => Ok((*wave, TEST_GROUP_BARRIERS.get())),
+        Err(ShaderError::Unsupported { what, .. }) => Err(*what),
+        Err(_) => Err("another error"),
+    }));
+    r
+}
+
+/// [`paired`]'s work.
+fn paired_form(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    why: bool,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let name = lower::program_name();
+    let no = |what: &'static str| {
+        if why {
+            eprintln!("WAVE64-PAIRED {name} not tried: {what}");
+        }
+        Err(ShaderError::Unsupported { offset: 0, what })
+    };
+    if !(native.wave64 && lower::host_max_wave() == 32) {
+        return no("the paired form outside a console wave64 program on 32-lane host waves");
+    }
+    let crate::native::StageIo::Cs(cs) = native.io else {
+        return no("the paired form outside compute");
+    };
+    if crate::spill::is_spilled(native) {
+        return no("the paired form for a spilled program");
+    }
+    let threads = cs.threads.iter().product::<u32>();
+    if threads == 0 || threads > 1024 || !threads.is_multiple_of(64) {
+        return no("the paired form in a thread group that does not fill its console waves");
+    }
+    if p.blocks.first().is_some_and(|b| !b.preds.is_empty()) {
+        return no("the paired form with a loop back to the entry");
+    }
+    let lds = cs.lds_bytes();
+    if lds + 4 * u32::from(threads > 64) > 32 * 1024 {
+        return no("the paired form past the group's 32 KiB of shared memory");
+    }
+    let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+    let accesses_lds = insts().any(lower::accesses_lds);
+    let unsupported = |i: &ir::Inst| lower::accesses_lds(i) && !lower::supports_paired_lds(i.name());
+    if accesses_lds && (lds == 0 || insts().any(unsupported)) {
+        return no("an LDS operation the paired form does not take");
+    }
+    let waits = accesses_lds || insts().any(|i| i.name() == "s_barrier");
+    // (host waves of one group that went their own ways cannot meet again at a barrier; and
+    // without the wait for the group, `VICTORY_GROUP_SYNC=0`, nothing orders the lanes' LDS)
+    let several = threads > 64;
+    if several && p.blocks.len() > 1 && waits || group_sync() == 0 && (several || waits) {
+        return no("the paired form where host waves would have to meet");
+    }
+    // every per-lane branch the wave's; again while that leaves another branch per lane
+    let mut wide = std::collections::HashSet::new();
+    let st = loop {
+        let st = structure::structure_wide(p, &wide)?;
+        let lanes: Vec<usize> = (0..st.exits.len())
+            .filter(|b| !wide.contains(b))
+            .filter(|&b| {
+                matches!(st.exits[b], structure::LaneExit::Branch { when, .. }
+                    if !st.bools.support(when).iter().all(|a| matches!(a, structure::Atom::Uniform(_))))
+            })
+            .collect();
+        if lanes.is_empty() {
+            break st;
+        }
+        wide.extend(lanes);
+    };
+    let io = io::raise(p, native)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    lower::take_needs();
+    // (`emit_program_plain`: no loop branch is left for each host wave to take on its own)
+    let r = lower::with_paired_lanes(|| emit_program_plain(c, native, p, &st, &io, &res));
+    lower::take_needs();
+    if why {
+        match &r {
+            Ok((_, wave)) => eprintln!("WAVE64-PAIRED {name} {} branches taken wave-wide: wave {wave:?}", wide.len()),
+            Err(e) => eprintln!("WAVE64-PAIRED {name} refused: {e}"),
+        }
+    }
+    r
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the last [`paired`] on this thread did: the wave size and group barriers of what
+    /// it made, or why it refused the program (none: not asked since the test cleared it).
+    pub(super) static TEST_PAIRED: std::cell::Cell<Option<Result<(Option<u32>, u32), &'static str>>> =
+        const { std::cell::Cell::new(None) };
+    /// The group barriers of the last program lowered on this thread (`emit_program_plain`).
+    static TEST_GROUP_BARRIERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether a translation asks for wider waves than the host's: 64 lanes on a host of
 /// 32-lane waves, which [`emit_once`] refuses.
 fn too_wide(wave: Option<u32>) -> bool {
@@ -1346,6 +1493,8 @@ fn emit_program_plain(
         prims,
         mesh_stride,
     })?;
+    #[cfg(test)]
+    TEST_GROUP_BARRIERS.set(l.group_barriers);
     let counted = match early {
         EarlyDepth::NotAsked => None,
         EarlyDepth::Given => Some(0),
