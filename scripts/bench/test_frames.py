@@ -602,6 +602,17 @@ class Playtest(unittest.TestCase):
             self.assertEqual(key, "VICTORY_WAVE_WIDE_FALLBACK_SKIP")
             self.assertEqual(value.split(","), [h for h in listed if h != program], name)
             self.assertNotIn(name, defaults_listed)
+        # The two of them the wave-wide form breaks, in the paired form: named by the switch the
+        # translator reads, the skip list left as it is (the paired form comes before the wave-wide one).
+        (switch,) = runs["ssrpaired"]
+        key, value = switch.split("=", 1)
+        self.assertEqual(key, "VICTORY_PAIRED_FOR")
+        self.assertEqual(value.split(","), ["71883e40620a567a", "34992f2b65a789a5"])
+        self.assertTrue(all(h in listed for h in value.split(",")))
+        with open(os.path.join(here, "..", "..", "crates", "victory-shader", "src", "emit", "lower.rs")) as f:
+            self.assertIn('std::env::var("VICTORY_PAIRED_FOR")', f.read())
+        self.assertNotIn("ssrpaired", defaults_listed)
+        self.assertNotIn("ssrpaired", second_listed)
         self.assertEqual(runs["samplemask0"], ["VICTORY_SAMPLE_MASK=0"])
         with tempfile.TemporaryDirectory() as d:
             env = clean_env()

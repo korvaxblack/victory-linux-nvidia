@@ -1,7 +1,17 @@
 # Plan: the paired form for the reflections' refused programs (written before code, 2026-11-30)
 
-Status: a plan. It waits for two cheap checks on the owner's PC (below) and the owner's go-ahead: the port is about
-2,200 lines deep in the translator, and its GPU tests cannot run on CI.
+Status (2026-12-01): built, behind `VICTORY_PAIRED_FOR=<hash prefix>[,...]` (unset: every program translates as
+before, checked byte for byte against the base build over 572 lowerings). The two cheap checks are done:
+- `7168dd78` broke nothing in the wave-wide form and has it now.
+- The other two use only LDS operations the paired form takes.
+
+Steps 1-3 and 5 are done, and step 4 was not needed. Not yet run:
+- its GPU tests (no device here takes 32-lane waves; they run on one with
+  `cargo test -p victory-shader --lib paired_tests -- --test-threads=1`);
+- DXIL validation;
+- the real programs: the playtest run `ssrpaired`.
+
+The plan as written before the code follows.
 
 ## The problem
 Three compute programs of the reflections run on the console as 64-lane waves, in groups of 64 that share LDS:

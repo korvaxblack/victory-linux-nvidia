@@ -24,6 +24,9 @@
 #             light (the picture, at a spot that shows them; notes/PLAYTEST-2026-11-30-5090.md)
 #   wide71883, wide34992: the two refused reflection programs given the wave-wide
 #             form again (11-30: each breaks the picture; 7168dd78 did not, and has it now)
+#   ssrpaired the two reflection programs the wave-wide form breaks, in the paired form
+#             instead (notes/PAIRED-FORM-PLAN.md; the picture, at glossy floors, windows
+#             and faces)
 #   bigdirect only in a session of its own on a release build, baseline and all:
 #             VICTORY_EXE=<release victory.exe> scripts/linux/playtest.sh bigdirect
 #             (the diag build's allocator keeps no big blocks: there it is the
@@ -83,6 +86,7 @@ before|VICTORY_GPU_ONLY=0 VICTORY_WINE_MAP=0 VICTORY_WRITE_TRACK=off WINEFSYNC=0
 cardwindows|VICTORY_CARD_WINDOWS_MB=4096|no|up to 4 GB of the title memory its draws read (windows) kept on the card, not 1 GB: on a narrow link (an eGPU, 4 lanes) whether the card waits for the bus; the report card idle and fps
 windowsbar|VICTORY_WINDOWS_BAR_MB=6144|no|windows in card memory the processor writes through a resizable BAR (no copy of them in RAM): the same question by the other road, and less RAM; the log says whether the card offers it (card memory the CPU maps)
 native1440|VICTORY_NATIVE_1440P=1|no|the picture made at 2560x1440, not 3840x2160 (less than half the pixels): whether the card is held back by pixels; fps and card idle
+ssrpaired|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5|no|the two refused reflection programs translated in the paired form (one host thread runs two console lanes): reflections at glossy floors and windows, no glowing eyes, no strips on glass; shaders translated again
 gputiming|VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1|no|each list of a submission run and timed on its own, every command noted: the card time by command and by pipeline in the report, the heaviest first; slow (the lists do not overlap, and every command is written out), so not timed|-
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
