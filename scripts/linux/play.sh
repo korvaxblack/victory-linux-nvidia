@@ -47,6 +47,9 @@
 #   VICTORY_WINE_MAP, VICTORY_GPU_ONLY, VICTORY_WRITE_TRACK: on by default on Linux
 #                 (section 4 below) where the kernel allows enough mappings
 #                 (vm.max_map_count 262,144 or more); 0 (WRITE_TRACK: off) turns each off.
+#   VICTORY_WINDOWS_BAR_MB: 6144 by default on Linux (section 4): the title memory draws
+#                 read kept in card memory the processor writes through a resizable
+#                 BAR; 0 keeps it in the PC's memory, as before.
 #
 # Nothing here is title-specific: no paths, names or bytes of a game.
 set -euo pipefail
@@ -143,6 +146,14 @@ default __GL_SHADER_DISK_CACHE_SKIP_CLEANUP "1"
 #    - Writes to those pages noted by the host's kernel (VICTORY_WRITE_TRACK=scan):
 #      Wine's protection changes and faults down by three quarters there, 0 stale
 #      copies in the check; a kernel older than 6.7 is told and guarded as before.
+#    - The title memory draws read (windows) kept in card memory the processor writes
+#      through a resizable BAR (VICTORY_WINDOWS_BAR_MB=6144), with no copy of it in the
+#      PC's memory: +23 % fps, p95 -17 %, the RAM at its peak 29.6 GB, not 42.8, and the
+#      card's memory 25.1 GB, not 21.0, on the RTX 5090 PC, whose link to the card (4
+#      lanes at Gen 3) is its limit; the picture as before. The layer asks the driver
+#      first: without a resizable BAR, or where vkd3d-proton does not offer that memory,
+#      the log says "card memory the CPU maps supported=false" and windows stay in the
+#      PC's memory. Windows go there only while a fifth of the card's budget is free.
 #    VICTORY_WINE_MAP maps each block of title pages it shows, 50,000 and more in the
 #    world: where the kernel's limit on a process's mappings is lower than 262,144
 #    (some distributions keep 65,530), the three stay off and the run says how to
@@ -150,6 +161,7 @@ default __GL_SHADER_DISK_CACHE_SKIP_CLEANUP "1"
 default WINEFSYNC "1"
 default WINEESYNC "1"
 default WINENTSYNC "1"
+default VICTORY_WINDOWS_BAR_MB "6144"
 MAX_MAPS="$(cat "${MAX_MAP_COUNT_FILE:-/proc/sys/vm/max_map_count}" 2>/dev/null || true)"
 case "$MAX_MAPS" in ''|*[!0-9]*) MAX_MAPS=0 ;; esac
 NOTE=""

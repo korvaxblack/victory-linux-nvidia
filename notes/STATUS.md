@@ -39,6 +39,14 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swep
   - **These are Linux defaults now:** Wine's fast waits, and, where `vm.max_map_count` is 262,144 or more, the host's
     mmap, the render-target pool left to the card and the kernel noting writes. The run `before` turns them off.
   - **Reflections:** `7168dd78` has the wave-wide form. The other two wait for the paired form.
+- **Session D on the RTX 5090** (2026-11-30, build `15f27b2`, `PLAYTEST-2026-11-30-5090.md`):
+  - **The link is the limit, not pixels:** windows in card memory through the resizable BAR gave +23.3 % fps and
+    13 GB less RAM (29.6 GB at its peak, not 42.8); copies of more windows on the card +8.7 %; less than half the
+    pixels +3.9 %. So DLSS buys little there.
+  - **`play.sh` keeps windows in card memory through the BAR by default now** (`VICTORY_WINDOWS_BAR_MB=6144`), where
+    the driver offers it.
+  - **The paired form** translated both reflection programs, and the game showed the wave-wide form's artefacts again.
+    The lead is what they read: texels nothing writes while the title's ray tracing is off (run `pairedmiss`).
 - **The picture's two leads, read in code** (`PLAYTEST-2026-11-30-5090.md`):
   - **The coloured strips in strong light:** most likely the NaN scrub the launcher turns on. It zeroes an infinity
     a channel at a time, so an overflowed warm light turns green or blue. It also zeroes integers whose bits read as
