@@ -41,11 +41,12 @@
 #   __GL_SHADER_DISK_CACHE_SIZE, __GL_SHADER_DISK_CACHE_SKIP_CLEANUP: the NVIDIA
 #                 driver's disk cache, where pipelines with static samplers are kept
 #                 (the library leaves them out); 10 GB and no trimming by default.
-#   WINEFSYNC, WINEESYNC, WINENTSYNC: Wine's fast waits. Proton's own launcher
-#                 sets all three; this script runs wine itself and sets none,
-#                 until a run says (scripts/linux/playtest.sh, run fastsync).
-#                 Each run starts its own wineserver, so they can change between
-#                 runs.
+#   WINEFSYNC, WINEESYNC, WINENTSYNC: Wine's fast waits, on by default as Proton's
+#                 own launcher sets them (0 turns each off). Each run starts its own
+#                 wineserver, so they can change between runs.
+#   VICTORY_WINE_MAP, VICTORY_GPU_ONLY, VICTORY_WRITE_TRACK: on by default on Linux
+#                 (section 4 below) where the kernel allows enough mappings
+#                 (vm.max_map_count 262,144 or more); 0 (WRITE_TRACK: off) turns each off.
 #
 # Nothing here is title-specific: no paths, names or bytes of a game.
 set -euo pipefail
@@ -130,7 +131,38 @@ default DXVK_CONFIG "dxgi.hideNvidiaGpu = False"
 default __GL_SHADER_DISK_CACHE_SIZE "10000000000"
 default __GL_SHADER_DISK_CACHE_SKIP_CLEANUP "1"
 
-# 4. Benchmark logs (FRAMES=1), and Wine's names for the paths of both.
+# 4. The Wine-side switches the playtests chose (notes/PLAYTEST-2026-11-30-5090.md;
+#    the owner's rule: a switch that wins a run with the picture fine becomes the
+#    default, and the owner's choice of 2026-12-01 for the other two):
+#    - Wine's fast waits, as Proton's own launcher sets them for every game: a thread's
+#      wake-up 7 us, not 38 (an RTX 5090 PC); +5 % on an RTX 5060 Ti PC, whose
+#      processor is its limit.
+#    - The title's pages shown with the host's mmap, and the render-target pool left
+#      to the card (VICTORY_WINE_MAP=1 VICTORY_GPU_ONLY=1): +6.5 % fps, p95 -8 % on the
+#      RTX 5090 PC, the picture as before.
+#    - Writes to those pages noted by the host's kernel (VICTORY_WRITE_TRACK=scan):
+#      Wine's protection changes and faults down by three quarters there, 0 stale
+#      copies in the check; a kernel older than 6.7 is told and guarded as before.
+#    VICTORY_WINE_MAP maps each block of title pages it shows, 50,000 and more in the
+#    world: where the kernel's limit on a process's mappings is lower than 262,144
+#    (some distributions keep 65,530), the three stay off and the run says how to
+#    raise it. (MAX_MAP_COUNT_FILE: where the limit is read, for the tests.)
+default WINEFSYNC "1"
+default WINEESYNC "1"
+default WINENTSYNC "1"
+MAX_MAPS="$(cat "${MAX_MAP_COUNT_FILE:-/proc/sys/vm/max_map_count}" 2>/dev/null || true)"
+case "$MAX_MAPS" in ''|*[!0-9]*) MAX_MAPS=0 ;; esac
+NOTE=""
+if [ "$MAX_MAPS" -ge 262144 ]; then
+    default VICTORY_WINE_MAP "1"
+    default VICTORY_GPU_ONLY "1"
+    default VICTORY_WRITE_TRACK "scan"
+elif [ -z "${VICTORY_WINE_MAP+x}" ]; then
+    NOTE="vm.max_map_count is $MAX_MAPS: VICTORY_WINE_MAP, VICTORY_GPU_ONLY and VICTORY_WRITE_TRACK stay off (they need 262144 or more); sudo sysctl -w vm.max_map_count=1048576 turns them on"
+    echo "note     $NOTE" >&2
+fi
+
+# 5. Benchmark logs (FRAMES=1), and Wine's names for the paths of both.
 if [ "${FRAMES:-0}" = 1 ]; then
     default VICTORY_FRAMETIME "$LOG_DIR/play-$STAMP.frametime.csv"
     default VICTORY_FRAMELOG "$LOG_DIR/play-$STAMP.framelog.csv"
@@ -173,7 +205,7 @@ if [ -n "${DLL_DIR:-}" ]; then
     done
 fi
 
-# 5. A wineserver of its own. One still up for this prefix keeps the waits it
+# 6. A wineserver of its own. One still up for this prefix keeps the waits it
 #    was started with (WINEFSYNC, WINEESYNC), and Wine ends a process that asks
 #    for other ones ("Server is running with WINEFSYNC but this process is not,
 #    ... restart wineserver"). The run before may have had others, and the
@@ -198,6 +230,7 @@ exe_named() {
 {
     echo "# $(date -Is) victory-linux play.sh, $(git -C "$REPO_DIR" log -1 --format='%h %s' 2>/dev/null || echo 'no git')"
     echo "# exe sha256 $(exe_named "$VICTORY_EXE")"
+    if [ -n "$NOTE" ]; then echo "# note: $NOTE"; fi
     echo "# proton $PROTON ($PROTON_VERSION), prefix $WINEPREFIX, console $CONSOLE"
     env | grep -E '^(VICTORY_|VKD3D_|DXVK_|WINE|__GL_)' | sort | sed 's/^/# /'
 } > "$LOG"

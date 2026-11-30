@@ -29,6 +29,16 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swep
     picture.
   - **Next:** `gpuonly`, `winemap`, then `writetrack`: the kernel noting writes in place of the guards, whose
     protections and faults cost about 40 ms a frame across threads there.
+- **The second session on the RTX 5090** (2026-11-30, 31 runs, `PLAYTEST-2026-11-30-5090.md`):
+  - **The card is the limit there at 4K:** it works 51 of a 55 ms frame.
+  - **That PC's card is an eGPU on 4 PCIe lanes at Gen 3** (Resizable BAR on), and draws read up to 2.5 GB of title
+    memory across the link (the card keeps 1 GB of windows by default). The link is the likely cause, and the runs
+    `cardwindows`, `windowsbar` and `native1440` tell it from pixels.
+  - **`winemap` won** (+6.5 %). Write tracking and fast waits cut their costs by 75 % and 80 %, with no fps change on a
+    card-bound PC.
+  - **These are Linux defaults now:** Wine's fast waits, and, where `vm.max_map_count` is 262,144 or more, the host's
+    mmap, the render-target pool left to the card and the kernel noting writes. The run `before` turns them off.
+  - **Reflections:** `7168dd78` has the wave-wide form. The other two wait for the paired form.
 - **The picture's two leads, read in code** (`PLAYTEST-2026-11-30-5090.md`):
   - **The coloured strips in strong light:** most likely the NaN scrub the launcher turns on. It zeroes an infinity
     a channel at a time, so an overflowed warm light turns green or blue. It also zeroes integers whose bits read as
