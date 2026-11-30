@@ -83,6 +83,17 @@ Wayland, NVIDIA 620.73.04, kernel 7.3.6):
 - **`scripts/linux/wine-tests.sh`** copies vkd3d's DLLs from the Proton tree
   into its own prefix: without them, every test program failed to start on
   GE-Proton11-15.
+- **`vm.max_map_count`:** `play.sh` turns on the host's mmap of title pages (`VICTORY_WINE_MAP`) and the switches
+  that build on it only where the kernel allows 262,144 mappings or more. It makes 50,000 and more of them in the
+  world. Some distributions keep 65,530, and the run then says so:
+
+  ```sh
+  sudo sysctl -w vm.max_map_count=1048576
+  ```
+- **An eGPU or a narrow slot:** this layer reads title memory across the PCIe link every frame, where PC games keep
+  theirs on the card, so the link's width shows in fps. `nvidia-smi -q` shows the link (`Link Width`, current against
+  max) and Resizable BAR (`BAR1 Memory Usage`, the card's whole memory when it is on). The playtest runs
+  `cardwindows` and `windowsbar` keep more of it on the card.
 - **A measured run:** keep the title's window focused (an unfocused window ran
   at 0.4 fps on another PC). `playtest.sh` measures each run over its last
   60 s: get to the same spot in control, keep hands off for 70 s (10 to settle,
