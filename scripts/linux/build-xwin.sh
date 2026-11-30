@@ -69,6 +69,8 @@ for tool in cargo cargo-xwin lld-link llvm-lib clang-cl; do
         echo "ERROR: Required tool '${tool}' not found in PATH." >&2
         echo "Install prerequisites:" >&2
         echo "  your distribution's lld, llvm, clang and rustup packages" >&2
+        echo "  Debian and Ubuntu keep lld-link, llvm-lib and clang-cl in /usr/lib/llvm-<version>/bin, which is not in PATH:" >&2
+        echo "    PATH=\"/usr/lib/llvm-18/bin:\$PATH\" $0 ... (18: the version installed)" >&2
         echo "  rustup-init -y && source ~/.cargo/env" >&2
         echo "  cargo install --locked cargo-xwin" >&2
         echo "  no clang-cl? it is clang in another mode: ln -s \"\$(command -v clang)\" ~/.local/bin/clang-cl" >&2

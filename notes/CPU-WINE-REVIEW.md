@@ -13,8 +13,9 @@
   left the frame unchanged (RDNA4 `8ca47229`).
 - **P10 is demoted.** avatarmanz measured the ranges read as 99% of the copies' spans (`c83e54c`).
 - **P8 ranks below `STORE_BESIDE` and P9.**
-- **§1.2's "cost follows the megabytes asked" is open.** The new switch `VICTORY_ASK_GAP_KB` and the runs `askgap512`
-  and `askgap2048` settle it.
+- **§1.2's "cost follows the megabytes asked" is settled for this tree: the default stays.** The collaborator measured
+  `VICTORY_ASK_GAP_KB` at 512 KiB (more calls: 0.2-0.7 fps) and 32 MiB (more megabytes: a far worse tail) against
+  8 MiB, and both lose (`PLAYTEST-2026-11-30-5090.md`).
 - **§3.2's rows:** `copybeside` is not added (foxhound measured it slower). `softall` may break the title's saves
   (ReVIctory `cdc8ba5f`): check that saving works before trusting it.
 - **The other rows are the playtest's second session** (`playtest.sh --second`).

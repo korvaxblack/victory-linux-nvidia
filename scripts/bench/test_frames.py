@@ -393,6 +393,7 @@ log="$logs/play-$PLAY_STAMP.log"
 } > "$log"
 ms=100
 [ -n "${VICTORY_MESH_LINK:-}" ] && ms=80
+[ -n "${VICTORY_WRITE_TRACK:-}" ] && ms=50
 {
     echo "frame,at_us,frame_us"
     at=0
@@ -436,9 +437,42 @@ class Playtest(unittest.TestCase):
         self.assertNotIn("VICTORY_MESH_LINK", refusing)
         # A run that ended badly is said so, and the session goes on.
         self.assertIn("refusing (VICTORY_PIPELINE_PIECES=1 VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED=1), exit 3", text)
-        # Each run against the baseline: 100 ms a frame there, 80 with the mesh link.
-        self.assertIn("frame times against the baseline", mesh)
+        # Each run against the baseline, over the last 60 s of each: 100 ms a frame there, 80 with the mesh link.
+        self.assertIn("frame times against base (frames.py compare, the last 60 s of each, ending 2 s before its end)", mesh)
         self.assertIn("-20.0%", mesh)
+
+    def test_a_run_is_compared_with_the_run_its_row_names(self):
+        # writetrack against winemap (the one switch between them), writecheck not timed, base2 against the
+        # baseline; writetrack without a winemap before it says so.
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        script = os.path.join(here, "..", "linux", "playtest.sh")
+
+        def session(*runs):
+            with tempfile.TemporaryDirectory() as d:
+                fake = write(d, "play.sh", FAKE_PLAY)
+                os.chmod(fake, 0o755)
+                env = clean_env()
+                env.update(PLAY_SH=fake, VL_HOME=d, FRAMES_PY=os.path.join(here, "frames.py"))
+                done = subprocess.run(["bash", script, *runs], env=env, stdin=subprocess.DEVNULL,
+                                      capture_output=True, text=True, timeout=120)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                out = [f for f in os.listdir(os.path.join(d, "logs")) if f.startswith("playtest-") and f.endswith(".txt")]
+                with open(os.path.join(d, "logs", out[0])) as f:
+                    return {s.split(" ", 1)[0]: s for s in f.read().split("\n== ")[1:]}
+
+        runs = session("winemap", "writetrack", "writecheck", "base2")
+        self.assertEqual(list(runs), ["base", "winemap", "writetrack", "writecheck", "base2"])
+        self.assertIn("frame times against base ", runs["winemap"])
+        # 100 ms a frame with winemap, 50 with the kernel's tracking too.
+        self.assertIn("frame times against winemap ", runs["writetrack"])
+        self.assertIn("-50.0%", runs["writetrack"])
+        self.assertIn("VICTORY_UPCOPY_CHECK=1", runs["writecheck"])
+        self.assertIn("frame times: not compared (this run is not timed)", runs["writecheck"])
+        self.assertNotIn("frames.py compare", runs["writecheck"])
+        self.assertIn("frame times against base ", runs["base2"])
+        alone = session("writetrack")
+        self.assertIn("frame times: not compared (no winemap run before it in this session)", alone["writetrack"])
 
     def test_a_switch_set_already_stops_the_session(self):
         import subprocess
@@ -506,11 +540,18 @@ class Playtest(unittest.TestCase):
         # rtresolve builds ~1,000 more pipelines on its first run: last of the default list.
         self.assertEqual(defaults_listed[-1], "rtresolve")
         # The second session: switches that exist, one run each, none in the default list.
+        # (askgap512 and askgap2048 are out: the join gap was measured at 512 KiB and 32 MiB, and both lose.)
         self.assertEqual(second_listed, ["filltitle", "placedfills", "placedreads", "storebeside", "relay0", "askfirst",
-                                         "askgap512", "askgap2048", "tabledlevels", "samplemask0"])
+                                         "tabledlevels", "samplemask0"])
         self.assertEqual(runs["relay0"], ["VICTORY_RELAY_COPY=0"])
         self.assertEqual(defaults.get("VICTORY_RELAY_COPY"), "1", "relay0 is the launcher's value turned off")
-        self.assertEqual(runs["askgap512"], ["VICTORY_ASK_GAP_KB=512"])
+        self.assertNotIn("askgap512", runs)
+        # The kernel's write tracking: after winemap (its switches and one more), never by default.
+        self.assertEqual(runs["writetrack"], runs["winemap"] + ["VICTORY_WRITE_TRACK=scan"])
+        self.assertEqual(runs["writecheck"], runs["writetrack"] + ["VICTORY_UPCOPY_CHECK=1"])
+        self.assertEqual(runs["base2"], [])
+        for name in ("writetrack", "writecheck", "base2", "gpuonly", "winemap"):
+            self.assertNotIn(name, defaults_listed)
         self.assertEqual(runs["samplemask0"], ["VICTORY_SAMPLE_MASK=0"])
         with tempfile.TemporaryDirectory() as d:
             env = clean_env()
@@ -547,21 +588,23 @@ class Playtest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         names = [s.split(": ", 1)[1].split(":", 1)[0] for s in done.stdout.split("\n== run ")[1:]]
         self.assertEqual(names, ["base", "filltitle", "placedfills", "placedreads", "storebeside", "relay0", "askfirst",
-                                 "askgap512", "askgap2048", "tabledlevels", "samplemask0"])
+                                 "tabledlevels", "samplemask0"])
         # A run named beside --second goes first, then the second session's.
         names = [s.split(": ", 1)[1].split(":", 1)[0] for s in named.stdout.split("\n== run ")[1:]]
         self.assertEqual(names[:3], ["base", "batch1", "filltitle"])
-        self.assertEqual(len(names), 12)
+        self.assertEqual(len(names), 10)
 
 
 FAKE_TOOL = r"""#!/usr/bin/env bash
 # A Proton tool as the test needs it: says how it was called, and with which of Wine's waits.
 echo "$(basename "$0") $* fsync=${WINEFSYNC:-} esync=${WINEESYNC:-} ntsync=${WINENTSYNC:-}" >> "$CALLS"
+# The run's end, when the test asks for one that ends badly.
+exit "${EXIT:-0}"
 """
 
 
 class PlaySh(unittest.TestCase):
-    def run_play(self, d, **extra):
+    def run_play(self, d, expect=0, **extra):
         import subprocess
         here = os.path.dirname(os.path.abspath(__file__))
         proton = os.path.join(d, "proton")
@@ -579,7 +622,7 @@ class PlaySh(unittest.TestCase):
                    NET="1", CALLS=calls, PLAY_STAMP="t", **extra)
         done = subprocess.run(["bash", os.path.join(here, "..", "linux", "play.sh")], env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.returncode, expect, done.stderr)
         with open(calls) as f:
             return f.read().splitlines(), os.path.join(d, "vl", "logs")
 
@@ -599,6 +642,27 @@ class PlaySh(unittest.TestCase):
                 report = f.read()
         self.assertTrue(calls[-1].endswith("fsync=1 esync=1 ntsync=1"), calls[-1])
         self.assertIn("wine wait settings: WINEESYNC=1 WINEFSYNC=1 WINENTSYNC=1", report)
+
+    def test_a_run_that_ends_badly_still_has_its_report_and_status(self):
+        # set -o pipefail ended the script at the run's pipe before the report was written; now the
+        # report is there and the script ends with the run's status.
+        with tempfile.TemporaryDirectory() as d:
+            _, logs = self.run_play(d, expect=3, EXIT="3")
+            with open(os.path.join(logs, "play-t.report.txt")) as f:
+                report = f.read()
+        self.assertIn("victory run report", report)
+
+    def test_the_log_names_the_exe_that_ran(self):
+        # victory.exe here is empty: SHA-256 of no bytes.
+        empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        with tempfile.TemporaryDirectory() as d:
+            _, logs = self.run_play(d)
+            with open(os.path.join(logs, "play-t.log")) as f:
+                head = f.read()
+            with open(os.path.join(logs, "play-t.report.txt")) as f:
+                report = f.read()
+        self.assertIn(f"# exe sha256 {empty} (0 bytes)\n", head)
+        self.assertIn(f"exe: sha256 {empty} (0 bytes)\n", report)
 
 
 FAKE_BUILD_TOOL = r"""#!/usr/bin/env bash
@@ -712,30 +776,40 @@ class WineTests(unittest.TestCase):
         import subprocess
         here = os.path.dirname(os.path.abspath(__file__))
         bin_dir = os.path.join(d, "bin")
-        os.makedirs(bin_dir)
+        os.makedirs(bin_dir, exist_ok=True)
         # A stand-in for unshare: says it was asked, then runs what follows its flags.
         os.chmod(write(bin_dir, "unshare", '#!/bin/sh\necho "unshare $1" >> "$CALLS"\nshift\nexec "$@"\n'), 0o755)
         proton = os.path.join(d, "proton")
-        os.makedirs(os.path.join(proton, "files", "bin"))
-        os.chmod(write(os.path.join(proton, "files", "bin"), "wine", '#!/bin/sh\necho "wine $(basename "$1")" >> "$CALLS"\n'), 0o755)
+        os.makedirs(os.path.join(proton, "files", "bin"), exist_ok=True)
+        # Wine as the test needs it: says what it ran; wineboot makes the prefix's system32 and registry.
+        os.chmod(write(os.path.join(proton, "files", "bin"), "wine",
+                       '#!/bin/sh\necho "wine $(basename "$1")" >> "$CALLS"\n'
+                       'if [ "$1" = wineboot ]; then mkdir -p "$WINEPREFIX/drive_c/windows/system32" && touch "$WINEPREFIX/system.reg"; fi\n'),
+                 0o755)
         tests = os.path.join(d, "tests")
-        os.makedirs(tests)
+        os.makedirs(tests, exist_ok=True)
         write(tests, "victory_hle-0123.exe", "")
         write(tests, "victory_gpu-4567.exe", "")
         calls = os.path.join(d, "calls.txt")
+        if os.path.exists(calls):
+            os.remove(calls)
         env = clean_env()
         env.update(PATH=bin_dir + os.pathsep + env.get("PATH", ""), PROTON=proton, VL_HOME=os.path.join(d, "vl"),
                    CALLS=calls, **extra)
         done = subprocess.run(["bash", os.path.join(here, "..", "linux", "wine-tests.sh"), tests], env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.last_output = done.stdout
         with open(calls) as f:
             return f.read().splitlines()
 
     def test_the_test_programs_run_with_no_network(self):
-        # Each of the three passes runs three test programs, each inside unshare -rn.
+        # The prefix is made first (wineboot), then each of the three passes runs three test programs, each
+        # inside unshare -rn, as the making was.
         with tempfile.TemporaryDirectory() as d:
             calls = self.run_tests(d)
+        self.assertEqual(calls[:2], ["unshare -rn", "wine wineboot"])
+        calls = calls[2:]
         self.assertEqual(len(calls), 18, calls)
         self.assertEqual(calls[0::2], ["unshare -rn"] * 9)
         self.assertTrue(all(c.startswith("wine victory_") for c in calls[1::2]), calls)
@@ -743,8 +817,33 @@ class WineTests(unittest.TestCase):
     def test_net_1_runs_them_with_it(self):
         with tempfile.TemporaryDirectory() as d:
             calls = self.run_tests(d, NET="1")
-        self.assertEqual(len(calls), 9, calls)
+        self.assertEqual(calls[0], "wine wineboot")
+        self.assertEqual(len(calls), 10, calls)
         self.assertFalse(any(c.startswith("unshare") for c in calls), calls)
+
+    def test_protons_vkd3d_dlls_are_copied_into_the_prefix(self):
+        # GE-Proton11-15 keeps them in files/lib/vkd3d/<arch>-windows; Proton's own prefixes have them in
+        # system32 from its default prefix, and the tests' prefix needs them as well. The 64-bit ones only.
+        with tempfile.TemporaryDirectory() as d:
+            names = ("libvkd3d-1.dll", "libvkd3d-shader-1.dll", "libvkd3d-utils-1.dll")
+            for arch in ("x86_64-windows", "i386-windows"):
+                folder = os.path.join(d, "proton", "files", "lib", "vkd3d", arch)
+                os.makedirs(folder)
+                for name in names:
+                    write(folder, name, f"{arch} {name}")
+            calls = self.run_tests(d)
+            system32 = os.path.join(d, "vl", "prefix-tests", "drive_c", "windows", "system32")
+            for name in names:
+                with open(os.path.join(system32, name)) as f:
+                    self.assertEqual(f.read(), f"x86_64-windows {name}")
+            self.assertIn("vkd3d's DLLs from the Proton tree in system32: libvkd3d-1.dll libvkd3d-shader-1.dll "
+                          "libvkd3d-utils-1.dll", self.last_output)
+            self.assertIn("wine wineboot", calls)
+            # Made once: the next run copies the DLLs again, and makes no prefix.
+            os.remove(os.path.join(system32, "libvkd3d-1.dll"))
+            calls = self.run_tests(d)
+            self.assertNotIn("wine wineboot", calls)
+            self.assertTrue(os.path.exists(os.path.join(system32, "libvkd3d-1.dll")))
 
 
 

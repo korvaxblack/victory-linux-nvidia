@@ -14,7 +14,8 @@
 # checkout's cross-built test binaries:
 #   XWIN_ACCEPT_LICENSE=1 cargo xwin test --no-run -p victory-hle -p victory-gpu \
 #     --target x86_64-pc-windows-msvc
-# A prefix of its own is made under $VL_HOME (default ~/.local/share/victory-linux).
+# A prefix of its own is made under $VL_HOME (default ~/.local/share/victory-linux),
+# with vkd3d's DLLs copied in from the Proton tree, as Proton's own prefixes have them.
 # The test programs run with no network (unshare -rn: loopback only), as play.sh
 # runs the title; NET=1 runs them with it.
 # Nothing here is title-specific, and no game file is used.
@@ -56,6 +57,29 @@ run() {
     echo "=== $label"
     if offline "$@"; then echo "--- $label: passed"; else echo "--- $label: FAILED"; status=1; fi
 }
+# The prefix. Proton's launcher makes its prefixes from its default one
+# (files/share/default_pfx), whose system32 has vkd3d's own DLLs; one made by its
+# wine alone has none, and Wine's d3d12, dxgi and d3dcompiler_47 load them: on
+# GE-Proton11-15 every test program then fails to start. So the prefix is made once
+# (with no prompt for Mono or Gecko), and vkd3d's 64-bit DLLs are copied in from the
+# Proton tree each time (the prefix is the same whichever Proton is named).
+if [ ! -f "$WINEPREFIX/system.reg" ]; then
+    echo "=== making the test prefix"
+    WINEDLLOVERRIDES="mscoree,mshtml=" offline "$WINE" wineboot -i >/dev/null 2>&1 \
+        || echo "(wineboot ended badly: the tests below say whether the prefix works)"
+    if [ -x "$PROTON/files/bin/wineserver" ]; then "$PROTON/files/bin/wineserver" -w >/dev/null 2>&1 || true; fi
+fi
+VKD3D_DLLS="$PROTON/files/lib/vkd3d/x86_64-windows"
+if [ -d "$VKD3D_DLLS" ] && [ -d "$WINEPREFIX/drive_c/windows/system32" ]; then
+    copied=""
+    for dll in "$VKD3D_DLLS"/libvkd3d*.dll; do
+        [ -f "$dll" ] || continue
+        cp -f "$dll" "$WINEPREFIX/drive_c/windows/system32/"
+        copied="$copied $(basename "$dll")"
+    done
+    echo "=== the prefix: vkd3d's DLLs from the Proton tree in system32:${copied:- none there}"
+fi
+
 # What VICTORY_WRITE_TRACK=scan needs of the host, for the plan's open questions
 # (notes/WRITE-TRACKING-PLAN.md, section 7). The tests of the third pass decide;
 # these lines say why, if they fail.

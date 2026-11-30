@@ -22,7 +22,9 @@
 #   NET=1         allow network access (default: none, loopback only, via
 #                 `unshare -rn`; the title's crash reporter sends data out)
 #   After the run, the log's report is written beside it (play-<stamp>.report.txt,
-#   scripts/bench/frames.py report): what to send back, without paths.
+#   scripts/bench/frames.py report): what to send back, without paths. It is
+#   written for a run that ends badly too, and the script exits with the run's
+#   status. The log's head names the victory.exe that ran by its SHA-256.
 #   FRAMES=1      benchmark logs beside the run's log: VICTORY_FRAMETIME (a line
 #                 a present) and VICTORY_FRAMELOG (a line a second, with Wine's
 #                 memory calls, the calls on events and semaphores, the heap's
@@ -170,18 +172,28 @@ mkdir -p "$LOG_DIR" "$VKD3D_SHADER_CACHE_PATH"
 LOG="$LOG_DIR/play-$STAMP.log"
 echo "log      $LOG"
 echo "network  $NETWORK"
+# The bytes that run: the checkout above need not be what built them (a CI artifact).
+exe_named() {
+    local digest
+    digest="$(sha256sum "$1" 2>/dev/null | cut -d' ' -f1)"
+    [ -n "$digest" ] || { echo "unknown (no sha256sum)"; return; }
+    echo "$digest ($(wc -c < "$1" | tr -d ' ') bytes)"
+}
 {
     echo "# $(date -Is) victory-linux play.sh, $(git -C "$REPO_DIR" log -1 --format='%h %s' 2>/dev/null || echo 'no git')"
+    echo "# exe sha256 $(exe_named "$VICTORY_EXE")"
     echo "# proton $PROTON ($PROTON_VERSION), prefix $WINEPREFIX, console $CONSOLE"
     env | grep -E '^(VICTORY_|VKD3D_|DXVK_|WINE)' | sort | sed 's/^/# /'
 } > "$LOG"
 cd "$(dirname "$VICTORY_EXE")"
+# The run's status, kept for the end: a run that fails or is killed ends the pipe
+# with it, which set -e would turn into the script's end before the report.
+status=0
 if [ "${NET:-0}" = 1 ]; then
-    "${CMD[@]}" 2>&1 | tee -a "$LOG"
+    "${CMD[@]}" 2>&1 | tee -a "$LOG" || status="${PIPESTATUS[0]}"
 else
-    unshare -rn sh -c 'ip link set lo up 2>/dev/null; exec "$@"' sh "${CMD[@]}" 2>&1 | tee -a "$LOG"
+    unshare -rn sh -c 'ip link set lo up 2>/dev/null; exec "$@"' sh "${CMD[@]}" 2>&1 | tee -a "$LOG" || status="${PIPESTATUS[0]}"
 fi
-status="${PIPESTATUS[0]}"
 # What to send back: the run's report, without paths (scripts/bench/frames.py report).
 if command -v python3 >/dev/null 2>&1; then
     REPORT="${LOG%.log}.report.txt"
