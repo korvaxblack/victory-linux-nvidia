@@ -1,5 +1,6 @@
 """Tests of frames.py: python3 -m unittest discover -s scripts/bench"""
 
+import contextlib
 import io
 import math
 import os
@@ -262,18 +263,27 @@ class Report(unittest.TestCase):
             values.update(at_s=at, frames=n_frames, frame_ms=150, flights_wait_ms=20, gpu_wait_ms=5,
                           protect_n=protect_n, protect_ms=protect_ms, faults_n=10, faults_ms=1.5)
             return ",".join(str(values[c]) for c in cols)
-        # Before 10 s it does not count; after it, two windows of 6 and 2 frames: weighted by frames.
-        csv_text = "\n".join([",".join(cols), row(5, 6, 9999, 9999), row(11, 6, 100, 4.0), row(12, 2, 300, 8.0)]) + "\n"
+        # The run's last minute counts, and not the 2 s of quitting after it, nor what came long before: in it,
+        # two windows of 6 and 2 frames, weighted by frames.
+        csv_text = "\n".join([",".join(cols), row(1, 6, 9999, 9999), row(70, 6, 100, 4.0), row(71, 2, 300, 8.0),
+                              row(72, 1, 9999, 9999), row(73, 1, 9999, 9999)]) + "\n"
         write(self.dir.name, "play.framelog.csv", csv_text)
         text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
-        self.assertIn("Wine calls per frame (2 s after 10 s): protect 150 (5.0 ms, 33 us each); faults 10 (1.5 ms, "
+        self.assertIn("Wine calls per frame (last 2 s, ending 2 s before the end): protect 150 (5.0 ms, 33 us each); faults 10 (1.5 ms, "
                       "150 us each); watch 0 (0.0 ms)", text)
-        self.assertIn("ms per frame (2 s after 10 s): frame 150.0, flights_wait 20.0, gpu_wait 5.0", text)
+        self.assertIn("ms per frame (last 2 s, ending 2 s before the end): frame 150.0, flights_wait 20.0, gpu_wait 5.0", text)
+        # The span the report had before (60 s after 10 s) is still there to ask for: 70 s in, it ends.
+        before = frames.per_frame(os.path.join(self.dir.name, "play.log"), last=None)
+        self.assertIn("Wine calls per frame (1 s after 10 s): protect 100 (4.0 ms", before[0])
         # Counting off: the columns are there, all zero.
-        write(self.dir.name, "play.framelog.csv", "at_s,frames,protect_n,protect_ms,frame_ms\n11,5,0,0,90\n")
+        write(self.dir.name, "play.framelog.csv", "at_s,frames,protect_n,protect_ms,frame_ms\n11,5,0,0,90\n12,1,0,0,9\n13,1,0,0,9\n")
         text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
-        self.assertIn("Wine calls per frame (1 s after 10 s): not counted (VICTORY_WINE_COUNT=1", text)
-        self.assertIn("ms per frame (1 s after 10 s): frame 90.0", text)
+        self.assertIn("Wine calls per frame (last 1 s, ending 2 s before the end): not counted (VICTORY_WINE_COUNT=1", text)
+        self.assertIn("ms per frame (last 1 s, ending 2 s before the end): frame 90.0", text)
+        # A run shorter than the span it ends with: what there is, said so.
+        write(self.dir.name, "play.framelog.csv", "at_s,frames,protect_n,protect_ms,frame_ms\n1,5,0,0,90\n")
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertIn("per frame: no framelog lines in the last 60 s ending 2 s before the end", text)
 
     def test_what_is_counted_beside_wines_calls_is_reported(self):
         cols = ["at_s", "frames", "frame_ms", "copy_mb", "protect_n", "protect_ms"]
@@ -288,43 +298,47 @@ class Report(unittest.TestCase):
         steady = dict(sync_reset_n=12, sync_reset_ms=0.036, sync_wait_n=800, heap_alloc_n=52000, heap_free_n=51900,
                       guards_wait_n=450, guards_wait_ms=58, journal_read_wait_n=3, journal_read_wait_ms=0.1,
                       journal_note_wait_n=1, journal_note_wait_ms=0.05, copy_mb=94)
-        # Before 10 s it does not count; after it, two windows of 6 and 2 frames: weighted by frames.
+        # The run's last minute counts, not before it nor the 2 s of quitting: in it, two windows of 6 and 2
+        # frames, weighted by frames.
+        noise = dict(sync_wake_n=9999, sync_wake_ms=9999, refresh_asked_mb=9999)
         csv_text = "\n".join([
             ",".join(cols + new),
-            row(5, 6, sync_wake_n=9999, sync_wake_ms=9999, refresh_asked_mb=9999),
-            row(11, 6, sync_wake_n=400, sync_wake_ms=2.0, ranges_wait_n=16, ranges_wait_ms=3.0, refresh_asked_mb=3900, **steady),
-            row(12, 2, sync_wake_n=480, sync_wake_ms=2.4, ranges_wait_n=32, ranges_wait_ms=7.0, refresh_asked_mb=4040, **steady),
+            row(1, 6, **noise),
+            row(70, 6, sync_wake_n=400, sync_wake_ms=2.0, ranges_wait_n=16, ranges_wait_ms=3.0, refresh_asked_mb=3900, **steady),
+            row(71, 2, sync_wake_n=480, sync_wake_ms=2.4, ranges_wait_n=32, ranges_wait_ms=7.0, refresh_asked_mb=4040, **steady),
+            row(72, 1, **noise),
+            row(73, 1, **noise),
         ]) + "\n"
         write(self.dir.name, "play.framelog.csv", csv_text)
         text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
-        self.assertIn("kernel objects per frame (2 s after 10 s): wakes 420 (2.1 ms, 5 us each); resets 12 (0.0 ms, "
+        self.assertIn("kernel objects per frame (last 2 s, ending 2 s before the end): wakes 420 (2.1 ms, 5 us each); resets 12 (0.0 ms, "
                       "3 us each); waits 800 (not timed)\n", text)
-        self.assertIn("heap calls per frame (2 s after 10 s): 52000 allocations, 51900 frees\n", text)
-        self.assertIn("lock waits per frame, all threads (2 s after 10 s): guards 450 (58.00 ms); journal_read 3 "
+        self.assertIn("heap calls per frame (last 2 s, ending 2 s before the end): 52000 allocations, 51900 frees\n", text)
+        self.assertIn("lock waits per frame, all threads (last 2 s, ending 2 s before the end): guards 450 (58.00 ms); journal_read 3 "
                       "(0.10 ms); journal_note 1 (0.05 ms); ranges 20 (4.00 ms)\n", text)
-        self.assertIn("refresh asked for per frame (2 s after 10 s): 3935.0 MB, copied 94.0 MB\n", text)
+        self.assertIn("refresh asked for per frame (last 2 s, ending 2 s before the end): 3935.0 MB, copied 94.0 MB\n", text)
         self.assertNotIn("not in this framelog", text)
         # The lines come after Wine's calls and before the waits.
         order = [text.index(part) for part in ("Wine calls per frame", "kernel objects per frame", "heap calls per frame",
                                                "lock waits per frame", "refresh asked for per frame", "ms per frame (")]
         self.assertEqual(order, sorted(order))
         # Calls that were never made have no time each.
-        write(self.dir.name, "play.framelog.csv", ",".join(cols + new) + "\n" + row(11, 5) + "\n")
+        write(self.dir.name, "play.framelog.csv", ",".join(cols + new) + "\n" + "\n".join([row(11, 5), row(12, 1), row(13, 1)]) + "\n")
         text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
-        self.assertIn("kernel objects per frame (1 s after 10 s): wakes 0 (0.0 ms); resets 0 (0.0 ms); waits 0 (not timed)", text)
+        self.assertIn("kernel objects per frame (last 1 s, ending 2 s before the end): wakes 0 (0.0 ms); resets 0 (0.0 ms); waits 0 (not timed)", text)
 
     def test_a_framelog_of_a_build_before_the_new_columns_says_so(self):
         # Counted, by a build that had Wine's calls on memory only.
-        write(self.dir.name, "play.framelog.csv", "at_s,frames,protect_n,protect_ms,frame_ms,copy_mb\n11,5,100,4,90,94\n")
+        write(self.dir.name, "play.framelog.csv", "at_s,frames,protect_n,protect_ms,frame_ms,copy_mb\n11,5,100,4,90,94\n12,1,0,0,0,0\n13,1,0,0,0,0\n")
         text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
-        self.assertIn("Wine calls per frame (1 s after 10 s): protect 100 (4.0 ms, 40 us each)\n", text)
+        self.assertIn("Wine calls per frame (last 1 s, ending 2 s before the end): protect 100 (4.0 ms, 40 us each)\n", text)
         self.assertIn("kernel objects, heap calls, lock waits, refresh asked for: not in this framelog (a build before "
                       "these columns)\n", text)
         self.assertNotIn("kernel objects per frame", text)
         # Not counted at all: the one line says so, and none of the others is there.
-        write(self.dir.name, "play.framelog.csv", "at_s,frames,protect_n,protect_ms,sync_wake_n,frame_ms\n11,5,0,0,0,90\n")
+        write(self.dir.name, "play.framelog.csv", "at_s,frames,protect_n,protect_ms,sync_wake_n,frame_ms\n11,5,0,0,0,90\n12,1,0,0,0,90\n13,1,0,0,0,90\n")
         text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
-        self.assertIn("Wine calls per frame (1 s after 10 s): not counted (VICTORY_WINE_COUNT=1", text)
+        self.assertIn("Wine calls per frame (last 1 s, ending 2 s before the end): not counted (VICTORY_WINE_COUNT=1", text)
         self.assertNotIn("kernel objects", text)
         self.assertNotIn("heap calls", text)
 
@@ -731,6 +745,160 @@ class WineTests(unittest.TestCase):
             calls = self.run_tests(d, NET="1")
         self.assertEqual(len(calls), 9, calls)
         self.assertFalse(any(c.startswith("unshare") for c in calls), calls)
+
+
+
+def framelog(dir_, name, rows):
+    """A VICTORY_FRAMELOG file: `rows` of (at_s, frames, draws)."""
+    lines = ["at_s,frames,draws,frame_ms"] + [f"{at},{n},{draws},100" for at, n, draws in rows]
+    return write(dir_, name, "\n".join(lines) + "\n")
+
+
+class LastSpan(unittest.TestCase):
+    """--last: the seconds a run ends with (playtest.sh's runs end with their measured minute)."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_the_span_ends_before_the_quitting(self):
+        # 100 ms frames for 100 s: the last 60 s ending 2 s before the end are the frames from 38 s (not
+        # at it) to 98 s, 600 of them; the 2 s of quitting and what came before are left out.
+        path = times_file(self.dir.name, "t.csv", [100.0] * 1000)
+        self.assertEqual(len(frames.read_times(path, last=60)), 600)
+        self.assertEqual(len(frames.read_times(path, last=60, end_skip=0)), 600)
+        self.assertEqual(len(frames.read_times(path, last=10, end_skip=5)), 100)
+        # Whenever the title screen and the load let the run start: the same span, with more before it.
+        later = times_file(self.dir.name, "u.csv", [500.0] * 400 + [100.0] * 1000)
+        self.assertEqual(frames.read_times(later, last=60), [100.0] * 600)
+
+    def test_points_are_kept_by_their_time(self):
+        points = [(t, t) for t in range(0, 101)]
+        self.assertEqual(frames.in_span(points, last=60), list(range(39, 99)))
+        self.assertEqual(frames.in_span(points, skip_s=10, seconds=5), list(range(10, 16)))
+        self.assertEqual(frames.in_span([], last=60), [])
+        self.assertEqual(frames.span_words(last=60), "the last 60 s ending 2 s before the end")
+        self.assertEqual(frames.span_words(skip_s=10, seconds=60), "the 60 s after the first 10 s")
+
+    def test_windows_take_the_same_span(self):
+        path = framelog(self.dir.name, "w.framelog.csv", [(at, 10, 4000) for at in range(1, 101)])
+        rows = frames.read_windows(path, last=60)
+        self.assertEqual([r["at_s"] for r in rows], [float(at) for at in range(39, 99)])
+
+    def test_compare_puts_the_draws_beside_the_frame_times(self):
+        # Two runs with a per-second log beside each: the draws a frame of each, over the same span. A run
+        # quit in another scene (half the draws) shows it.
+        a = times_file(self.dir.name, "a.frametime.csv", [100.0] * 1000)
+        b = times_file(self.dir.name, "b.frametime.csv", [80.0] * 1250)
+        framelog(self.dir.name, "a.framelog.csv", [(at, 10, 4000) for at in range(1, 101)])
+        framelog(self.dir.name, "b.framelog.csv", [(at, 12, 9999 if at < 30 else 2000) for at in range(1, 101)])
+        row = frames.compare_draws([a], [b], last=60)
+        self.assertEqual(row[0], "draws/frame (framelog)")
+        self.assertEqual((row[1], row[3]), (4000.0, 2000.0))
+        self.assertAlmostEqual(row[5], -50.0)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            frames.main(["compare", "--a", a, "--b", b, "--last", "60"])
+        text = out.getvalue()
+        self.assertRegex(text, r"draws/frame \(framelog\)\s+4000\s+2000\s+-50\.0%")
+        self.assertRegex(text, r"fps\s+10\s+12\.50\s+\+25\.0%")
+        # Without a per-second log beside one of them, no draws row.
+        os.remove(os.path.join(self.dir.name, "b.framelog.csv"))
+        self.assertIsNone(frames.compare_draws([a], [b], last=60))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            frames.main(["compare", "--a", a, "--b", b, "--last", "60"])
+        self.assertNotIn("draws/frame", out.getvalue())
+
+    def test_the_cli_takes_last_and_refuses_it_with_seconds(self):
+        path = times_file(self.dir.name, "t.csv", [100.0] * 1000)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            frames.main(["summary", path, "--last", "60"])
+        self.assertRegex(out.getvalue(), r"frames\s+600\n")
+        with self.assertRaises(SystemExit), redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            frames.main(["summary", path, "--last", "60", "--seconds", "60"])
+        short = times_file(self.dir.name, "s.csv", [100.0] * 10)
+        with self.assertRaises(SystemExit) as end:
+            frames.main(["summary", short, "--last", "60", "--end-skip", "5"])
+        self.assertIn("no frames in the last 60 s ending 5 s before the end", str(end.exception))
+
+
+class ReportNames(unittest.TestCase):
+    """What the report names besides the frame line: the bytes that ran, the title's build, what the
+    dropped draws were aimed at, and the up-copy check's word."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def run_report(self, lines):
+        path = write(self.dir.name, "play.log", "\n".join(lines) + "\n")
+        return "\n".join(frames.report(path, {}))
+
+    def test_the_exe_that_ran_is_named_by_its_sha256(self):
+        digest = "ab" * 32
+        text = self.run_report([f"# exe sha256 {digest} (18017280 bytes)"])
+        self.assertIn(f"exe: sha256 {digest} (18017280 bytes)\n", text)
+        self.assertIn("exe: not named", self.run_report(["# proton /p/q (GE-Proton11-15), prefix /p/r, console x"]))
+
+    def test_the_titles_build_says_whether_its_patches_apply(self):
+        known = frames.TITLE_BUILD.match("build          Xbox Series master (" + "b9" * 32 + ")")
+        self.assertIsNotNone(known)
+        text = self.run_report(["build          Xbox Series master (" + "b9" * 32 + ")"])
+        self.assertIn("title: the known build (Xbox Series master): its patches, the stall watchdog's among them", text)
+        self.assertNotIn("b9b9", text)
+        text = self.run_report(["build          unknown (" + "0F" * 32 + ")"])
+        self.assertIn("title: an unknown build (BLAKE3 " + "0f" * 32 + "): no title patches, so the stall watchdog stays armed", text)
+        self.assertIn("title: no build line", self.run_report(["# nothing"]))
+
+    def test_the_layers_own_build_line_is_not_the_titles(self):
+        # The launcher's "build" lines of its own (the F3 panel's name) carry no 64-digit hash.
+        self.assertIsNone(frames.TITLE_BUILD.match("build          v2026.11.28.03-290"))
+
+    def test_what_the_dropped_draws_were_aimed_at_most_first(self):
+        line = lambda n, why: traced("INFO", "victory_gpu::host", f"dropped {n}/frame without a host pipeline: {why}")  # noqa: E731
+        lines = [
+            line("1.2", "compute 7168dd781ca7efb9"),
+            line("40.5", "graphics vs 1111 ps 2222 (mesh output over the limit)"),
+            line("3.0", "compute 7168dd781ca7efb9"),
+            line("0.5", "graphics reading /media/someone/file.bin"),
+        ] + [line(f"{i}.0", f"graphics x{i:02}") for i in range(10, 22)]
+        text = self.run_report(lines)
+        self.assertIn("dropped draws by what they were aimed at (15 named; the most per frame in any frame line, the first 10):", text)
+        shown = [l for l in text.splitlines() if l.startswith("  ") and "/frame " in l]
+        self.assertEqual(len(shown), 10)
+        self.assertEqual(shown[0], "  40.5/frame graphics vs 1111 ps 2222 (mesh output over the limit)")
+        self.assertEqual(shown[1], "  21.0/frame graphics x21")
+        # The most a frame line said of each: 3.0 for the compute program, not 1.2; below the first 10 here.
+        self.assertNotIn("1.2/frame", text)
+        self.assertNotIn("/media", text)
+        self.assertIn("dropped draws by what they were aimed at: no line", self.run_report(["# nothing"]))
+
+    def test_the_up_copy_check_is_reported(self):
+        lines = [
+            traced("INFO", "victory_gpu::host::upcheck",
+                   "up-copy check: 10 pieces (64 KB) sent up again in 2 buffers; 0 of them put an older value over 0 words "
+                   "the card had written", frame=10),
+            traced("INFO", "victory_gpu::host::upcheck",
+                   "up-copy check: 12 pieces (80 KB) sent up again in 3 buffers; 1 of them put an older value over 16 words "
+                   "the card had written", frame=20),
+            traced("WARN", "victory_gpu::host::upcheck", "up-copy check: older values sent up to 0x1000+0x100: 16 words in 1 pieces: x"),
+            traced("INFO", "victory_gpu::host::upcheck",
+                   "up-copy check at rest: 300 MB of copies held for unchanged compared with title memory, 2 copies are stale"),
+            traced("WARN", "victory_gpu::host::upcheck", "up-copy check at rest, stale: 0x2000+0x40 (card): 4 words in 1 pages"),
+            traced("WARN", "victory_gpu::host::upcheck", "up-copy check at rest, stale: 0x3000+0x40 (card): 4 words in 1 pages"),
+        ]
+        text = self.run_report(lines)
+        self.assertIn("up-copy check: 12 pieces (80 KB) sent up again in 3 buffers; 1 of them put an older value over 16 "
+                      "words the card had written frame=20 (the last); 1 lines name older values sent up", text)
+        self.assertIn("up-copy check at rest: 300 MB of copies held for unchanged compared with title memory, 2 copies are "
+                      "stale (the last); 2 stale copies named", text)
+        self.assertNotIn("up-copy check", self.run_report(["# nothing"]))
 
 
 if __name__ == "__main__":
