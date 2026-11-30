@@ -576,7 +576,7 @@ fn translate(
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, &bytes, programs, &example, t, checks);
+    translate_programs(&container, &bytes, &hash, programs, &example, t, checks);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -589,9 +589,13 @@ fn translate(
     }
 }
 
+/// `hash`: the container's 16 hex digits, as the shader cache names the program it translates
+/// (`emit::with_program`), so that the settings that name programs (the wave-wide form's skip
+/// list, `VICTORY_PAIRED_FOR`, the LDS bounds' exemptions) apply here as in a run.
 fn translate_programs(
     container: &Container,
     bytes: &[u8],
+    hash: &str,
     programs: Vec<NativeProgram>,
     example: &dyn Fn() -> String,
     t: &mut Tally,
@@ -660,15 +664,16 @@ fn translate_programs(
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    let first = emit::emit(container, &p, &program, &s, &i, &r);
-                    let emitted = match first {
-                        // (killed lanes leaving at the kill, as `emit::translate` tries next)
-                        Err(ShaderError::Unsupported { what: "a constant lane mask", .. }) => {
-                            structure::without_live_quads(|| structure::structure(&program))
-                                .and_then(|s| emit::emit(container, &p, &program, &s, &i, &r))
+                    let emitted = emit::with_program(hash, || {
+                        match emit::emit(container, &p, &program, &s, &i, &r) {
+                            // (killed lanes leaving at the kill, as `emit::translate` tries next)
+                            Err(ShaderError::Unsupported { what: "a constant lane mask", .. }) => {
+                                structure::without_live_quads(|| structure::structure(&program))
+                                    .and_then(|s| emit::emit(container, &p, &program, &s, &i, &r))
+                            }
+                            other => other,
                         }
-                        other => other,
-                    };
+                    });
                     match emitted {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
