@@ -17,6 +17,9 @@
 #             report's up-copy check lines, not timed
 #   base2     the baseline again, last: what two runs with nothing changed differ
 #             by, which a difference has to beat
+#   cardspans how long the card itself works, by its own timestamps: whether play
+#             waits for the card or for the processor
+#   gputiming the card's time by command and by pipeline; slow, so not timed
 #   bigdirect only in a session of its own on a release build, baseline and all:
 #             VICTORY_EXE=<release victory.exe> scripts/linux/playtest.sh bigdirect
 #             (the diag build's allocator keeps no big blocks: there it is the
@@ -69,6 +72,8 @@ winemap|VICTORY_GPU_ONLY=1 VICTORY_WINE_MAP=1|no|title pages mapped by the host 
 writetrack|VICTORY_GPU_ONLY=1 VICTORY_WINE_MAP=1 VICTORY_WRITE_TRACK=scan|no|writes to title pages noted by the host kernel, not by guards (WRITE-TRACKING-PLAN.md): protect and faults per frame should fall towards zero, copy must not rise; after winemap, against it|winemap
 writecheck|VICTORY_GPU_ONLY=1 VICTORY_WINE_MAP=1 VICTORY_WRITE_TRACK=scan VICTORY_UPCOPY_CHECK=1|no|the same, every copy sent up checked against title memory: the picture, and the up-copy check lines of the report; not timed (the check is slow)|-
 base2||no|the baseline again, last: what two runs with nothing changed differ by, which a difference has to beat
+cardspans|VICTORY_CARD_SPANS=1|no|how long the card itself works on our submissions, by its own timestamps (the report card stamps line): whether play waits for the card or for the processor; two timestamp lists around each submission, so a little slower
+gputiming|VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1|no|each list of a submission run and timed on its own, every command noted: the card time by command and by pipeline in the report, the heaviest first; slow (the lists do not overlap, and every command is written out), so not timed|-
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
 placedreads|VICTORY_PLACED_READS=1|two|the same fill done on the card out of the bytes the copy reads: flights_wait, and the picture; after placedfills (013)
