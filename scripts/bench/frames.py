@@ -278,6 +278,15 @@ TITLE_BUILD = re.compile(r"^build\s+(.+?) \(([0-9a-fA-F]{64})\)\s*$")
 DROPPED_AT = re.compile(r"^dropped ([\d.]+)/frame without a host pipeline: (.+)$")
 # How many of those the report names.
 DROPPED_SHOWN = 10
+# VICTORY_GPU_TIMING (copystat.rs): the card's time over all commands, then the heaviest
+# commands by pipeline, one line each, after every frame line.
+CARD_BY_COMMAND_ALL = "the card's time by command (timing run), all "
+CARD_BY_COMMAND = re.compile(
+    r"the card's time by command \(timing run\): ([\d.]+) ms a frame in ([\d.]+) commands a frame, "
+    r"the longest ([\d.]+) ms: (.+)$"
+)
+# How many of the heaviest commands the report names.
+CARD_COMMANDS_SHOWN = 10
 
 
 def scrub(text, most=400):
@@ -433,6 +442,12 @@ def report(path, defaults):
     misplaced = count("up-copy check, a copy out of place") + count("up-copy check, copies out of place")
     if misplaced:
         out.append(f"up-copy check: {misplaced} lines on copies out of place")
+    # The card's own work (VICTORY_CARD_SPANS=1, host/spans.rs): the frame line's clock counts
+    # time with work of ours queued, waits included; these stamps count the card working.
+    stamps = last("the card's own stamps per frame:")
+    if stamps:
+        out.append("card stamps (the last): " + scrub(stamps.split("the card's own stamps per frame: ", 1)[1], 300))
+    out.extend(card_by_command(messages))
 
     by_address = last("title memory by address:", "copies in all")
     m = by_address and re.search(r"(\d+) copies in all; per frame ([\d.]+) dispatches that read", by_address)
@@ -462,6 +477,21 @@ def report(path, defaults):
             shown.append(text)
     for text in shown[:5]:
         out.append("  " + text)
+    return out
+
+
+def card_by_command(messages):
+    """The report's lines on VICTORY_GPU_TIMING: the card's time over all commands as the
+    last frame line gave it, and the heaviest commands of that line, the heaviest first."""
+    at = max((i for i, (_, text) in enumerate(messages) if CARD_BY_COMMAND_ALL in text), default=None)
+    if at is None:
+        return []
+    out = ["card time by command (the last): " + scrub(messages[at][1].split(CARD_BY_COMMAND_ALL, 1)[1], 400)]
+    # (Other threads' lines can fall between them: the ones after the last total are its batch.)
+    heaviest = [m for m in (CARD_BY_COMMAND.search(text) for _, text in messages[at + 1:]) if m]
+    for m in heaviest[:CARD_COMMANDS_SHOWN]:
+        out.append(f"  {float(m.group(1)):.2f} ms in {float(m.group(2)):.1f} a frame (longest {float(m.group(3)):.2f}): "
+                   + scrub(m.group(4), 200))
     return out
 
 

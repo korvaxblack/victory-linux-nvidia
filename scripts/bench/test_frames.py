@@ -461,8 +461,9 @@ class Playtest(unittest.TestCase):
                 with open(os.path.join(d, "logs", out[0])) as f:
                     return {s.split(" ", 1)[0]: s for s in f.read().split("\n== ")[1:]}
 
-        runs = session("winemap", "writetrack", "writecheck", "base2")
-        self.assertEqual(list(runs), ["base", "winemap", "writetrack", "writecheck", "base2"])
+        runs = session("winemap", "writetrack", "writecheck", "base2", "gputiming")
+        self.assertEqual(list(runs), ["base", "winemap", "writetrack", "writecheck", "base2", "gputiming"])
+        self.assertIn("frame times: not compared (this run is not timed)", runs["gputiming"])
         self.assertIn("frame times against base ", runs["winemap"])
         # 100 ms a frame with winemap, 50 with the kernel's tracking too.
         self.assertIn("frame times against winemap ", runs["writetrack"])
@@ -550,7 +551,34 @@ class Playtest(unittest.TestCase):
         self.assertEqual(runs["writetrack"], runs["winemap"] + ["VICTORY_WRITE_TRACK=scan"])
         self.assertEqual(runs["writecheck"], runs["writetrack"] + ["VICTORY_UPCOPY_CHECK=1"])
         self.assertEqual(runs["base2"], [])
-        for name in ("writetrack", "writecheck", "base2", "gpuonly", "winemap"):
+        for name in ("writetrack", "writecheck", "base2", "gpuonly", "winemap", "cardspans", "gputiming"):
+            self.assertNotIn(name, defaults_listed)
+        # The card's own time: its stamps (light), and every command timed (slow, so not timed itself).
+        self.assertEqual(runs["cardspans"], ["VICTORY_CARD_SPANS=1"])
+        self.assertEqual(runs["gputiming"], ["VICTORY_GPU_TIMING=1", "VICTORY_D3D12_DRED=1"])
+        # The picture runs for the coloured strips: the scrub off (the launcher's 1 turned off), its two
+        # corrected forms, and the reflections' miss program run; none by default.
+        self.assertEqual(defaults.get("VICTORY_NAN_SCRUB"), "1", "nanscrub0 is the launcher's value turned off")
+        self.assertEqual(runs["nanscrub0"], ["VICTORY_NAN_SCRUB=0"])
+        self.assertEqual(runs["scrubbits"], ["VICTORY_NAN_SCRUB_BITS=1"])
+        self.assertEqual(runs["scrubinf"], ["VICTORY_NAN_SCRUB_INF=1"])
+        self.assertEqual(runs["raymisskeep"], ["VICTORY_RAYMISS_KEEP=1"])
+        for name in ("nanscrub0", "scrubbits", "scrubinf", "raymisskeep"):
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+        # The bisect of the three refused reflection programs: each run gives one of them the wave-wide
+        # form again and keeps the translator's other twelve without it, as its default list has them.
+        with open(os.path.join(here, "..", "..", "crates", "victory-shader", "src", "emit", "lower.rs")) as f:
+            block = re.search(r"const WIDE_SKIP_DEFAULT: \[&str; (\d+)\] = \[(.*?)\];", f.read(), re.S)
+        listed = re.findall(r'"([0-9a-f]{16})"', block.group(2))
+        self.assertEqual(len(listed), int(block.group(1)))
+        for name, program in (("wide71883", "71883e40620a567a"), ("wide7168d", "7168dd781ca7efb9"),
+                              ("wide34992", "34992f2b65a789a5")):
+            self.assertIn(program, listed)
+            (switch,) = runs[name]
+            key, value = switch.split("=", 1)
+            self.assertEqual(key, "VICTORY_WAVE_WIDE_FALLBACK_SKIP")
+            self.assertEqual(value.split(","), [h for h in listed if h != program], name)
             self.assertNotIn(name, defaults_listed)
         self.assertEqual(runs["samplemask0"], ["VICTORY_SAMPLE_MASK=0"])
         with tempfile.TemporaryDirectory() as d:
@@ -651,6 +679,34 @@ class PlaySh(unittest.TestCase):
             with open(os.path.join(logs, "play-t.report.txt")) as f:
                 report = f.read()
         self.assertIn("victory run report", report)
+
+    def test_preload_runs_victory_preload_over_the_titles_folder(self):
+        # PRELOAD=1: `victory preload <the title's folder>` in place of the run, with the run's environment.
+        with tempfile.TemporaryDirectory() as d:
+            calls, _ = self.run_play(d, PRELOAD="1")
+        folder = "Z:" + os.path.realpath(d).replace("/", "\\")
+        self.assertTrue(calls[-1].startswith(f"wine {d}/victory.exe preload {folder} fsync="), calls[-1])
+        with tempfile.TemporaryDirectory() as d:
+            calls, _ = self.run_play(d)
+        self.assertIn(" run Z:", calls[-1])
+        self.assertNotIn(" preload ", calls[-1])
+
+    def test_the_driver_cache_and_wineopenxr_are_set_and_logged(self):
+        # The NVIDIA driver's disk cache, 10 GB and not trimmed; wineopenxr off (Wine 11 fails to make the
+        # device where it loads). A value the caller set wins, as for every default.
+        with tempfile.TemporaryDirectory() as d:
+            _, logs = self.run_play(d)
+            with open(os.path.join(logs, "play-t.log")) as f:
+                head = f.read()
+        self.assertIn("# __GL_SHADER_DISK_CACHE_SIZE=10000000000\n", head)
+        self.assertIn("# __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1\n", head)
+        overrides = re.search(r"^# WINEDLLOVERRIDES=(.*)$", head, re.M).group(1)
+        self.assertEqual(overrides.split(";")[-1], "wineopenxr=d")
+        self.assertIn("nvapi,nvapi64=n", overrides)
+        with tempfile.TemporaryDirectory() as d:
+            _, logs = self.run_play(d, __GL_SHADER_DISK_CACHE_SIZE="5")
+            with open(os.path.join(logs, "play-t.log")) as f:
+                self.assertIn("# __GL_SHADER_DISK_CACHE_SIZE=5\n", f.read())
 
     def test_the_log_names_the_exe_that_ran(self):
         # victory.exe here is empty: SHA-256 of no bytes.
@@ -998,6 +1054,38 @@ class ReportNames(unittest.TestCase):
         self.assertIn("up-copy check at rest: 300 MB of copies held for unchanged compared with title memory, 2 copies are "
                       "stale (the last); 2 stale copies named", text)
         self.assertNotIn("up-copy check", self.run_report(["# nothing"]))
+
+    def test_the_cards_own_time_is_reported(self):
+        # VICTORY_CARD_SPANS=1's line, and VICTORY_GPU_TIMING's: all commands together, then the heaviest
+        # one per line, from the last frame line only (an older one before it is not shown).
+        cmd = lambda ms, what: traced(  # noqa: E731
+            "INFO", "victory_gpu::copystat",
+            f"  the card's time by command (timing run): {ms} ms a frame in 2.0 commands a frame, the longest 1.50 ms: {what}")
+        lines = [
+            traced("INFO", "victory_gpu::host::spans",
+                   "the card's own stamps per frame: 40.0 submissions, working inside their brackets 21.5 ms, between brackets "
+                   "9.0 ms (includes unmeasured helpers and idle), the longest 4.0 ms, 0.0 samples skipped"),
+            traced("INFO", "victory_gpu::copystat",
+                   "  the card's time by command (timing run), all 300 kinds together: 99.0 ms a frame; by first word: old"),
+            cmd("50.00", "old heaviest"),
+            traced("INFO", "victory_gpu::copystat",
+                   "  the card's time by command (timing run), all 320 kinds together: 61.5 ms a frame; by first word: "
+                   "dispatch 30.0 ms in 900, draw 25.0 ms in 4000, copy 6.5 ms in 40"),
+        ] + [cmd(f"{20 - i}.00", f"dispatch [compute {i:04x}] reading /media/someone/x") for i in range(3)] + [
+            traced("INFO", "victory_gpu::host", "another thread's line between them"),
+        ] + [cmd(f"{20 - i}.00", f"dispatch [compute {i:04x}] reading /media/someone/x") for i in range(3, 12)] + [
+            traced("INFO", "victory_gpu::copystat", "  waits for every earlier shader write, per frame: 1 for the title's"),
+        ]
+        text = self.run_report(lines)
+        self.assertIn("card stamps (the last): 40.0 submissions, working inside their brackets 21.5 ms, between brackets 9.0 ms", text)
+        self.assertIn("card time by command (the last): 320 kinds together: 61.5 ms a frame; by first word: dispatch 30.0 ms in 900", text)
+        shown = [l for l in text.splitlines() if l.startswith("  ") and "a frame (longest" in l]
+        self.assertEqual(len(shown), 10)
+        self.assertEqual(shown[0], "  20.00 ms in 2.0 a frame (longest 1.50): dispatch [compute 0000] reading <path>")
+        self.assertNotIn("old heaviest", text)
+        self.assertNotIn("99.0 ms", text)
+        self.assertNotIn("card stamps", self.run_report(["# nothing"]))
+        self.assertNotIn("card time by command", self.run_report(["# nothing"]))
 
 
 if __name__ == "__main__":

@@ -29,6 +29,15 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swep
     picture.
   - **Next:** `gpuonly`, `winemap`, then `writetrack`: the kernel noting writes in place of the guards, whose
     protections and faults cost about 40 ms a frame across threads there.
+- **The picture's two leads, read in code** (`PLAYTEST-2026-11-30-5090.md`):
+  - **The coloured strips in strong light:** most likely the NaN scrub the launcher turns on. It zeroes an infinity
+    a channel at a time, so an overflowed warm light turns green or blue. It also zeroes integers whose bits read as
+    NaN.
+    - mandy's corrected forms are ported behind `VICTORY_NAN_SCRUB_BITS=1` and `VICTORY_NAN_SCRUB_INF=1`.
+    - Runs: `nanscrub0`, `scrubbits`, `scrubinf`, `raymisskeep`.
+  - **The missing reflections:** the wave-wide form already makes the halves agree, so the fix is mandy's paired
+    form (`PAIRED-FORM-PLAN.md`, about 2,200 lines). First, the bisect runs `wide71883`, `wide7168d` and `wide34992`
+    say which of the three it is needed for.
 - **Measured on the collaborator's RTX 5060 Ti** (PR #41, at `2314623`):
   - **103.9 ms a frame (9.6 fps) at 4,500 draws**, from about 159 ms at `e381c54` on the same spot.
   - **The write-watch join gap loses at 512 KiB and at 32 MiB**, against 8 MiB, so 8 MiB stays.
@@ -63,6 +72,8 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swep
 | A list's Reset clears the sample mask (Kemerd `4316d464`); a zero-length remap leaves views alone (Vice-Tay #351) | always (fixes) | #36 | CI |
 | The write-watch join gap as a setting (8 MiB as before); measured runs leave the diag build's memory-map walk out; the playtest's second session (`--second`: 10 runs of switches that exist) | `VICTORY_ASK_GAP_KB`; `VICTORY_MEMORY_MAP=0` in `playtest.sh` | #36 | yes: 512 KiB and 32 MiB both lose against 8 MiB (the collaborator's runs, `PLAYTEST-2026-11-30-5090.md`); their runs are out of `--second` |
 | The playtest measures each run's last 60 s (the title screen and load had been measured), with the draws a frame beside; runs `writetrack` (against `winemap`), `writecheck`, `base2`; a failed run keeps its report; the report names the exe's SHA-256, the title's build and the dropped draws' targets; vkd3d in `wine-tests.sh`'s prefix (`PLAYTEST-2026-11-30-5090.md`) | `scripts/linux/playtest.sh`, `play.sh`, `wine-tests.sh`, `frames.py --last` | #43 | tool |
+| The card's own time: runs `cardspans` (its stamps) and `gputiming` (its time by command and pipeline), and their report lines | `VICTORY_CARD_SPANS=1`; `VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1` | #44 | no |
+| mandy's corrections of the NaN scrub: integers keep their bits, an infinity held at 65504; runs for the coloured strips (`nanscrub0`, `scrubbits`, `scrubinf`, `raymisskeep`) and the bisect of the refused reflection programs (`wide71883`, `wide7168d`, `wide34992`) | `VICTORY_NAN_SCRUB_BITS=1`, `VICTORY_NAN_SCRUB_INF=1` | #45 | no |
 
 - **Plans written before code:** `WINE-MAP-PORT-PLAN.md` (done through step 5), `WRITE-TRACKING-PLAN.md` (the kernel
   half tested on Linux 6.18: works, every alias scanned, ~0.1 ms per 256 MiB). Pipelines from pieces: ported (`PIECES.md`). Written,
