@@ -680,6 +680,34 @@ class PlaySh(unittest.TestCase):
                 report = f.read()
         self.assertIn("victory run report", report)
 
+    def test_preload_runs_victory_preload_over_the_titles_folder(self):
+        # PRELOAD=1: `victory preload <the title's folder>` in place of the run, with the run's environment.
+        with tempfile.TemporaryDirectory() as d:
+            calls, _ = self.run_play(d, PRELOAD="1")
+        folder = "Z:" + os.path.realpath(d).replace("/", "\\")
+        self.assertTrue(calls[-1].startswith(f"wine {d}/victory.exe preload {folder} fsync="), calls[-1])
+        with tempfile.TemporaryDirectory() as d:
+            calls, _ = self.run_play(d)
+        self.assertIn(" run Z:", calls[-1])
+        self.assertNotIn(" preload ", calls[-1])
+
+    def test_the_driver_cache_and_wineopenxr_are_set_and_logged(self):
+        # The NVIDIA driver's disk cache, 10 GB and not trimmed; wineopenxr off (Wine 11 fails to make the
+        # device where it loads). A value the caller set wins, as for every default.
+        with tempfile.TemporaryDirectory() as d:
+            _, logs = self.run_play(d)
+            with open(os.path.join(logs, "play-t.log")) as f:
+                head = f.read()
+        self.assertIn("# __GL_SHADER_DISK_CACHE_SIZE=10000000000\n", head)
+        self.assertIn("# __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1\n", head)
+        overrides = re.search(r"^# WINEDLLOVERRIDES=(.*)$", head, re.M).group(1)
+        self.assertEqual(overrides.split(";")[-1], "wineopenxr=d")
+        self.assertIn("nvapi,nvapi64=n", overrides)
+        with tempfile.TemporaryDirectory() as d:
+            _, logs = self.run_play(d, __GL_SHADER_DISK_CACHE_SIZE="5")
+            with open(os.path.join(logs, "play-t.log")) as f:
+                self.assertIn("# __GL_SHADER_DISK_CACHE_SIZE=5\n", f.read())
+
     def test_the_log_names_the_exe_that_ran(self):
         # victory.exe here is empty: SHA-256 of no bytes.
         empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
