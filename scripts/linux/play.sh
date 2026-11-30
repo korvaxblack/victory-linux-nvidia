@@ -115,6 +115,8 @@ default VKD3D_SHADER_CACHE_PATH "$VL_HOME/vkd3d-cache"
 #    as AMD unless told otherwise, which turns off DLSS and frame generation.
 default DXVK_ENABLE_NVAPI "1"
 default DXVK_CONFIG "dxgi.hideNvidiaGpu = False"
+default __GL_SHADER_DISK_CACHE_SIZE "10000000000"
+default __GL_SHADER_DISK_CACHE_SKIP_CLEANUP "1"
 
 # 4. Benchmark logs (FRAMES=1), and Wine's names for the paths of both.
 if [ "${FRAMES:-0}" = 1 ]; then
@@ -129,6 +131,8 @@ done
 export WINEPREFIX="$PREFIX/pfx"
 GAME_WIN="$(winpath "$GAME_EXE")"
 CMD=("$WINE" "$VICTORY_EXE" run "$GAME_WIN" --console "$CONSOLE" --execute)
+# PRELOAD=1: `victory preload` over the title folder (translate, warm the driver cache, fill the library) instead of a run.
+[ "${PRELOAD:-0}" = 1 ] && CMD=("$WINE" "$VICTORY_EXE" preload "$(winpath "$(dirname "$GAME_EXE")")")
 if [ ${#TITLE_ARGS[@]} -gt 0 ]; then CMD+=(-- "${TITLE_ARGS[@]}"); fi
 NETWORK="none (unshare -rn; NET=1 allows it)"
 [ "${NET:-0}" = 1 ] && NETWORK="allowed (NET=1)"
