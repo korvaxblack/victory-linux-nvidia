@@ -32,6 +32,9 @@
 #             and faces)
 #   pairedmiss ssrpaired with the reflections' ray-miss program run: whether
 #             the two read texels nothing writes (after ssrpaired)
+#   pairedest, pairedalias0: the two runs without code of
+#             notes/REFLECTIONS-INPUTS-PLAN.md (the estimate in place of the sky;
+#             transient targets on pages of their own); after ssrpaired
 #   bigdirect only in a session of its own on a release build, baseline and all:
 #             VICTORY_EXE=<release victory.exe> scripts/linux/playtest.sh bigdirect
 #             (the diag build's allocator keeps no big blocks: there it is the
@@ -93,6 +96,8 @@ nobar|VICTORY_WINDOWS_BAR_MB=0|no|windows back in the PC memory, as before 2026-
 native1440|VICTORY_NATIVE_1440P=1|no|the picture made at 2560x1440, not 3840x2160 (less than half the pixels): whether the card is held back by pixels; fps and card idle
 ssrpaired|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5|no|the two refused reflection programs translated in the paired form (one host thread runs two console lanes): reflections at glossy floors and windows, no glowing eyes, no strips on glass; shaders translated again
 pairedmiss|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5 VICTORY_RAYMISS_KEEP=1|no|ssrpaired with the reflections ray-miss program run (left out by default), so that the texels the two programs read are written this frame: glowing eyes, red and green glitter on glass and a mosaic of other textures on skin gone (a white grain on floors seen at a grazing angle instead) mean the two read texels nothing writes, not a fault of their translation; after ssrpaired, whose translations it reuses
+pairedest|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5 VICTORY_RAYMISS_KEEP=1 VICTORY_AMBIENT_SPECULAR=1 VICTORY_AMBIENT_SPECULAR_BOUND=1|no|pairedmiss with the reflection estimate written over the miss program sky light (notes/REFLECTIONS-INPUTS-PLAN.md A1): reflections back with no sky glare and no white grain, and no green or purple vehicles (11-28, when the two programs still had the wave-wide form); the log ten-second line a stand-in for reflections counts where no estimate was made; after ssrpaired, whose translations it reuses
+pairedalias0|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5 VICTORY_ALIAS_TARGETS=0|no|ssrpaired with every transient target in memory of its own, not on pages it shares with others (REFLECTIONS-INPUTS-PLAN.md B1): a skin mosaic of other textures turning flat (black or one colour) means the two programs read a transient image nothing writes this frame; 1.5 to 3 GB more of the card memory; after ssrpaired, whose translations it reuses
 gputiming|VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1|no|each list of a submission run and timed on its own, every command noted: the card time by command and by pipeline in the report, the heaviest first; slow (the lists do not overlap, and every command is written out), so not timed|-
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
