@@ -678,16 +678,27 @@ mod tests {
             String::from_utf8(output.stdout)
                 .unwrap()
                 .lines()
-                .find_map(|line| line.split_once("paired-cache-key=").map(|(_, k)| k.to_owned()))
+                .find_map(|line| {
+                    line.split_once("paired-cache-key=")
+                        .map(|(_, k)| k.to_owned())
+                })
                 .expect("child printed its cache key")
         };
         let name = blake3::hash(CONTAINER).to_hex()[..16].to_owned();
         let unset = key(None);
         assert_eq!(unset, key(Some("")), "an empty list names nothing");
-        assert_eq!(unset, key(Some("0123456789abcdef,fedcba98")), "another program named");
+        assert_eq!(
+            unset,
+            key(Some("0123456789abcdef,fedcba98")),
+            "another program named"
+        );
         let named = key(Some(&name[..8]));
         assert_ne!(unset, named, "the program named has a key of its own");
-        assert_eq!(named, key(Some(&format!("fedcba98,{name}"))), "named whole and among others");
+        assert_eq!(
+            named,
+            key(Some(&format!("fedcba98,{name}"))),
+            "named whole and among others"
+        );
         // (pure: the key of a program not named is the translator's)
         assert_eq!(program_key([7; 32], false), [7; 32]);
         assert_ne!(program_key([7; 32], true), [7; 32]);
