@@ -3924,15 +3924,18 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 }
 
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
-/// holds, for every piece of every range of the plan, the copy, the
+/// gives, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
 /// did not run). The pieces to fetch, under whichever range, in order: all
 /// of them flagged under any. Two ranges of a plan may hold parts of the same
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
-fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
-    let mut pieces: Vec<(usize, u32)> = flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+///
+/// Only the flagged ones are gathered (per-frame review 2026-12-01: a list
+/// of every piece compared was made first, at every landing).
+fn flagged_pieces(flags: impl IntoIterator<Item = (usize, u32, bool)>) -> Vec<(usize, u32)> {
+    let mut pieces: Vec<(usize, u32)> = flags.into_iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
     pieces.sort_unstable();
     pieces.dedup();
     pieces
@@ -3970,12 +3973,59 @@ mod relay_tests {
         // Copy a: piece 3 under two ranges, flagged under the first only;
         // piece 4 not flagged; copy b: piece 3 not flagged, piece 9 flagged.
         let flags = [(a, 3, true), (a, 4, false), (a, 3, false), (b, 3, false), (b, 9, true)];
-        let fetch = flagged_pieces(&flags);
+        let fetch = flagged_pieces(flags);
         assert!(fetch.contains(&(a, 3)));
         assert!(!fetch.contains(&(a, 4)));
         assert!(!fetch.contains(&(b, 3)));
         assert!(fetch.contains(&(b, 9)));
         assert_eq!(fetch.len(), 2);
+    }
+
+    /// `flagged_pieces` before the per-frame review of 2026-12-01, as
+    /// `Host::relay_card_back` gave it every piece compared, gathered first.
+    fn old_flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
+        let mut pieces: Vec<(usize, u32)> = flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+        pieces.sort_unstable();
+        pieces.dedup();
+        pieces
+    }
+
+    /// Random plans as `relay_card_back` walks them (ranges of a few
+    /// copies, of up to 40 pieces from a random first one, some ranges
+    /// over the same pieces, flagged at random, none, or all): the pieces
+    /// to fetch are the same, in the same order, whether every piece is
+    /// gathered first (the old way) or only the flagged ones; and the
+    /// flags are worked out for the same pieces in the same order.
+    #[test]
+    fn only_the_flagged_pieces_gathered_are_the_same_pieces() {
+        let mut state = 0xC2B2_AE3D_27D4_EB4F_u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        assert_eq!(flagged_pieces([]), old_flagged_pieces(&[]));
+        assert_eq!(flagged_pieces([(1, 2, false)]), old_flagged_pieces(&[(1, 2, false)]));
+        for round in 0..3000 {
+            let copies = [0x2_0000_1000usize, 0x2_0000_2000, 0x2_0000_3000, 0x7_ffff_f000];
+            // (copy, first piece, pieces, how flagged: 0 none, 1 all, else at random).
+            let ranges: Vec<(usize, u32, u32, u64)> = (0..next(12))
+                .map(|_| (copies[next(4) as usize], next(64) as u32, next(41) as u32, next(4)))
+                .collect();
+            let flags: Vec<(usize, u32, bool)> = ranges
+                .iter()
+                .flat_map(|&(copy, first, pieces, how)| (0..pieces).map(move |p| (copy, first + p, how)))
+                .map(|(copy, piece, how)| (copy, piece, how == 1 || (how > 1 && next(3) == 0)))
+                .collect();
+            let mut asked = Vec::new();
+            let fetched = flagged_pieces(flags.iter().map(|&f| {
+                asked.push((f.0, f.1));
+                f
+            }));
+            assert_eq!(fetched, old_flagged_pieces(&flags), "round {round}");
+            assert!(asked.iter().copied().eq(flags.iter().map(|f| (f.0, f.1))), "round {round}");
+        }
     }
 }
 
@@ -6195,7 +6245,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
-                let flags: Vec<(usize, u32, bool)> = plan
+                let flags = plan
                     .ranges
                     .iter()
                     .filter(|r| !r.picked)
@@ -6205,9 +6255,8 @@ impl Host {
                             let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
                             (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
                         })
-                    })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                    });
+                let fetched = flagged_pieces(flags);
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
