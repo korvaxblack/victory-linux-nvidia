@@ -2089,26 +2089,44 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
-    };
     if dst_starts.is_null() || src_starts.is_null() {
         return;
     }
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
+    // (Read as they are reached, where two lists were made for every call
+    // only to be walked once: per-frame review 2026-12-01. The copies
+    // write descriptors, never the title's arrays of ranges.)
+    scatter(
+        copy_ranges(dst_ranges, dst_starts, dst_sizes),
+        copy_ranges(src_ranges, src_starts, src_sizes),
+        step,
+        |n, to, from| copy_simple(std::ptr::null(), n, to, from, kind),
+    );
+}
+
+/// Each range of a [`copy`] as (start, count), in order; a null size array
+/// means one descriptor per range.
+fn copy_ranges(n: u32, starts: *const u64, sizes: *const u32) -> impl Iterator<Item = (u64, u32)> {
+    (0..n as usize).map(move |i| {
+        // SAFETY: the title passes `n` starts and sizes (or null sizes).
+        unsafe {
+            (
+                *starts.add(i),
+                if sizes.is_null() { 1 } else { *sizes.add(i) },
+            )
+        }
+    })
+}
+
+/// The descriptors of the ranges `src` gathered and scattered to the ranges
+/// `dst` ([`copy_ranges`]), in order, `step` bytes apart: `copy(n, to,
+/// from)` for each run of `n` that lies in one range of each. Stops where
+/// `dst` has no room left.
+fn scatter(
+    mut dst: impl Iterator<Item = (u64, u32)>,
+    src: impl Iterator<Item = (u64, u32)>,
+    step: u32,
+    mut copy: impl FnMut(u32, u64, u64),
+) {
     let (mut to, mut room) = dst.next().unwrap_or((0, 0));
     for (mut from, mut left) in src {
         while left > 0 {
@@ -2117,7 +2135,7 @@ pub(crate) extern "system" fn copy(
                 (to, room) = next;
             }
             let n = left.min(room);
-            copy_simple(std::ptr::null(), n, to, from, kind);
+            copy(n, to, from);
             let bytes = u64::from(n) * u64::from(step);
             (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
         }
@@ -2732,5 +2750,113 @@ mod audit_regressions {
         let expected = take();
         mirror_range(start, 3, 32);
         assert_eq!(take(), expected);
+    }
+}
+
+/// `copy` without its two lists (per-frame review 2026-12-01), against the
+/// code it replaced.
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// `copy` before the review, past its `increment`, with each
+    /// `copy_simple` call noted as `(n, to, from)` instead of made.
+    fn old_copy_calls(
+        dst_ranges: u32,
+        dst_starts: *const u64,
+        dst_sizes: *const u32,
+        src_ranges: u32,
+        src_starts: *const u64,
+        src_sizes: *const u32,
+        step: u32,
+    ) -> Vec<(u32, u64, u64)> {
+        let mut calls = Vec::new();
+        // Each range as (start, count); a null size array means one descriptor
+        // per range.
+        let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
+            (0..n as usize)
+                .map(|i| {
+                    // SAFETY: the title passes `n` starts and sizes (or null sizes).
+                    unsafe {
+                        (
+                            *starts.add(i),
+                            if sizes.is_null() { 1 } else { *sizes.add(i) },
+                        )
+                    }
+                })
+                .collect()
+        };
+        if dst_starts.is_null() || src_starts.is_null() {
+            return calls;
+        }
+        let src = ranges(src_ranges, src_starts, src_sizes);
+        let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
+        let (mut to, mut room) = dst.next().unwrap_or((0, 0));
+        for (mut from, mut left) in src {
+            while left > 0 {
+                while room == 0 {
+                    let Some(next) = dst.next() else { return calls };
+                    (to, room) = next;
+                }
+                let n = left.min(room);
+                calls.push((n, to, from));
+                let bytes = u64::from(n) * u64::from(step);
+                (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
+            }
+        }
+        calls
+    }
+
+    /// Seeded ranges (none to six a side, of none to six descriptors, or
+    /// one each without sizes), more on either side: the same copies, in
+    /// the same order, as before.
+    #[test]
+    fn scattered_as_before() {
+        let mut seed = 0xC0B1_E5D3_5C21_7703;
+        for _ in 0..5000 {
+            let side = |seed: &mut u64| {
+                let n = (xorshift(seed) % 7) as u32;
+                let starts: Vec<u64> = (0..n).map(|_| xorshift(seed) >> 24).collect();
+                let sizes: Vec<u32> = (0..n).map(|_| (xorshift(seed) % 7) as u32).collect();
+                (n, starts, sizes, xorshift(seed).is_multiple_of(4))
+            };
+            let (dst_n, dst_starts, dst_sizes, dst_ones) = side(&mut seed);
+            let (src_n, src_starts, src_sizes, src_ones) = side(&mut seed);
+            let step = [1, 16, 32][(xorshift(&mut seed) % 3) as usize];
+            let sizes = |sizes: &Vec<u32>, ones: bool| {
+                if ones {
+                    std::ptr::null()
+                } else {
+                    sizes.as_ptr()
+                }
+            };
+            let (dst_sizes, src_sizes) = (sizes(&dst_sizes, dst_ones), sizes(&src_sizes, src_ones));
+            let mut calls = Vec::new();
+            scatter(
+                copy_ranges(dst_n, dst_starts.as_ptr(), dst_sizes),
+                copy_ranges(src_n, src_starts.as_ptr(), src_sizes),
+                step,
+                |n, to, from| calls.push((n, to, from)),
+            );
+            let before = old_copy_calls(
+                dst_n,
+                dst_starts.as_ptr(),
+                dst_sizes,
+                src_n,
+                src_starts.as_ptr(),
+                src_sizes,
+                step,
+            );
+            assert_eq!(calls, before);
+        }
     }
 }

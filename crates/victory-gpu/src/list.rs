@@ -914,6 +914,24 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// What `host` makes of each of `barriers`, in order, where it makes
+/// something: sixteen without memory of the heap (the title's
+/// `ResourceBarrier` calls run to thousands a frame, most of a few
+/// barriers; per-frame review 2026-12-01).
+#[cfg(windows)]
+fn host_barriers(
+    barriers: &[Barrier],
+    mut host: impl FnMut(&Barrier) -> Option<Barrier>,
+) -> crate::draw::Few<Barrier, 16> {
+    let mut made = crate::draw::Few::with(UAV_BARRIER);
+    for b in barriers {
+        if let Some(b) = host(b) {
+            made.push(b);
+        }
+    }
+    made
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -925,10 +943,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut host = host_barriers(barriers, |b| host_barrier(list, b));
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -1923,16 +1938,45 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
-            // SAFETY: the title passes the first handle.
-            let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
-        } else {
-            items(handles, count).to_vec()
-        };
+        let (mut few, mut many) = ([0u64; 8], Vec::new());
+        let handles = target_handles(count, handles, one_range, &mut few, &mut many);
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_set_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_set_state(this, |list, s| s.set_targets(list, handles, depth));
+    }
+    /// The handles `targets` is given, copied: into `few` when they are
+    /// eight at most (the most the host binds, and what the title sets
+    /// thousands of times a frame; per-frame review 2026-12-01), else into
+    /// `many`.
+    pub(super) fn target_handles<'a>(
+        count: u32,
+        handles: *const u64,
+        one_range: i32,
+        few: &'a mut [u64; 8],
+        many: &'a mut Vec<u64>,
+    ) -> &'a [u64] {
+        if one_range != 0 && !handles.is_null() {
+            // SAFETY: the title passes the first handle.
+            let first = unsafe { *handles };
+            if let Some(few) = few.get_mut(..count as usize) {
+                for (i, handle) in few.iter_mut().enumerate() {
+                    *handle = first + 128 * i as u64;
+                }
+                few
+            } else {
+                many.extend((0..u64::from(count)).map(|i| first + 128 * i));
+                many
+            }
+        } else {
+            let items = items(handles, count);
+            if let Some(few) = few.get_mut(..items.len()) {
+                few.copy_from_slice(items);
+                few
+            } else {
+                many.extend_from_slice(items);
+                many
+            }
+        }
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2837,5 +2881,113 @@ mod tests {
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
         assert_eq!(release(tex), 0);
+    }
+}
+
+/// The allocations per call taken out of the title's list methods
+/// (per-frame review 2026-12-01), each against the code it replaced.
+#[cfg(all(test, windows))]
+mod allocation_tests {
+    use super::*;
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// `state::targets`'s handles before the review, with `items` as it is.
+    fn old_target_handles(count: u32, handles: *const u64, one_range: i32) -> Vec<u64> {
+        let items = |items: *const u64, count: u32| -> &[u64] {
+            if items.is_null() || count == 0 {
+                return &[];
+            }
+            // SAFETY: the test passes `count` items.
+            unsafe { std::slice::from_raw_parts(items, count as usize) }
+        };
+        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
+            // SAFETY: the title passes the first handle.
+            let first = unsafe { *handles };
+            (0..u64::from(count)).map(|i| first + 128 * i).collect()
+        } else {
+            items(handles, count).to_vec()
+        };
+        handles
+    }
+
+    /// Seeded counts (up to twelve, past the eight held in room), one
+    /// range or not, null or not: the same handles as before.
+    #[test]
+    fn target_handles_as_before() {
+        let mut seed = 0x0005_EED0_F7A2_6E75;
+        for _ in 0..5000 {
+            let r = xorshift(&mut seed);
+            let count = (r % 13) as u32;
+            let given: Vec<u64> = (0..count).map(|_| xorshift(&mut seed) >> 8).collect();
+            let null = r >> 60 == 0;
+            let handles = if null || given.is_empty() {
+                std::ptr::null()
+            } else {
+                given.as_ptr()
+            };
+            // (With one range only the first is read: a list of one.)
+            let one_range = ((r >> 8) % 3) as i32 - 1;
+            let first = [given.first().copied().unwrap_or(0)];
+            let handles = if one_range != 0 && !handles.is_null() {
+                first.as_ptr()
+            } else {
+                handles
+            };
+            let (mut few, mut many) = ([0u64; 8], Vec::new());
+            let new = state::target_handles(count, handles, one_range, &mut few, &mut many);
+            assert_eq!(new, &old_target_handles(count, handles, one_range)[..]);
+        }
+    }
+
+    fn barrier(r: u64) -> Barrier {
+        Barrier {
+            kind: (r % 3) as u32,
+            flags: (r >> 2) as u32 % 2,
+            first: ((r >> 4) % 64 * 8) as This,
+            second: r >> 16,
+            last: r >> 32,
+        }
+    }
+
+    fn words(b: &Barrier) -> (u32, u32, usize, u64, u64) {
+        (b.kind, b.flags, b.first as usize, b.second, b.last)
+    }
+
+    /// Seeded runs of up to forty barriers (past the sixteen held in room),
+    /// some of which the host has no barrier for: the same barriers made,
+    /// and each asked for once, in the same order, as the list collected
+    /// before.
+    #[test]
+    fn host_barriers_as_before() {
+        let mut seed = 0xBA44_1E45_0000_0001;
+        for _ in 0..3000 {
+            let n = xorshift(&mut seed) % 41;
+            let given: Vec<Barrier> = (0..n).map(|_| barrier(xorshift(&mut seed))).collect();
+            // A host barrier of its own for some, none for others.
+            let host = |asked: &mut Vec<usize>, b: &Barrier| -> Option<Barrier> {
+                asked.push(b.first as usize);
+                (!b.second.is_multiple_of(4)).then(|| barrier(b.second ^ b.last))
+            };
+            let mut asked_before = Vec::new();
+            let before: Vec<Barrier> = given
+                .iter()
+                .filter_map(|b| host(&mut asked_before, b))
+                .collect();
+            let mut asked = Vec::new();
+            let made = host_barriers(&given, |b| host(&mut asked, b));
+            assert_eq!(asked, asked_before);
+            assert_eq!(
+                made.iter().map(words).collect::<Vec<_>>(),
+                before.iter().map(words).collect::<Vec<_>>()
+            );
+        }
     }
 }
