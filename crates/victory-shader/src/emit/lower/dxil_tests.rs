@@ -286,3 +286,47 @@ fn scalar_shift_adds_set_scc_to_their_carry() {
     super::TEST_LSHL_ADD_SCC.set(None);
     assert!(!before.contains(&pred::IULT), "as before: {before:?}");
 }
+
+/// A program that writes memory only through `global_store` fences UAVs at its group barriers
+/// (barrier mode 1 | 2 | 8; VIctory-RDNA 7bc31e7), so what a wave stored before the barrier is
+/// visible to the others after it. With `VICTORY_UAV_FENCE_GLOBAL=0`, the group sync and the
+/// shared-memory fence alone (1 | 8), as before.
+#[test]
+fn a_global_store_fences_uavs_at_group_barriers() {
+    // (to title memory at the address in s[0:1], a root constant)
+    let words = [
+        0x7E00_0200, // v_mov_b32 v0, s0
+        0x7E02_0201, // v_mov_b32 v1, s1
+        0x7E04_0285, // v_mov_b32 v2, 5
+        0xDC70_8000, // global_store_dword v[0:1], v2, off
+        0x007D_0200,
+        0xBF8A_0000, // s_barrier
+        S_ENDPGM,
+    ];
+    let lower = || {
+        let constants = RootParam {
+            sgprs: 2,
+            ..root(RootType::Constants, 0, 0)
+        };
+        lower_with(&words, vec![constants], vec![]).unwrap();
+        assert!(INSPECT_OFFSETS.get().is_none());
+    };
+    INSPECT_OFFSETS.set(Some(|m| {
+        let modes: Vec<_> = m
+            .call_args("dx.op.barrier")
+            .map(|a| m.int_value(a[1]))
+            .collect();
+        assert_eq!(modes, [Some(1 | 2 | 8)]);
+    }));
+    lower();
+    super::TEST_UAV_FENCE_GLOBAL.set(Some(false));
+    INSPECT_OFFSETS.set(Some(|m| {
+        let modes: Vec<_> = m
+            .call_args("dx.op.barrier")
+            .map(|a| m.int_value(a[1]))
+            .collect();
+        assert_eq!(modes, [Some(1 | 8)]);
+    }));
+    lower();
+    super::TEST_UAV_FENCE_GLOBAL.set(None);
+}

@@ -2476,6 +2476,42 @@ fn has_memory_or_export_side_effect(inst: &Inst) -> bool {
             && !(name.starts_with("ds_read") || name.starts_with("ds_swizzle") || name.contains("permute"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`uav_fence_global_on`], for its thread only.
+    pub(super) static TEST_UAV_FENCE_GLOBAL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether global and flat stores and atomics count as UAV writes for the UAV fence of group
+/// barriers ([`writes_uav`]; VIctory-RDNA 7bc31e7). `VICTORY_UAV_FENCE_GLOBAL=0`: only image
+/// and buffer ones, as before.
+fn uav_fence_global_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_UAV_FENCE_GLOBAL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UAV_FENCE_GLOBAL").is_none_or(|v| v != "0"))
+}
+
+/// Whether `inst` writes or atomically changes a UAV, so that the program's group barriers
+/// fence UAVs too (`Lower::writes_uavs`): an image, buffer or scalar store or atomic, and
+/// with [`uav_fence_global_on`] a global or flat one. A program writing only through
+/// `global_store` got no UAV fence at its group barriers, so another wave of the group could
+/// read what it wrote before the write was visible (VIctory-RDNA 7bc31e7, its counting part).
+fn writes_uav(inst: &Inst) -> bool {
+    let n = inst.name();
+    match inst.fields {
+        Fields::Image { .. } | Fields::Buffer { .. } => n.contains("store") || n.contains("atomic"),
+        Fields::Smem { .. } if uav_fence_global_on() => n.contains("store") || n.contains("atomic"),
+        Fields::Flat { .. } if uav_fence_global_on() => {
+            n.starts_with("global_") && !n.starts_with("global_load_")
+                || n.starts_with("flat_") && (n.contains("store") || n.contains("atomic"))
+        }
+        _ => false,
+    }
+}
+
 fn whole_wave_side_effect(inst: &Inst) -> bool {
     has_memory_or_export_side_effect(inst)
         || inst.name() == "s_barrier"
@@ -2503,10 +2539,7 @@ impl<'a> Lower<'a> {
             s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
-        });
+        let writes_uavs = insts().any(writes_uav);
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
