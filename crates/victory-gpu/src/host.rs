@@ -3265,6 +3265,11 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Table constant buffers [`HostList::constants`] filled since the list
+    /// last wrote title memory, with their steps' places
+    /// ([`constants_once`]): emptied with `filled`, and wherever steps are
+    /// put in among those recorded ([`put_in`]).
+    constants: ConstantFills<ID3D12Resource>,
     /// Textures whose contents the list brings up to date
     /// ([`HostList::first_use`], [`HostList::used`]): asked for every
     /// texture a draw reads, and never iterated, so with the hash for
@@ -3316,6 +3321,7 @@ impl Deferred {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+        self.constants.clear();
     }
 
     /// What dropping it gives back (`Drop for Deferred`): the chunks of
@@ -3357,6 +3363,7 @@ impl Deferred {
             refreshed,
             gpu_written,
             filled,
+            constants,
             textures,
             writes,
             backs,
@@ -3379,6 +3386,7 @@ impl Deferred {
         refreshed.clear();
         gpu_written.clear();
         filled.clear();
+        constants.clear();
         textures.clear();
         writes.clear();
         backs.clear();
@@ -3394,6 +3402,894 @@ impl Deferred {
 impl Drop for Deferred {
     fn drop(&mut self) {
         self.give_back();
+    }
+}
+
+/// Whether the table constant buffers of a list that show the same bytes
+/// are filled once (`VICTORY_CONSTANTS_ONCE=1`; off by default: a fill for
+/// each, as before; `VICTORY_AB` can name it).
+///
+/// Why (mandy 357c71023; upstream review 2026-12-01): every table a draw
+/// makes afresh has each constant buffer it shows filled at the list's
+/// submission, title memory copied into the list's scratch memory on the
+/// submitting thread ([`HostList::constants`]). Standing in the world, 71 %
+/// of these fills copied bytes their list had filled already since it last
+/// wrote title memory: 11,600 a frame, 5.8 MB (mandy, RTX 3080). Switched
+/// every 20 s in one run there, the lists' steps on the submitting thread
+/// took 0.99 ms a frame less, the frame's median -0.39 ms (+-0.14).
+///
+/// What each slot reads is what it read. A table that asks for the same
+/// bytes (place and length) before the list next writes title memory shows
+/// the earlier fill's memory, and its slot joins that fill's
+/// (`card_steps::FillTo::Slots`): the steps run in their order at
+/// submission, none between the two writes title memory (each that does
+/// empties the table, [`Deferred::title_written`]), so the second fill
+/// would copy the bytes the first did; where the card does the fill, it
+/// makes each of the fill's slots show its copy of them. The ask still
+/// takes its own scratch memory, so that the list's scratch memory, and an
+/// ask that finds none (its slot made null), are as before: only the fill
+/// is left out. Where steps are put in among those recorded ([`put_in`])
+/// the fills' places are forgotten; mandy keeps them, and a place kept there
+/// can name another fill.
+fn constants_once() -> bool {
+    crate::asked_for!("VICTORY_CONSTANTS_ONCE")
+}
+
+/// Table constant buffers a list filled since it last wrote title memory
+/// ([`constants_once`]), by the bytes they hold (title address, bytes): the
+/// buffer and card address they were filled into, and the place among the
+/// list's steps of the fill. `B`, the buffer, is the scratch memory's
+/// resource, or what the tests make in its place.
+struct ConstantFills<B>(
+    std::collections::HashMap<
+        (usize, usize),
+        (B, u64, usize),
+        std::hash::BuildHasherDefault<AddressHash>,
+    >,
+);
+
+impl<B> Default for ConstantFills<B> {
+    fn default() -> Self {
+        ConstantFills(std::collections::HashMap::default())
+    }
+}
+
+impl<B> ConstantFills<B> {
+    /// Forgets them: the list wrote title memory, steps were put in among
+    /// its steps, or it is reset.
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl<B: Clone> ConstantFills<B> {
+    /// One table constant buffer asked of the list ([`HostList::constants`]):
+    /// `len` bytes of title memory at `src`, for `slot`, with the scratch
+    /// memory taken for it (`dst`, its host address; `taken`, its buffer and
+    /// card address). Returns what the slot shows. Without `once`, a fill of
+    /// its own, as before (`old_defer_constants` in the tests); with it, if
+    /// the list filled these bytes since it last wrote title memory, the
+    /// slot joins that fill and shows its memory, and the memory taken goes
+    /// unused. A step at the place kept that is not a fill of these bytes
+    /// is not joined (none is: the places are forgotten wherever steps are
+    /// put in, [`put_in`]; it is checked all the same).
+    fn ask(
+        &mut self,
+        steps: &mut Vec<Step>,
+        once: bool,
+        (dst, src, len): (usize, usize, usize),
+        slot: (usize, u32),
+        taken: (B, u64),
+    ) -> (B, u64) {
+        if once
+            && let Some((buffer, gpu, at)) = self.0.get(&(src, len))
+            && let Some(Step::Fill(_, from, bytes, Some(to))) = steps.get_mut(*at)
+            && (*from, *bytes) == (src, len)
+            && to.add_slot(slot)
+        {
+            return (buffer.clone(), *gpu);
+        }
+        steps.push(Step::Fill(
+            dst,
+            src,
+            len,
+            Some(card_steps::FillTo::Slot(slot.0, slot.1)),
+        ));
+        if once {
+            self.0
+                .insert((src, len), (taken.0.clone(), taken.1, steps.len() - 1));
+        }
+        taken
+    }
+}
+
+/// Puts `put` among `steps` at `at` (at their end, if fewer stand there):
+/// the refreshes [`HostList::take_coming`] found, where the pass that found
+/// them was begun. What `constants` knew of the steps' places is forgotten:
+/// one at `at` or behind it names another step now.
+fn put_in<B>(
+    steps: &mut Vec<Step>,
+    constants: &mut ConstantFills<B>,
+    at: usize,
+    put: impl IntoIterator<Item = Step>,
+) {
+    let at = at.min(steps.len());
+    steps.splice(at..at, put);
+    constants.clear();
+}
+
+/// Tests of `VICTORY_CONSTANTS_ONCE` ([`constants_once`]; mandy 357c71023;
+/// upstream review 2026-12-01): what every slot of a list reads, with the
+/// switch off and on, against the code before.
+#[cfg(test)]
+mod constants_once_review {
+    use super::*;
+    use crate::shadow::Shadow;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    /// A seeded xorshift, for the random cases.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// `HostList::defer_constants` before, on the list's steps: a fill of
+    /// its own for every ask, into the scratch memory `draw.rs` had taken
+    /// for it.
+    fn old_defer_constants(
+        copies: &mut Vec<Step>,
+        dst: *mut u8,
+        src: *const u8,
+        len: usize,
+        slot: (usize, u32),
+    ) {
+        copies.push(Step::Fill(
+            dst as usize,
+            src as usize,
+            len,
+            Some(card_steps::FillTo::Slot(slot.0, slot.1)),
+        ));
+    }
+
+    /// `HostList::take_coming` before, once the refreshes were found: put
+    /// in among the steps, and nothing else.
+    fn old_take_coming(copies: &mut Vec<Step>, at: usize, found: Vec<aside::Refresh>) {
+        let at = at.min(copies.len());
+        copies.splice(
+            at..at,
+            found.into_iter().map(|(shadow, from, to)| {
+                Step::Refresh(shadow, from as usize, (to - from) as usize)
+            }),
+        );
+    }
+
+    /// The model's title memory has this many bytes.
+    const TITLE: usize = 160;
+    /// Where in it the tables' constant buffers lie, and their bytes: few,
+    /// so that the same bytes are asked again, and lie under what is
+    /// written.
+    const PLACES: [usize; 4] = [0, 16, 48, 96];
+    const LENS: [usize; 3] = [16, 32, 64];
+    /// The card address of the model's scratch memory (its host addresses
+    /// begin at 0), and the bytes of each of its buffers.
+    const CARD: u64 = 0x7_0000_0000;
+    const CHUNK: usize = 1024;
+    /// Where the model's host copy lies (refreshes, declared shader writes).
+    const COPY: u64 = 0x9100_0000;
+    /// The random programs of a test ([`program`]).
+    const SEEDS: u64 = 160;
+
+    /// A list's scratch memory as `HostList::scratch_held` hands it out:
+    /// places one after another, in buffers of `CHUNK` bytes numbered from
+    /// 0; an ask whose number `fails` divides finds none.
+    struct Scratch {
+        used: usize,
+        asked: u64,
+        fails: u64,
+    }
+
+    impl Scratch {
+        fn held(&mut self, len: usize) -> Option<(u32, u64, *mut u8)> {
+            self.asked += 1;
+            if self.asked.is_multiple_of(self.fails) {
+                return None;
+            }
+            let len = len.max(1).next_multiple_of(16);
+            if self.used % CHUNK + len > CHUNK {
+                self.used = self.used.next_multiple_of(CHUNK);
+            }
+            let at = self.used;
+            self.used += len;
+            Some(((at / CHUNK) as u32, CARD + at as u64, at as *mut u8))
+        }
+    }
+
+    /// What a list's recording does, as far as its constant buffers go.
+    enum Op {
+        /// A table constant buffer asked (`HostList::constants`): its place
+        /// in title memory, its bytes.
+        Ask(usize, usize),
+        /// A title buffer copy (`HostList::defer_copy`): destination,
+        /// source, bytes. One that goes on where the copy just before it
+        /// ended joins it, as with `VICTORY_JOIN_COPIES=1`.
+        Copy(usize, usize, usize),
+        /// Work that may write title memory (`HostList::defer`): where, how
+        /// many bytes, and what they are xored with.
+        Run(usize, usize, u8),
+        /// A step that writes no title memory: work on host memory, a
+        /// declared shader write, a refresh, or a fill of other scratch
+        /// memory (a place and bytes in title memory, for the last).
+        Other(u8, usize, usize),
+        /// A pass over the heap's views begun aside
+        /// (`HostList::refreshes_coming`): the refreshes it finds.
+        Pass(usize),
+    }
+
+    /// A list's recording, the title memory it is submitted over, and how
+    /// many times it is submitted before the list is reset.
+    struct Recording {
+        title: Vec<u8>,
+        ops: Vec<Op>,
+        times: usize,
+    }
+
+    /// Three recordings of one list, at random: of every 40 ops some 28
+    /// asks, three title writes, and of the rest one pass begun for an even
+    /// `seed` (many asks joined between two clearings), four for an odd one
+    /// (many steps put in before fills).
+    fn program(seed: u64) -> Vec<Recording> {
+        let mut rng = Rng(0x5DEE_CE66_D1CE_4E5B ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let passes = if seed.is_multiple_of(2) { 1 } else { 4 };
+        (0..3)
+            .map(|_| {
+                let title = (0..TITLE).map(|_| rng.next() as u8).collect();
+                let mut ops: Vec<Op> = Vec::new();
+                for _ in 0..20 + rng.below(100) {
+                    let op = match rng.below(40) {
+                        // Half of the tables show one constant buffer (as a
+                        // frame's constants), the others any.
+                        0..=27 if rng.below(2) == 0 => Op::Ask(PLACES[0], LENS[1]),
+                        0..=27 => {
+                            Op::Ask(PLACES[rng.below(4) as usize], LENS[rng.below(3) as usize])
+                        }
+                        28..=29 => match ops.last() {
+                            // Half of them go on where the copy before ended.
+                            Some(&Op::Copy(d, s, n))
+                                if rng.below(2) == 0 && d.max(s) + n + 8 <= TITLE =>
+                            {
+                                Op::Copy(d + n, s + n, 8)
+                            }
+                            _ => {
+                                let n = 8 + rng.below(32) as usize;
+                                Op::Copy(
+                                    rng.below((TITLE - n) as u64) as usize,
+                                    rng.below((TITLE - n) as u64) as usize,
+                                    n,
+                                )
+                            }
+                        },
+                        30 => {
+                            let at = rng.below(TITLE as u64 - 8) as usize;
+                            Op::Run(
+                                at,
+                                1 + rng.below((TITLE - at).min(32) as u64) as usize,
+                                1 + rng.below(255) as u8,
+                            )
+                        }
+                        r if r < 40 - passes => Op::Other(
+                            rng.below(4) as u8,
+                            PLACES[rng.below(4) as usize],
+                            LENS[rng.below(3) as usize],
+                        ),
+                        _ => Op::Pass(rng.below(4) as usize),
+                    };
+                    ops.push(op);
+                }
+                Recording {
+                    title,
+                    ops,
+                    times: 1 + rng.below(2) as usize,
+                }
+            })
+            .collect()
+    }
+
+    /// How the model does a recording.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Way {
+        /// The code before.
+        Old,
+        /// The code now, the switch as given; `None`: switched at random at
+        /// every ask, as `VICTORY_AB` may.
+        Now(Option<bool>),
+        /// Wrong on purpose, switch on: steps put in where a pass was begun
+        /// leave the fills' places as they were (as mandy has it).
+        KeepsPlaces,
+        /// mandy's own (357c71023, with 6fe30fb96's first slot kept in the
+        /// step), switch on: the places kept, as above, and the step at a
+        /// place joined whatever bytes it fills ([`mandy_ask`]).
+        Mandy,
+        /// Wrong on purpose, switch on: a step that writes title memory
+        /// leaves the fills known.
+        KeepsFills,
+    }
+
+    /// mandy's ask (`HostList::constants` of 357c71023 and 6fe30fb96), on
+    /// the model's scratch memory taken first: the step at the place kept
+    /// for these bytes is joined if it is a fill whose slots the card makes
+    /// show its bytes, without asking what it fills.
+    fn mandy_ask(
+        fills: &mut ConstantFills<u32>,
+        steps: &mut Vec<Step>,
+        (dst, src, len): (usize, usize, usize),
+        slot: (usize, u32),
+        taken: (u32, u64),
+    ) -> (u32, u64) {
+        if let Some(&(buffer, gpu, at)) = fills.0.get(&(src, len))
+            && let Some(Step::Fill(_, _, _, Some(to))) = steps.get_mut(at)
+            && to.add_slot(slot)
+        {
+            return (buffer, gpu);
+        }
+        steps.push(Step::Fill(
+            dst,
+            src,
+            len,
+            Some(card_steps::FillTo::Slot(slot.0, slot.1)),
+        ));
+        fills
+            .0
+            .insert((src, len), (taken.0, taken.1, steps.len() - 1));
+        taken
+    }
+
+    /// A list as the model has it.
+    struct List {
+        steps: Vec<Step>,
+        fills: ConstantFills<u32>,
+        scratch: Scratch,
+        /// The refreshes of a pass begun aside, and where they go
+        /// (`HostList::coming`).
+        coming: Option<(usize, Vec<aside::Refresh>)>,
+        /// Each slot asked, in order: what it shows (buffer, card address;
+        /// `None`: it was made null), and its bytes.
+        shown: Vec<((usize, u32), Option<(u32, u64)>, usize)>,
+        /// Title memory, as the steps run over it at submission.
+        memory: Arc<Mutex<Vec<u8>>>,
+        /// Refreshes put in before the last of the steps, so far.
+        put_early: usize,
+    }
+
+    /// `Deferred::title_written`, of what the model has.
+    fn title_written(list: &mut List, way: Way) {
+        if way != Way::KeepsFills {
+            list.fills.clear();
+        }
+    }
+
+    /// `HostList::take_coming`, once the refreshes are found.
+    fn take_coming(list: &mut List, way: Way) {
+        let Some((at, found)) = list.coming.take() else {
+            return;
+        };
+        if at < list.steps.len() && !found.is_empty() {
+            list.put_early += 1;
+        }
+        match way {
+            Way::Old | Way::KeepsPlaces | Way::Mandy => old_take_coming(&mut list.steps, at, found),
+            Way::Now(_) | Way::KeepsFills => put_in(
+                &mut list.steps,
+                &mut list.fills,
+                at,
+                found.into_iter().map(|(shadow, from, to)| {
+                    Step::Refresh(shadow, from as usize, (to - from) as usize)
+                }),
+            ),
+        }
+    }
+
+    /// Does `op` to `list`, as the code `way` names does it.
+    fn apply(list: &mut List, op: &Op, way: Way, flips: &mut Rng, shadow: &Arc<Shadow>) {
+        match *op {
+            Op::Ask(at, len) => {
+                let n = list.shown.len();
+                let slot = (0x5_0000_0000 + n % 3 * 0x1000, n as u32);
+                let once = match way {
+                    Way::Old => false,
+                    Way::Now(on) => on.unwrap_or_else(|| flips.below(2) == 0),
+                    Way::KeepsPlaces | Way::Mandy | Way::KeepsFills => true,
+                };
+                // As `HostList::constants_as`: the scratch memory first, then
+                // the ask. Before, `draw.rs` took the memory, then
+                // `HostList::defer_constants` recorded the fill.
+                let shown = list.scratch.held(len).map(|(buffer, gpu, dst)| match way {
+                    Way::Old => {
+                        old_defer_constants(&mut list.steps, dst, at as *const u8, len, slot);
+                        (buffer, gpu)
+                    }
+                    Way::Mandy => mandy_ask(
+                        &mut list.fills,
+                        &mut list.steps,
+                        (dst as usize, at, len),
+                        slot,
+                        (buffer, gpu),
+                    ),
+                    _ => list.fills.ask(
+                        &mut list.steps,
+                        once,
+                        (dst as usize, at, len),
+                        slot,
+                        (buffer, gpu),
+                    ),
+                });
+                list.shown.push((slot, shown, len));
+            }
+            Op::Copy(dst, src, len) => {
+                // As `HostList::defer_copy` (with `VICTORY_JOIN_COPIES=1`).
+                if let Some(Step::Copy(d, s, n)) = list.steps.last_mut()
+                    && continues((*d, *s, *n), (dst, src, len))
+                {
+                    *n += len;
+                    return;
+                }
+                list.steps.push(Step::Copy(dst, src, len));
+                title_written(list, way);
+            }
+            Op::Run(at, len, x) => {
+                let memory = list.memory.clone();
+                list.steps.push(Step::Run(Box::new(move || {
+                    for b in &mut memory.lock().unwrap()[at..at + len] {
+                        *b ^= x;
+                    }
+                })));
+                title_written(list, way);
+            }
+            Op::Other(kind, at, len) => list.steps.push(match kind {
+                0 => Step::Host(Box::new(|| {}), (0, 0)),
+                1 => Step::GpuWrite(shadow.clone(), COPY as usize + at, len),
+                2 => Step::Refresh(shadow.clone(), COPY as usize + at, len),
+                _ => Step::Fill(1 << 40, at, len, None),
+            }),
+            Op::Pass(found) => {
+                // As `HostList::refreshes_coming`.
+                take_coming(list, way);
+                let found = (0..found as u64)
+                    .map(|k| (shadow.clone(), COPY + k * 64, COPY + k * 64 + 64))
+                    .collect();
+                list.coming = Some((list.steps.len(), found));
+            }
+        }
+    }
+
+    /// What a slot reads: on the CPU, the scratch memory its card address
+    /// names, as the fills left it (`None`: the slot was made null); with
+    /// the card's steps (`VICTORY_CARD_STEPS`), the bytes the card makes it
+    /// show, those its fill read (`None`: no fill makes it show any).
+    type Read = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+    /// What each slot asked so far reads once the list's steps have run
+    /// `times` times over title memory that held `title` at submission: in
+    /// their order, as `HostList::run_deferred` runs them, a copy and a run
+    /// writing title memory, a fill copying it.
+    fn reads(list: &List, title: &[u8], times: usize) -> Vec<Read> {
+        *list.memory.lock().unwrap() = title.to_vec();
+        // (Memory no fill wrote reads as this.)
+        let mut scratch = vec![0xEE; list.scratch.used];
+        let mut card: HashMap<(usize, u32), Vec<u8>> = HashMap::new();
+        for _ in 0..times {
+            for step in &list.steps {
+                match step {
+                    &Step::Copy(dst, src, len) => {
+                        list.memory.lock().unwrap().copy_within(src..src + len, dst)
+                    }
+                    Step::Run(work) => work(),
+                    Step::Fill(dst, src, len, Some(to)) => {
+                        let bytes = list.memory.lock().unwrap()[*src..*src + *len].to_vec();
+                        scratch[*dst..*dst + *len].copy_from_slice(&bytes);
+                        to.each_slot(|heap, index| {
+                            card.insert((heap, index), bytes.clone());
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        list.shown
+            .iter()
+            .map(|&(slot, shown, len)| {
+                let cpu = shown.map(|(buffer, gpu)| {
+                    let at = (gpu - CARD) as usize;
+                    assert_eq!(
+                        buffer as usize,
+                        at / CHUNK,
+                        "a slot is given the buffer its memory lies in"
+                    );
+                    scratch[at..at + len].to_vec()
+                });
+                (cpu, card.get(&slot).cloned())
+            })
+            .collect()
+    }
+
+    /// A step as the tests compare it: what it is, its numbers, its slots.
+    type Described = (u8, usize, usize, usize, Vec<(usize, u32)>);
+
+    fn described(step: &Step) -> Described {
+        match step {
+            &Step::Copy(dst, src, len) => (0, dst, src, len, Vec::new()),
+            Step::Fill(dst, src, len, to) => {
+                let mut slots = Vec::new();
+                if let Some(to) = to {
+                    to.each_slot(|heap, index| slots.push((heap, index)));
+                }
+                let kind = match to {
+                    None => 1,
+                    Some(card_steps::FillTo::Slot(..)) => 2,
+                    Some(card_steps::FillTo::Slots(_)) => 3,
+                    Some(card_steps::FillTo::Buffer(_)) => 4,
+                };
+                (kind, *dst, *src, *len, slots)
+            }
+            Step::Refresh(shadow, at, len) => {
+                (5, Arc::as_ptr(shadow) as usize, *at, *len, Vec::new())
+            }
+            Step::Run(_) => (6, 0, 0, 0, Vec::new()),
+            Step::Host(_, (from, to)) => (7, *from, *to, 0, Vec::new()),
+            Step::GpuWrite(shadow, at, len) => {
+                (8, Arc::as_ptr(shadow) as usize, *at, *len, Vec::new())
+            }
+            Step::Texture(_) | Step::Plane(..) | Step::Placed(_) => (9, 0, 0, 0, Vec::new()),
+        }
+    }
+
+    /// What the model saw of a program done one way.
+    #[derive(Default)]
+    struct Trace {
+        /// What each slot asked reads, after each op and at each
+        /// submission.
+        reads: Vec<Vec<Read>>,
+        /// The list's steps, after each op and at each close.
+        steps: Vec<Vec<Described>>,
+        /// Each slot asked and what it shows, after each op and at each
+        /// close.
+        shown: Vec<Vec<((usize, u32), Option<(u32, u64)>)>>,
+        /// Constant-buffer fills at the lists' closes, slots asked that were
+        /// not made null, refreshes put in before the last step.
+        fills: usize,
+        asked: usize,
+        put_early: usize,
+    }
+
+    /// Does `program` the way `way` names, ops and submissions, the list
+    /// reset after each recording and recorded again.
+    fn play(program: &[Recording], way: Way, seed: u64, shadow: &Arc<Shadow>) -> Trace {
+        let mut flips = Rng(0xA076_1D64_78BD_642F ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut list = List {
+            steps: Vec::new(),
+            fills: ConstantFills::default(),
+            scratch: Scratch {
+                used: 0,
+                asked: 0,
+                fails: 23,
+            },
+            coming: None,
+            shown: Vec::new(),
+            memory: Arc::new(Mutex::new(Vec::new())),
+            put_early: 0,
+        };
+        let mut trace = Trace::default();
+        for recording in program {
+            for op in &recording.ops {
+                apply(&mut list, op, way, &mut flips, shadow);
+                trace.reads.push(reads(&list, &recording.title, 1));
+                trace.steps.push(list.steps.iter().map(described).collect());
+                trace.shown.push(
+                    list.shown
+                        .iter()
+                        .map(|&(slot, shown, _)| (slot, shown))
+                        .collect(),
+                );
+            }
+            // Closed (`HostList::close`), submitted, then reset
+            // (`HostList::reset`, `Deferred::clear`).
+            take_coming(&mut list, way);
+            trace.steps.push(list.steps.iter().map(described).collect());
+            trace.shown.push(
+                list.shown
+                    .iter()
+                    .map(|&(slot, shown, _)| (slot, shown))
+                    .collect(),
+            );
+            for times in 1..=recording.times {
+                trace.reads.push(reads(&list, &recording.title, times));
+            }
+            trace.fills += list
+                .steps
+                .iter()
+                .filter(|s| matches!(s, Step::Fill(_, _, _, Some(_))))
+                .count();
+            trace.asked += list.shown.iter().filter(|s| s.1.is_some()).count();
+            list.coming = None;
+            list.steps.clear();
+            list.fills.clear();
+            list.scratch.used = 0;
+            list.shown.clear();
+        }
+        trace.put_early = list.put_early;
+        trace
+    }
+
+    /// The first place where two programs' reads differ.
+    fn differs(a: &[Vec<Read>], b: &[Vec<Read>]) -> Option<usize> {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).position(|(a, b)| a != b)
+    }
+
+    /// The same random recordings done as before, and now with the switch
+    /// off, on, and switched at random at every ask: after every op of
+    /// every recording, and at its submissions (once or twice, then the list
+    /// is reset and recorded again), every slot reads the bytes it read
+    /// before, on the CPU and with the card's steps. Off, the steps and
+    /// what each slot shows are those before, to the last; on, only
+    /// constant-buffer fills are fewer, each slot asked in one of them.
+    /// The recordings ask for the same bytes again and again, between copies
+    /// (some joined) and runs that write title memory, steps that write
+    /// none, and passes over the heap begun aside, whose refreshes are put
+    /// in where they were begun when the next one begins or the list
+    /// closes; some asks find no scratch memory.
+    #[test]
+    fn every_slot_reads_the_bytes_it_read_before_with_the_switch_off_or_on() {
+        let data = Box::leak(vec![0u8; 64].into_boxed_slice()).as_mut_ptr();
+        let shadow = Shadow::unbacked(COPY, data, 1 << 16, false);
+        let (mut asked, mut fills, mut put_early) = (0, 0, 0);
+        for seed in 1..=SEEDS {
+            let program = program(seed);
+            let old = play(&program, Way::Old, seed, &shadow);
+            // The model agrees with itself: the card's bytes are the CPU's.
+            for (k, reads) in old.reads.iter().enumerate() {
+                for (cpu, card) in reads.iter().filter(|r| r.0.is_some()) {
+                    assert_eq!(cpu, card, "seed {seed}, at {k}: before, the card's bytes");
+                }
+            }
+            let off = play(&program, Way::Now(Some(false)), seed, &shadow);
+            assert!(
+                off.steps == old.steps,
+                "seed {seed}: off, the steps as before"
+            );
+            assert!(
+                off.shown == old.shown,
+                "seed {seed}: off, what each slot shows as before"
+            );
+            assert_eq!(differs(&off.reads, &old.reads), None, "seed {seed}: off");
+            for way in [Way::Now(Some(true)), Way::Now(None)] {
+                let now = play(&program, way, seed, &shadow);
+                assert_eq!(
+                    differs(&now.reads, &old.reads),
+                    None,
+                    "seed {seed}: {way:?}"
+                );
+                for (k, (steps, before)) in now.steps.iter().zip(&old.steps).enumerate() {
+                    let others = |all: &[Described]| -> Vec<Described> {
+                        all.iter()
+                            .filter(|s| !(2..=3).contains(&s.0))
+                            .cloned()
+                            .collect()
+                    };
+                    assert!(
+                        others(steps) == others(before),
+                        "seed {seed}, {way:?}, at {k}: only the fills differ"
+                    );
+                    assert!(steps.len() <= before.len());
+                }
+                for (k, (shown, steps)) in now.shown.iter().zip(&now.steps).enumerate() {
+                    let mut asked: Vec<(usize, u32)> = shown
+                        .iter()
+                        .filter(|s| s.1.is_some())
+                        .map(|s| s.0)
+                        .collect();
+                    let mut filled: Vec<(usize, u32)> =
+                        steps.iter().flat_map(|s| s.4.iter().copied()).collect();
+                    asked.sort_unstable();
+                    filled.sort_unstable();
+                    assert_eq!(
+                        filled, asked,
+                        "seed {seed}, {way:?}, at {k}: each slot asked in one fill"
+                    );
+                }
+                assert_eq!(now.asked, old.asked);
+                if way == Way::Now(Some(true)) {
+                    (asked, fills, put_early) = (
+                        asked + now.asked,
+                        fills + now.fills,
+                        put_early + now.put_early,
+                    );
+                }
+            }
+        }
+        // What was tried: more than two in five asks joined a fill, and
+        // refreshes were put in before fills often.
+        eprintln!(
+            "switch on: {fills} fills for {asked} asks; refreshes put in before the last step {put_early} times"
+        );
+        assert!(fills * 5 < asked * 3, "{fills} fills for {asked} asks");
+        assert!(put_early > 100, "{put_early}");
+    }
+
+    /// The comparison above catches a table kept where it must not be:
+    /// steps put in where a pass was begun with the fills' places kept (a
+    /// later ask then joins the step that stands at the place now: with the
+    /// fill's bytes checked, one of the same bytes asked before a title
+    /// write; in mandy's code, any fill), or a step that writes title memory
+    /// with the fills kept. Each reads other bytes than before in some of
+    /// the same recordings.
+    #[test]
+    fn a_table_kept_past_steps_put_in_or_title_writes_reads_other_bytes() {
+        let data = Box::leak(vec![0u8; 64].into_boxed_slice()).as_mut_ptr();
+        let shadow = Shadow::unbacked(COPY, data, 1 << 16, false);
+        for way in [Way::KeepsPlaces, Way::Mandy, Way::KeepsFills] {
+            let caught = (1..=SEEDS)
+                .filter(|&seed| {
+                    let program = program(seed);
+                    let old = play(&program, Way::Old, seed, &shadow);
+                    differs(&play(&program, way, seed, &shadow).reads, &old.reads).is_some()
+                })
+                .count();
+            eprintln!("{way:?}: other bytes read in {caught} of {SEEDS} programs");
+            assert!(caught > 0, "{way:?}: never caught");
+        }
+    }
+
+    /// mandy's `constant_buffers_with_the_same_bytes_share_one_fill_until_title_memory_is_written`
+    /// on the model's scratch memory: with the switch on, the same bytes
+    /// shown by several tables of a list are filled once, into memory every
+    /// slot shows; bytes asked again after the list wrote title memory, or
+    /// other bytes, get a fill of their own; off, every ask has its own.
+    #[test]
+    fn the_same_bytes_share_one_fill_until_title_memory_is_written() {
+        for once in [false, true] {
+            let mut steps = Vec::new();
+            let mut fills = ConstantFills::<u32>::default();
+            let mut scratch = Scratch {
+                used: 0,
+                asked: 0,
+                fails: u64::MAX,
+            };
+            let mut ask = |steps: &mut Vec<Step>,
+                           fills: &mut ConstantFills<u32>,
+                           len: usize,
+                           slot: (usize, u32)| {
+                let (buffer, gpu, dst) = scratch.held(len).unwrap();
+                fills.ask(
+                    steps,
+                    once,
+                    (dst as usize, 0x4000, len),
+                    slot,
+                    (buffer, gpu),
+                )
+            };
+            let (_, a) = ask(&mut steps, &mut fills, 256, (1, 10));
+            let (_, b) = ask(&mut steps, &mut fills, 256, (1, 11));
+            let (_, c) = ask(&mut steps, &mut fills, 128, (2, 3));
+            assert_eq!(
+                a == b,
+                once,
+                "the second ask shows the first fill's memory, with the switch on"
+            );
+            assert_ne!(a, c, "other bytes have their own");
+            let first = if once {
+                vec![(1, 10), (1, 11)]
+            } else {
+                vec![(1, 10)]
+            };
+            let mut wanted = vec![(0x4000, 256, first)];
+            if !once {
+                wanted.push((0x4000, 256, vec![(1, 11)]));
+            }
+            wanted.push((0x4000, 128, vec![(2, 3)]));
+            let constant_fills = |steps: &[Step]| -> Vec<(usize, usize, Vec<(usize, u32)>)> {
+                steps
+                    .iter()
+                    .filter(|s| matches!(s, Step::Fill(..)))
+                    .map(described)
+                    .map(|(_, _, src, len, slots)| (src, len, slots))
+                    .collect()
+            };
+            assert_eq!(constant_fills(&steps), wanted);
+            // A step that writes title memory: what was filled before may not
+            // be what title memory holds after it.
+            steps.push(Step::Copy(0x4000, 0x8000, 64));
+            fills.clear();
+            let (_, d) = ask(&mut steps, &mut fills, 256, (1, 12));
+            assert_ne!(
+                a, d,
+                "asked again after title memory was written: a fill of its own"
+            );
+            assert_eq!(constant_fills(&steps).len(), wanted.len() + 1);
+        }
+    }
+
+    /// mandy's test of the fills (357c71023), on a device and the list's own
+    /// scratch memory: as above, and once run, each slot's memory holds the
+    /// bytes title memory held at its place among the steps.
+    #[test]
+    fn constant_buffers_with_the_same_bytes_share_one_fill_until_title_memory_is_written() {
+        let Some(host) = host() else {
+            eprintln!("no D3D12 device; constant buffer fills not tested");
+            return;
+        };
+        for once in [false, true] {
+            // Title memory: the bytes asked for, and what a title copy puts
+            // over them.
+            let title: &'static mut [u8] = Box::leak(vec![0u8; 1024].into_boxed_slice());
+            // (Bytes 512 apart differ.)
+            for (i, b) in title.iter_mut().enumerate() {
+                *b = (i * 7 + (i >> 8) * 41 + 3) as u8;
+            }
+            let was = title[..256].to_vec();
+            assert_ne!(was[..], title[512..768]);
+            let src = title.as_ptr();
+            let list = host.new_list().unwrap();
+            let a = list.constants_as(once, src, 256, (1, 10)).expect("scratch");
+            let b = list.constants_as(once, src, 256, (1, 11)).expect("scratch");
+            let c = list.constants_as(once, src, 128, (2, 3)).expect("scratch");
+            assert_eq!(
+                a.1 == b.1,
+                once,
+                "the second ask shows the first fill's memory, with the switch on"
+            );
+            assert_ne!(a.1, c.1, "other bytes have their own");
+            let fills = |list: &HostList| {
+                list.deferred()
+                    .copies
+                    .iter()
+                    .filter(|s| matches!(s, Step::Fill(..)))
+                    .count()
+            };
+            assert_eq!(fills(&list), if once { 2 } else { 3 });
+            // SAFETY: inside the leaked title memory.
+            list.defer_copy(title.as_mut_ptr(), unsafe { src.add(512) }, 256);
+            let d = list.constants_as(once, src, 256, (1, 12)).expect("scratch");
+            assert_ne!(
+                a.1, d.1,
+                "asked again after title memory was written: a fill of its own"
+            );
+            assert_eq!(fills(&list), if once { 3 } else { 4 });
+            // What each slot's memory holds once the list has run.
+            let shown = [(&a, 256), (&b, 256), (&c, 128), (&d, 256)];
+            let (out, out_data) = host.shared_buffer(4 * 256).unwrap();
+            // SAFETY: an open list; live buffers that hold the ranges.
+            unsafe {
+                for (k, ((buffer, gpu), len)) in shown.iter().enumerate() {
+                    let at = gpu - buffer.GetGPUVirtualAddress();
+                    list.list
+                        .CopyBufferRegion(&out, k as u64 * 256, buffer, at, *len);
+                }
+            }
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(host.log_messages(), None);
+            // SAFETY: the shared buffer's mapping.
+            let got = unsafe { std::slice::from_raw_parts(out_data, 4 * 256) };
+            let after = title[..256].to_vec();
+            assert_ne!(was, after);
+            assert!(got[..256] == was[..], "once {once}: the first slot");
+            assert!(got[256..512] == was[..], "once {once}: the second");
+            assert!(got[512..640] == was[..128], "once {once}: other bytes");
+            assert!(got[768..] == after[..], "once {once}: after the title copy");
+            list.reset();
+        }
     }
 }
 
@@ -3585,6 +4481,7 @@ mod deferred_review {
             refreshed,
             gpu_written,
             filled,
+            constants,
             textures,
             writes,
             backs,
@@ -3607,6 +4504,7 @@ mod deferred_review {
             && refreshed.is_empty()
             && gpu_written.is_empty()
             && filled.is_empty()
+            && constants.0.is_empty()
             && textures.is_empty()
             && writes.is_empty()
             && backs.is_empty()
@@ -8307,10 +9205,15 @@ impl HostList {
         };
         let found = coming.wait();
         let mut deferred = self.deferred();
-        let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        let deferred = &mut *deferred;
+        put_in(
+            &mut deferred.copies,
+            &mut deferred.constants,
+            at,
+            found.into_iter().map(|(shadow, from, to)| {
+                Step::Refresh(shadow, from as usize, (to - from) as usize)
+            }),
+        );
     }
 
     /// A new host list for one of the title's lists (`crate::list::detach`),
@@ -9191,12 +10094,43 @@ impl HostList {
         Some(gpu)
     }
 
-    /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
-    /// title heap's address, and the slot) shows.
-    pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
-        self.deferred()
-            .copies
-            .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
+    /// The memory a table constant buffer of `len` bytes at `src` shows
+    /// (its buffer and card address), filled at the list's submission as
+    /// [`HostList::defer_fill`] does, for upload memory that only `slot` (a
+    /// title heap's address, and the slot) shows. `None`: no scratch memory
+    /// for it. With [`constants_once`], bytes the list filled since it last
+    /// wrote title memory are not filled again: `slot` shows that fill's
+    /// memory ([`ConstantFills::ask`]).
+    pub(crate) fn constants(
+        &self,
+        src: *const u8,
+        len: usize,
+        slot: (usize, u32),
+    ) -> Option<(ID3D12Resource, u64)> {
+        self.constants_as(constants_once(), src, len, slot)
+    }
+
+    /// [`HostList::constants`], filled once or not as `once` says. The
+    /// scratch memory is taken first, for every ask, as `draw.rs` took it
+    /// before (`HostList::defer_constants`, `old_defer_constants` in the
+    /// tests).
+    fn constants_as(
+        &self,
+        once: bool,
+        src: *const u8,
+        len: usize,
+        slot: (usize, u32),
+    ) -> Option<(ID3D12Resource, u64)> {
+        let (buffer, gpu, dst) = self.scratch_held(len as u64)?;
+        let mut deferred = self.deferred();
+        let deferred = &mut *deferred;
+        Some(deferred.constants.ask(
+            &mut deferred.copies,
+            once,
+            (dst as usize, src as usize, len),
+            slot,
+            (buffer, gpu),
+        ))
     }
 
     /// As [`HostList::defer_fill`], for the beginning of a buffer
