@@ -31,6 +31,12 @@ mod paired;
 pub(super) use paired::{accesses_lds, supports_paired_lds};
 #[cfg(test)]
 mod dxil_tests;
+/// Float compares and NaN tests by the bits ([`nan_exact`]), a child module so it shares the
+/// emitter's state.
+mod nan_exact;
+#[cfg(test)]
+pub(super) use nan_exact::TEST_NAN_EXACT;
+use nan_exact::nan_exact;
 
 type Why = &'static str;
 
@@ -5368,7 +5374,13 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.f32(0);
         if !nan_scrub_holds_infinity() {
             // |f| >= inf, unordered: true for NaN too (an infinity alone whitened the picture).
-            let bad = self.s.m.cmp(c, pred::UGE, a, inf);
+            // By the bits with [`nan_exact`]: fast math may fold the unordered compare to an
+            // ordered one that lets a NaN by.
+            let bad = if nan_exact() {
+                self.nan_or_infinite(f)
+            } else {
+                self.s.m.cmp(c, pred::UGE, a, inf)
+            };
             return self.s.m.select(c, bad, zero, f);
         }
         // An infinity is the brightest a colour can be, and made 0 it was the darkest (mandy:
@@ -12503,7 +12515,12 @@ impl<'a> Lower<'a> {
             let t = self.binary(35, a, lo);
             let t = self.binary(36, t, hi);
             let r = self.s.m.cast(c, Cast::FpToSi, t, i32t);
-            let nan = self.s.m.cmp(c, pred::UNO, a, a);
+            // (By its bits with [`nan_exact`]: an unordered fcmp may be folded away.)
+            let nan = if nan_exact() {
+                self.is_nan_f32(a)
+            } else {
+                self.s.m.cmp(c, pred::UNO, a, a)
+            };
             let z = self.s.m.i32(0);
             let r = self.s.m.select(c, nan, z, r);
             return self.write_half(inst, r, guard);
@@ -13306,7 +13323,9 @@ impl<'a> Lower<'a> {
                 } else {
                     (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?)
                 };
-                if op == "lg" {
+                if let Some(r) = nan_exact().then(|| self.exact_fcmp(op, a, b)).flatten() {
+                    r
+                } else if op == "lg" {
                     // Ordered and not equal, false for a NaN, as `olt | ogt`.
                     // `fcmp one` means the same, but the AMD D3D12 driver
                     // runs it as unordered (true for a NaN) where NVIDIA
@@ -16699,7 +16718,7 @@ mod tests {
         lower_valu(body).map(|_| ())
     }
 
-    fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    pub(super) fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
         let mut words = vec![
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0

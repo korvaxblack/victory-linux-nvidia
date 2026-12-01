@@ -3,7 +3,7 @@
 //! asset policy's size limit for one file (`xtask`).
 
 use super::Lowered;
-use super::tests::{INSPECT_OFFSETS, S_ENDPGM, lower_with, root};
+use super::tests::{INSPECT_OFFSETS, S_ENDPGM, lower_valu, lower_with, root};
 use crate::emit::bitcode::Module;
 use crate::native::{ResourceType, RootType, UsedResource};
 
@@ -99,4 +99,56 @@ fn shadow_ray_programs_are_told_by_name() {
     assert!(OCCLUSION.get());
     drop(rays);
     assert!(!OCCLUSION.get());
+}
+
+thread_local! {
+    /// The compare predicates of the last module [`INSPECT_OFFSETS`] was shown.
+    static PREDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `v_cmp_<op>_f32_e64 s20, v1, v2` (VOPC opcode `op` in VOP3) and `v0` = whether it held: the
+/// compare predicates of its lowering.
+fn compare_preds(op: u32) -> Vec<u8> {
+    INSPECT_OFFSETS.set(Some(|m| PREDS.set(m.cmp_preds().collect())));
+    lower_valu(&[
+        0xD400_0014 | op << 16,
+        0x0202_0501, // s20, v1, v2 (src2 0, unused)
+        0xD501_0000, // v_cndmask_b32_e64 v0, 0, 1, s20
+        0x0051_0280,
+    ])
+    .unwrap();
+    assert!(INSPECT_OFFSETS.get().is_none());
+    PREDS.take()
+}
+
+/// With `VICTORY_NAN_EXACT` (on) every f32 compare but `f` and `tru` tells a NaN by its bits:
+/// no unordered `fcmp`, and no `ord`, is left for the NVIDIA driver's fast math to fold (mandy
+/// a4fcebbf1). Off, the unordered forms are as before.
+#[test]
+fn float_compares_tell_a_nan_by_its_bits() {
+    use crate::emit::bitcode::pred;
+    let float_unordered = |p: &u8| (pred::ORD..=pred::UNE).contains(p);
+    // (VOPC opcodes 0x01-0x0e: lt eq le gt lg ge o u nge nlg ngt nle neq nlt)
+    for op in 0x01..=0x0e {
+        let preds = compare_preds(op);
+        assert!(
+            !preds.iter().any(float_unordered),
+            "compare {op:#04x}: {preds:?}"
+        );
+        // (`o` and `u` are the NaN test alone; the others an ordered compare besides)
+        assert!(preds.contains(&pred::IUGT), "compare {op:#04x}: {preds:?}");
+    }
+    super::TEST_NAN_EXACT.set(Some(false));
+    for (op, want) in [
+        (0x07, pred::ORD),
+        (0x08, pred::UNO),
+        (0x0d, pred::UNE),
+        (0x09, pred::ULT),
+    ] {
+        assert!(
+            compare_preds(op).contains(&want),
+            "compare {op:#04x} as before"
+        );
+    }
+    super::TEST_NAN_EXACT.set(None);
 }

@@ -47,7 +47,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 40] = [
+const KEYED: [&str; 41] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -73,6 +73,7 @@ const KEYED: [&str; 40] = [
     "VICTORY_NAN_SCRUB",
     "VICTORY_NAN_SCRUB_BITS",
     "VICTORY_NAN_SCRUB_INF",
+    "VICTORY_NAN_EXACT",
     "VICTORY_MEMORY_NEAR",
     "VICTORY_MESH_LINK",
     "VICTORY_QUAD_DIVERGENT",
