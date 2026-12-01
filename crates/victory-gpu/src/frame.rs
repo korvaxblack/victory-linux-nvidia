@@ -516,15 +516,24 @@ mod tests {
         let both = |kind: u32, timeout_ms: u32, flags: u32| {
             let old = answer(old_wait, kind, timeout_ms, flags);
             let new = answer(wait, kind, timeout_ms, flags);
-            assert_eq!(new, old, "kind {kind}, time-out {timeout_ms} ms, flags {flags:#x}");
+            assert_eq!(
+                new, old,
+                "kind {kind}, time-out {timeout_ms} ms, flags {flags:#x}"
+            );
             new
         };
         // Fixed cases: a poll and a wait of 1 ms, for the origin without and
         // with a token on time-out, and for the flip.
         for timeout_ms in [0, 1] {
             assert_eq!(both(ORIGIN, timeout_ms, 0), (TIMEOUT, None, 0, true));
-            assert_eq!(both(ORIGIN, timeout_ms, TOKEN_ON_TIMEOUT), (TIMEOUT, Some(1), 1, true));
-            assert_eq!(both(2, timeout_ms, TOKEN_ON_TIMEOUT), (TIMEOUT, None, 0, true));
+            assert_eq!(
+                both(ORIGIN, timeout_ms, TOKEN_ON_TIMEOUT),
+                (TIMEOUT, Some(1), 1, true)
+            );
+            assert_eq!(
+                both(2, timeout_ms, TOKEN_ON_TIMEOUT),
+                (TIMEOUT, None, 0, true)
+            );
         }
         // Seeded pseudo-random ones: kinds (3 and on count as the flip),
         // polls and waits of 1 or 2 ms, flags.
@@ -534,8 +543,16 @@ mod tests {
             seed ^= seed >> 7;
             seed ^= seed << 17;
             let kind = (seed % 5) as u32;
-            let timeout_ms = if seed >> 8 & 3 == 0 { 1 + (seed >> 10 & 1) as u32 } else { 0 };
-            let token_on_timeout = if seed >> 12 & 7 == 0 { TOKEN_ON_TIMEOUT } else { 0 };
+            let timeout_ms = if seed >> 8 & 3 == 0 {
+                1 + (seed >> 10 & 1) as u32
+            } else {
+                0
+            };
+            let token_on_timeout = if seed >> 12 & 7 == 0 {
+                TOKEN_ON_TIMEOUT
+            } else {
+                0
+            };
             let (hr, ..) = both(kind, timeout_ms, token_on_timeout | (seed >> 16 & 1) as u32);
             assert_eq!(hr, TIMEOUT);
         }
