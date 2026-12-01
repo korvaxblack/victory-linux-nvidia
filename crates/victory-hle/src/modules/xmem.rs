@@ -3166,8 +3166,22 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Tests that hand out or free physical pages share this; the one that
+    /// reads a view while it is remapped takes it alone (a page handed out or
+    /// freed by another test meanwhile read as 0 there, under Wine, when the
+    /// tests ran side by side). Test hygiene only: no title path takes it.
+    static PAGE_TESTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    pub(crate) fn pages_shared() -> std::sync::RwLockReadGuard<'static, ()> {
+        PAGE_TESTS.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pages_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
+        PAGE_TESTS.write().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.
@@ -3351,6 +3365,7 @@ mod tests {
 
     #[test]
     fn the_32_bit_heap_gets_its_slices_in_address_order() {
+        let _pages = pages_shared();
         // As the title's heap: a 32-bit reservation of 64 KiB pages, all of
         // its pages from one call, mapped piece by piece in another order.
         // The title's own kind: reserve and 0x40000, no 64 KiB page bits.
@@ -3399,6 +3414,7 @@ mod tests {
 
     #[test]
     fn physical_pages_map_alias_and_unmap() {
+        let _pages = pages_shared();
         let mut pages = [0usize; 3];
         let mut n = 3;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
@@ -3481,6 +3497,7 @@ mod tests {
     /// what stays of a lazy view cut in two stays lazy.
     #[test]
     fn lazy_views_are_mapped_when_touched() {
+        let _pages = pages_shared();
         victory_gpu::use_lazy_views(materialize);
         let mut pages = [0usize; 3];
         let mut n = 3;
@@ -3568,6 +3585,7 @@ mod tests {
     /// a view as any other from then on.
     #[test]
     fn views_in_the_books_alone_are_read_from_their_pages() {
+        let _pages = pages_shared();
         use_soft_views();
         let counted = |what: Soft| SOFT_N[what as usize].load(Ordering::Relaxed);
         let before = [Soft::Noted, Soft::NotedPool, Soft::NotedCopies, Soft::Gone, Soft::Real, Soft::FaultOther, Soft::Reads].map(counted);
@@ -3670,6 +3688,7 @@ mod tests {
     /// for good.
     #[test]
     fn a_reader_in_place_faults_into_a_lazy_view_while_a_mapping_waits() {
+        let _pages = pages_shared();
         victory_gpu::use_lazy_views(materialize);
         let mut pages = [0usize; 2];
         let mut n = 2;
@@ -3705,6 +3724,7 @@ mod tests {
     /// page, and a single page of it unmapped later leaves the others.
     #[test]
     fn a_copy_of_consecutive_pages_shows_them_through_one_view() {
+        let _pages = pages_shared();
         let mut pages = [0usize; 4];
         let mut n = 4;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
@@ -3770,6 +3790,7 @@ mod tests {
     /// runs 71 and 74).
     #[test]
     fn a_read_in_place_never_meets_the_gap_of_a_remapping() {
+        let _pages = pages_shared();
         use std::sync::atomic::{AtomicBool, Ordering};
         let mut pages = [0usize; 3];
         let mut n = 3;
@@ -3820,6 +3841,8 @@ mod tests {
     /// it: the page was never given up.
     #[test]
     fn a_title_thread_goes_on_using_the_rest_of_a_view() {
+        // Alone: pages handed out or freed by another test during its remapping read as 0.
+        let _pages = pages_alone();
         use std::sync::atomic::{AtomicBool, Ordering};
         let pages = allocate(4);
         for _ in 0..200 {
@@ -3870,6 +3893,7 @@ mod tests {
     /// given twice in one list, copied by the GPU's mappings and unmapped.
     #[test]
     fn a_scatter_of_many_pages_is_what_one_after_the_other_is() {
+        let _pages = pages_shared();
         const N: usize = 200;
         let pages = allocate(N);
         let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * N * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
@@ -3932,6 +3956,7 @@ mod tests {
     /// unmapped without a commit or a split of their own.
     #[test]
     fn pages_mapped_again_hold_what_they_held() {
+        let _pages = pages_shared();
         let pages = allocate(3);
         let a = XMemVirtualAlloc(std::ptr::null_mut(), 8 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         assert!(!a.is_null());
@@ -3967,6 +3992,7 @@ mod tests {
 
     #[test]
     fn mapping_no_pages_changes_nothing() {
+        let _pages = pages_shared();
         let pages = allocate(2);
         let a = XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -4013,6 +4039,7 @@ mod tests {
     #[test]
     #[ignore = "a benchmark"]
     fn map_bench() {
+        let _pages = pages_shared();
         use std::sync::atomic::AtomicU64;
         use std::time::{Duration, Instant};
         let pages = allocate(1024);
@@ -4085,6 +4112,7 @@ mod tests {
 
     #[test]
     fn runs_group_consecutive_pages_of_one_allocation() {
+        let _pages = pages_shared();
         let (a, b) = (allocate(3), allocate(1));
         let lengths = |pages: &[usize], offset, len| {
             runs(pages, offset, len).map(|r| r.iter().map(|&(_, n)| n).collect::<Vec<_>>())
@@ -4112,6 +4140,7 @@ mod tests {
 
     #[test]
     fn writes_cross_runs_and_allocations() {
+        let _pages = pages_shared();
         let (a, b) = (allocate(2), allocate(1));
         let pages = [a[0], a[1], b[0]];
         let data: Vec<u8> = (0..2 * PAGE + 64).map(|i| (i * 7 % 251) as u8).collect();
@@ -4135,6 +4164,7 @@ mod tests {
     /// fork PR #571's test; its runs are whole pages).
     #[test]
     fn pages_say_where_they_are_mapped() {
+        let _pages = pages_shared();
         let pages = allocate(3);
         let reserve = |n: usize| {
             let at = XMemVirtualAlloc(std::ptr::null_mut(), n * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
@@ -4190,6 +4220,7 @@ mod tests {
 
     #[test]
     fn page_windows_cover_one_run_in_place() {
+        let _pages = pages_shared();
         let (a, b) = (allocate(3), allocate(1));
         let mut window = page_window(&a, PAGE + 3, PAGE).expect("one run");
         assert_eq!(window.bytes().len(), PAGE);
@@ -4335,6 +4366,7 @@ mod tests {
     /// several of a page, noted and forgotten in a book of their own.
     #[test]
     fn pages_are_shown_where_they_were_noted() {
+        let _pages = pages_shared();
         let numbers = [allocate(5), allocate(SHORT + 6), allocate(3)];
         let mut shown = Shown::default();
         let mut views: Vec<(usize, usize, Slice)> = Vec::new();
@@ -4382,6 +4414,7 @@ mod tests {
     /// top half), forgotten after.
     #[test]
     fn page_requests_find_the_same_pages_as_before() {
+        let _pages = pages_shared();
         let numbers = [allocate(5), allocate(SHORT + 6), allocate(3), allocate(1)];
         let pool = numbers.concat();
         // Each page's number at its start, to tell windows apart.

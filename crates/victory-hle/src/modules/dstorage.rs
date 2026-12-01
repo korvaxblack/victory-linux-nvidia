@@ -2763,6 +2763,8 @@ mod tests {
     #[test]
     fn page_destinations_are_written_as_before() {
         use crate::modules::xmem;
+        // It hands out physical pages: alongside xmem's tests that do, never with the one that must be alone.
+        let _pages = xmem::tests::pages_shared();
         let allocate = |n: usize| {
             let (mut pages, mut given) = (vec![0; n], n);
             assert_eq!(
