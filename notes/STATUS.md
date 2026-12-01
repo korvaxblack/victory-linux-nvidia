@@ -49,6 +49,11 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swep
     The lead is what they read: texels nothing writes while the title's ray tracing is off (run `pairedmiss`).
     `REFLECTIONS-INPUTS-PLAN.md` plans both outcomes; its two runs without code are `pairedest` and
     `pairedalias0`.
+- **The fork sweep of 2026-12-01** (`FORK-SWEEP-2026-12-01.md`): about 1,240 new commits across six forks were read,
+  and 33 changes were ported into one batch (branch `batch/forks-2026-12-01`).
+  - Picture fixes are on, each with a switch that restores the old form.
+  - Speed changes are off, each with a playtest run.
+  - It needs one new preload.
 - **Session E on the RTX 5090** (2026-12-01, `PLAYTEST-2026-11-30-5090.md`):
   - **Short-lived targets in memory of their own cleared the coloured strips and the boat's glitter**, for the first
     time in any session, with fps in the noise and about 3 GB more of the card's memory. `play.sh` does it by default
