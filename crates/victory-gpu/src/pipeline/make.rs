@@ -38,6 +38,10 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// Signalled when it is made, or given up ([`Pending::lost`]): only its
+    /// own waiters wake (Vice-Tay 59c47e63; one condition for all pipelines
+    /// woke every thread waiting for any of them at each one made).
+    completion: (Mutex<()>, Condvar),
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -331,6 +335,7 @@ impl Pending {
             asked_frame: AtomicU64::new(0),
             lost: AtomicBool::new(false),
             made: OnceLock::new(),
+            completion: (Mutex::new(()), Condvar::new()),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -361,7 +366,7 @@ impl Pending {
                 }
             }
         });
-        let (lock, done) = &DONE;
+        let (lock, done) = &self.completion;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
@@ -407,9 +412,6 @@ pub(crate) fn hashes(p: &Pending) -> String {
     let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
     hashes.join("+")
 }
-
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -591,7 +593,7 @@ fn make_or_wait(p: &Arc<Pending>) {
         return;
     }
     start(p, REQUESTED);
-    let (lock, done) = &DONE;
+    let (lock, done) = &p.completion;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
         held = done.wait(held).unwrap_or_else(|e| e.into_inner());
@@ -651,7 +653,7 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     let started = Instant::now();
-    let (lock, done) = &DONE;
+    let (lock, done) = &p.completion;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
         let rest = left.saturating_sub(started.elapsed());
@@ -983,9 +985,11 @@ fn worker_ended(i: usize) -> Option<Arc<Pending>> {
         AVAILABLE.notify_all();
     }
     let _ = WAITING.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
-    let (lock, done) = &DONE;
-    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    done.notify_all();
+    {
+        let (lock, done) = &p.completion;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
     Some(p)
 }
 
@@ -1099,6 +1103,39 @@ mod tests {
         assert!(p.made.get().is_none());
     }
 
+    /// A pipeline made wakes the threads waiting for it; another made
+    /// meanwhile does not make it (Vice-Tay 59c47e63).
+    #[test]
+    fn completed_pipeline_wakes_its_waiters() {
+        let pending = Pending::new(Vec::new(), None);
+        let other = Pending::new(Vec::new(), None);
+        std::thread::scope(|scope| {
+            let (ready, entered) = std::sync::mpsc::channel();
+            let mut waiters = Vec::new();
+            for _ in 0..4 {
+                let ready = ready.clone();
+                let p = &pending;
+                waiters.push(scope.spawn(move || {
+                    let (lock, done) = &p.completion;
+                    let guard = lock.lock().unwrap();
+                    ready.send(()).unwrap();
+                    let (_held, _) =
+                        done.wait_timeout_while(guard, Duration::from_secs(2), |_| p.made.get().is_none()).unwrap();
+                    assert!(matches!(p.made.get(), Some(None)));
+                }));
+            }
+            for _ in 0..4 {
+                entered.recv().unwrap();
+            }
+            other.make_with(|| None);
+            assert!(pending.made.get().is_none());
+            pending.make_with(|| None);
+            for waiter in waiters {
+                waiter.join().unwrap();
+            }
+        });
+    }
+
     /// A worker that ends while making a pipeline: the pipeline is given up
     /// and whoever waits for it, budget or none, is woken at once.
     #[test]
@@ -1111,7 +1148,7 @@ mod tests {
         let waiting = p.clone();
         let waiter = std::thread::spawn(move || {
             // As `make_or_wait` waits, with no budget.
-            let (lock, done) = &DONE;
+            let (lock, done) = &waiting.completion;
             let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
             while waiting.made.get().is_none() && !waiting.lost.load(Ordering::Relaxed) {
                 held = done.wait(held).unwrap_or_else(|e| e.into_inner());
