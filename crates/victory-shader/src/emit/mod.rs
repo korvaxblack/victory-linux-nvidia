@@ -555,6 +555,8 @@ pub struct UserData {
 /// make is translated once more with them leaving at the kill, as before
 /// (`structure::without_live_quads`): 13 of the title's programs.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // (whether its rays are shadow rays: occluded while the structures are not built)
+    let _rays = lower::intersect::note_program(container);
     match translate_retried(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
             structure::without_live_quads(|| translate_retried(container))
