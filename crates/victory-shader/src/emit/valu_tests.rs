@@ -1052,7 +1052,7 @@ fn float_compares_with_nan_on_the_device() {
             0x2 => a == b,
             0x3 => a <= b,
             0x4 => a > b,
-            0x5 => a < b || a > b,
+            0x5 => !nan && a != b,
             0x6 => a >= b,
             0x7 => !nan,
             0x8 => nan,
