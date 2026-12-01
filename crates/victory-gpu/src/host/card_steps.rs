@@ -1803,10 +1803,17 @@ mod tests {
             let now: Vec<_> = landing_copies(&landing_new).map(|w| seen(&w)).collect();
             assert_eq!(now, was, "round {round}");
         }
-        // Every answer `holder` gives was given, many times.
-        for why in ["a copy", "a read-back or a value behind a flight is written there", "flights write it through two host copies", "no host copy of it", "no host copy holds all of it"] {
+        // Every answer `holder` gives was given, many times. The last two come from
+        // `shadow::find`, the global lookup asked where no writer holds the range: at these
+        // made-up addresses it finds no copy under Wine and makes or finds one on Windows,
+        // so which of the two the test sees depends on where it runs (old and new ask the
+        // same lookup and answer alike either way, as checked above); together they are
+        // given many times everywhere.
+        for why in ["a copy", "a read-back or a value behind a flight is written there", "flights write it through two host copies"] {
             assert!(answers.get(why).is_some_and(|&n| n > 100), "{why}: {answers:?}");
         }
+        let looked_up = ["no host copy of it", "no host copy holds all of it"].iter().map(|why| answers.get(why).copied().unwrap_or(0)).sum::<usize>();
+        assert!(looked_up > 100, "the global lookup's answers: {answers:?}");
     }
 
     /// `fill_to` before the per-frame review of 2026-12-01, on stand-ins for
