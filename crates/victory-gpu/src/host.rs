@@ -1660,8 +1660,10 @@ pub(crate) struct HostList {
     /// back when the list is reset (every submission of it has run).
     /// With it, when its allocator was made ([`allocator_trim`]).
     prelude: Mutex<Option<(Prelude, u64)>>,
-    /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// The pipelines the list binds, for reports of slow submissions: their
+    /// names, shared with the pipelines (per-frame review 2026-12-01: a copy
+    /// of each made per list before), which order and print as the text.
+    pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<std::sync::Arc<str>>>>,
     /// What its indirect executions ran, for the report of a removed device.
     #[cfg(feature = "diagnostics")]
     indirects: indirects::Shared,
@@ -2319,7 +2321,7 @@ static LIST_NOTES: Mutex<
         u32,
         (
             std::sync::Weak<Mutex<Vec<Note>>>,
-            std::sync::Weak<Mutex<std::collections::BTreeSet<String>>>,
+            std::sync::Weak<Mutex<std::collections::BTreeSet<std::sync::Arc<str>>>>,
             std::sync::Weak<Mutex<indirects::Indirects>>,
         ),
     >,
@@ -2332,6 +2334,102 @@ fn list_number(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("victory host list ")?;
     let digits = rest.split(' ').next()?;
     (rest.len() == digits.len() || rest[digits.len()..].starts_with(" (")).then(|| digits.parse().ok()).flatten()
+}
+
+/// Notes `name` in a list's pipelines ([`HostList::used_pipeline`]), the
+/// first time: the pipeline's own name, shared (per-frame review 2026-12-01:
+/// a copy of the text before, some 2,000-3,000 a frame, one per pipeline a
+/// list binds). A shared name orders, compares and prints as its text.
+fn note_pipeline(pipelines: &mut std::collections::BTreeSet<std::sync::Arc<str>>, name: &std::sync::Arc<str>) {
+    if !pipelines.contains(&**name) {
+        pipelines.insert(name.clone());
+    }
+}
+
+/// The pipelines of lists, each once, in order: for the reports of slow
+/// submissions.
+fn pipelines_of<'a>(
+    lists: impl Iterator<Item = &'a Mutex<std::collections::BTreeSet<std::sync::Arc<str>>>>,
+) -> std::collections::BTreeSet<std::sync::Arc<str>> {
+    lists.flat_map(|p| p.lock().unwrap_or_else(|e| e.into_inner()).clone()).collect()
+}
+
+/// Tests of the per-frame review 2026-12-01's shared pipeline names.
+#[cfg(test)]
+mod pipeline_names_review {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    /// `HostList::used_pipeline` before the review, on its set.
+    fn old_used_pipeline(pipelines: &mut BTreeSet<String>, name: &str) {
+        if !pipelines.contains(name) {
+            pipelines.insert(name.to_owned());
+        }
+    }
+
+    /// The reports' union of the lists' pipelines before the review.
+    fn old_pipelines_of(lists: &[Mutex<BTreeSet<String>>]) -> BTreeSet<String> {
+        lists.iter().flat_map(|l| l.lock().unwrap_or_else(|e| e.into_inner()).clone()).collect()
+    }
+
+    /// Random binds of random names (as pipelines are named, and with
+    /// quotes, backslashes, control and wide characters, names that are
+    /// prefixes of others, the empty one) into a few lists, the same on
+    /// sets of copies and of shared names; after every bind each list's set
+    /// holds the same names in the same order, and every report's text is
+    /// the same: the device-removed report's (`{:?}` of one list's), the
+    /// slow submission's (`{:?}` of the union) and the card-wait line's
+    /// (its first 1,200 characters). Lists are emptied now and then, as a
+    /// reset does.
+    #[test]
+    fn the_reports_name_the_same_pipelines_in_the_same_words() {
+        let mut state = 0xA076_1D64_78BD_642F_u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let pieces = ["vertex ", "pixel ", "mesh ", "compute ", "-mask", "\"", "\\", "\n", "\u{0}", "é", "日本", " ", "a", ""];
+        let names: Vec<Arc<str>> = (0..200)
+            .map(|i| {
+                let mut name = match i % 3 {
+                    0 => format!("[vertex {:016x}, pixel {:016x}]", next(u64::MAX), next(u64::MAX)),
+                    1 => format!("[compute {:016x}]", next(u64::MAX)),
+                    _ => String::new(),
+                };
+                for _ in 0..next(4) {
+                    name.push_str(pieces[next(pieces.len() as u64) as usize]);
+                }
+                Arc::from(name)
+            })
+            .collect();
+        let lists = 6;
+        let old: Vec<Mutex<BTreeSet<String>>> = (0..lists).map(|_| Mutex::default()).collect();
+        let new: Vec<Mutex<BTreeSet<Arc<str>>>> = (0..lists).map(|_| Mutex::default()).collect();
+        for step in 0..5000 {
+            let list = next(lists as u64) as usize;
+            if next(200) == 0 {
+                old[list].lock().unwrap().clear();
+                new[list].lock().unwrap().clear();
+            } else {
+                let name = &names[next(names.len() as u64) as usize];
+                old_used_pipeline(&mut old[list].lock().unwrap(), name);
+                note_pipeline(&mut new[list].lock().unwrap(), name);
+            }
+            let (was, now) = (old[list].lock().unwrap(), new[list].lock().unwrap());
+            assert!(was.iter().map(String::as_str).eq(now.iter().map(|n| &**n)), "step {step}");
+            assert_eq!(format!(", its pipelines {was:?}"), format!(", its pipelines {now:?}"), "step {step}");
+            drop((was, now));
+            if step % 50 == 0 {
+                let (was, now) = (old_pipelines_of(&old), pipelines_of(new.iter()));
+                let (was, now) = (format!("{lists} lists, pipelines {was:?}"), format!("{lists} lists, pipelines {now:?}"));
+                assert_eq!(was, now, "step {step}");
+                assert_eq!(was.chars().take(1200).collect::<String>(), now.chars().take(1200).collect::<String>());
+            }
+        }
+    }
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -5527,7 +5625,7 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
-            let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
+            let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<std::sync::Arc<str>>>>::default();
             #[cfg(feature = "diagnostics")]
             let indirects = indirects::Shared::default();
             #[cfg(feature = "diagnostics")]
@@ -7374,19 +7472,13 @@ impl Host {
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
-            let pipelines: std::collections::BTreeSet<String> = runs
-                .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
-                .collect();
+            let pipelines = pipelines_of(runs.iter().map(|l| &*l.pipelines));
             let text = format!("{} lists, pipelines {pipelines:?}", runs.len());
             text.chars().take(1200).collect()
         });
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
-            let pipelines: std::collections::BTreeSet<String> = runs
-                .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
-                .collect();
+            let pipelines = pipelines_of(runs.iter().map(|l| &*l.pipelines));
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "slow host submission");
         }
         // SAFETY: a plain query.
@@ -7557,7 +7649,7 @@ impl Host {
                     });
                     #[cfg(not(feature = "diagnostics"))]
                     #[allow(clippy::type_complexity)]
-                    let by_name: Option<(Option<()>, Option<std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>>)> = None;
+                    let by_name: Option<(Option<()>, Option<std::sync::Arc<Mutex<std::collections::BTreeSet<std::sync::Arc<str>>>>>)> = None;
                     #[cfg(feature = "diagnostics")]
                     let noted = run.map(|r| r.notes.clone()).or_else(|| by_name.as_ref().and_then(|b| b.0.clone()));
                     let bound = run.map(|r| r.pipelines.clone()).or_else(|| by_name.as_ref().and_then(|b| b.1.clone()));
@@ -8678,17 +8770,14 @@ impl HostList {
     }
 
     /// Notes a pipeline the list binds.
-    pub(crate) fn used_pipeline(&self, name: &str) {
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
-        }
+    pub(crate) fn used_pipeline(&self, name: &std::sync::Arc<str>) {
+        note_pipeline(&mut self.pipelines.lock().unwrap_or_else(|e| e.into_inner()), name);
     }
 
     /// The list binds a pipeline: it and its root signature are kept until
     /// the list is reset, and its name noted, the first time only (a kept
     /// pipeline's address names no other).
-    pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
+    pub(crate) fn bind_pipeline(&self, name: &std::sync::Arc<str>, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
         {
             let mut deferred = self.deferred();
             if !deferred.bound.insert(pso.as_raw() as usize) {
