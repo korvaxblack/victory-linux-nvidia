@@ -6496,6 +6496,12 @@ impl Host {
                 }
                 None => crate::watch::ask_once(&batch.ranges),
             }
+            // The view memory its lists refresh, guarded in one go
+            // (`crate::watch::guard_ahead`): the refreshes then find it
+            // published.
+            if crate::watch::guard_batch() {
+                crate::watch::guard_ahead(&guarded_refreshes(runs));
+            }
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -8868,6 +8874,23 @@ static HEAP_SYNC_FIRST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 /// asked for more where it was made before.
 static ASKED_FIRST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// The ranges `(start, end)` the steps of `runs` refresh of copies of view
+/// memory, which they guard ([`crate::shadow::Shadow::guarded_copy`]): what
+/// [`crate::watch::guard_ahead`] guards in one go.
+fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, at, len) = step
+                && shadow.guarded_copy()
+            {
+                out.push((*at, *at + *len));
+            }
+        }
+    }
+    out
+}
+
 /// Counts into [`SPLIT`].
 struct Split(std::cell::Cell<std::time::Instant>);
 
@@ -10857,6 +10880,23 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                // What the copies' memo of ranges taken whole saved
+                // (`crate::shadow::range_memo`): beside the frame line's
+                // "copies ... MB".
+                let [looks, look_bytes, kept] =
+                    [0, 1, 2].map(|i| crate::shadow::MEMO_SAVED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                if looks != 0.0 || kept != 0.0 {
+                    tracing::info!(
+                        "ranges of copies known as taken whole by the memo alone, per frame (VICTORY_RANGE_MEMO=1): \
+                         {looks:.0} refreshes found to copy nothing ({:.1} MB not read again), {:.1} MB more left \
+                         out of refreshes that copied",
+                        look_bytes / 1e6,
+                        kept / 1e6
+                    );
+                }
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
