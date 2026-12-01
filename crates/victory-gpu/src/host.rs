@@ -3943,7 +3943,135 @@ fn flagged_pieces(flags: impl IntoIterator<Item = (usize, u32, bool)>) -> Vec<(u
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable};
+    use super::{flagged_pieces, join_joined, join_ranges, joined, landable, touches};
+
+    /// A seeded xorshift.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+
+        /// Up to `most` ranges as flights declare them: near one another, over
+        /// one another, touching, empty (and a few backwards, which nothing
+        /// declares but the join leaves out all the same), some at the top of
+        /// the address space.
+        fn ranges(&mut self, most: u64) -> Vec<(usize, usize)> {
+            (0..self.below(most + 1))
+                .map(|_| {
+                    let base = [0usize, 0x2_6000_0000, 0x7ff0_0000_0000, usize::MAX - 0x4000][self.below(4) as usize];
+                    let from = base + self.below(0x4000) as usize;
+                    let len = match self.below(8) {
+                        0 => 0,
+                        1 => 1,
+                        2 => 0x1000,
+                        _ => self.below(0x800) as usize,
+                    };
+                    if self.below(50) == 0 { (from, from.saturating_sub(len)) } else { (from, from.saturating_add(len)) }
+                })
+                .collect()
+        }
+    }
+
+    /// A landing's `written` before the per-frame review of 2026-12-01: the
+    /// raw ranges of every flight still in the air, joined anew.
+    fn old_landing_written(flights: &[Vec<(usize, usize)>]) -> Vec<(usize, usize)> {
+        let mut written = Vec::new();
+        let mut ranges = Vec::new();
+        for flight in flights {
+            ranges.extend(flight.iter().copied());
+        }
+        join_ranges(&mut written, ranges);
+        written
+    }
+
+    /// Two joined lists put together in one pass are what `join_ranges`
+    /// makes of them, and of the raw ranges they were joined from.
+    #[test]
+    fn joined_lists_join_as_their_ranges_do() {
+        let mut rng = Rng(0x243F_6A88_85A3_08D3);
+        for round in 0..6000 {
+            let (a, b) = (rng.ranges(24), rng.ranges(24));
+            let (ja, jb) = (joined(a.iter().copied()), joined(b.iter().copied()));
+            let mut new = ja.clone();
+            join_joined(&mut new, &jb);
+            let mut old = ja.clone();
+            join_ranges(&mut old, jb.iter().copied());
+            assert_eq!(new, old, "round {round}");
+            assert_eq!(new, joined(a.iter().chain(&b).copied()), "round {round}");
+        }
+        // Edges: empty sides, the same list, touching ends, one inside another, the top.
+        let top = usize::MAX;
+        for (a, b) in [
+            (vec![], vec![]),
+            (vec![(1, 2)], vec![]),
+            (vec![], vec![(1, 2)]),
+            (vec![(1, 5), (9, 12)], vec![(1, 5), (9, 12)]),
+            (vec![(1, 5)], vec![(5, 9)]),
+            (vec![(5, 9)], vec![(1, 5)]),
+            (vec![(1, 5)], vec![(6, 9)]),
+            (vec![(0, 100)], vec![(10, 20), (30, 40)]),
+            (vec![(10, 20), (30, 40)], vec![(20, 30)]),
+            (vec![(top - 5, top)], vec![(top - 9, top - 5)]),
+        ] {
+            let mut new = a.clone();
+            join_joined(&mut new, &b);
+            let mut old = a.clone();
+            join_ranges(&mut old, b.iter().copied());
+            assert_eq!(new, old, "{a:?} {b:?}");
+        }
+    }
+
+    /// The line's `written` as flights are sent (one or several, as
+    /// `send_late` and `execute_own` add them), land from the front (as the
+    /// relay lands them, `written` worked out from those still in the air)
+    /// and are all settled: after every step it holds what it held before
+    /// the review, and answers every `touches` the same.
+    #[test]
+    fn the_lines_written_is_what_it_was() {
+        for seed in 1..=24u64 {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            // Each flight's raw ranges, and its joined ones (`Flight::written`).
+            let mut flights: std::collections::VecDeque<(Vec<(usize, usize)>, Vec<(usize, usize)>)> = Default::default();
+            let (mut old, mut new): (Vec<(usize, usize)>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
+            for step in 0..600 {
+                match rng.below(10) {
+                    0..=5 => {
+                        let most = if rng.below(4) == 0 { 300 } else { 40 };
+                        let raw = rng.ranges(most);
+                        join_ranges(&mut old, raw.iter().copied());
+                        let flight = joined(raw.iter().copied());
+                        join_joined(&mut new, &flight);
+                        flights.push_back((raw, flight));
+                    }
+                    6..=8 => {
+                        let n = rng.below(flights.len() as u64 + 1) as usize;
+                        flights.drain(..n);
+                        let raw: Vec<Vec<(usize, usize)>> = flights.iter().map(|f| f.0.clone()).collect();
+                        old = old_landing_written(&raw);
+                        new.clear();
+                        for (_, flight) in &flights {
+                            join_joined(&mut new, flight);
+                        }
+                    }
+                    _ => {
+                        flights.clear();
+                        old.clear();
+                        new.clear();
+                    }
+                }
+                assert_eq!(new, old, "seed {seed}, step {step}");
+                for _ in 0..8 {
+                    let at = rng.ranges(1).first().copied().unwrap_or((0, 0));
+                    assert_eq!(touches(&new, at.0, at.1), touches(&old, at.0, at.1));
+                }
+            }
+        }
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -4087,7 +4215,10 @@ struct Flight {
     back: Vec<Declared>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
-    texture_back_ranges: Vec<(usize, usize)>,
+    /// The title memory its shaders and its texture read-backs may write
+    /// (`back`'s ranges and the submission's texture read-back ranges), in
+    /// order and joined ([`flight_writes`]): its part of [`Line::written`].
+    written: Vec<(usize, usize)>,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -4195,6 +4326,55 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
         }
     }
     *ranges = out;
+}
+
+/// `ranges` with `more`, both in order and joined (as [`join_ranges`] leaves
+/// them): in order and joined, in one pass over the two. What
+/// [`join_ranges`] gives for the two, or for whatever ranges the two were
+/// joined from: a joined list is the runs of addresses its ranges cover,
+/// and the runs of a union are the same whichever ranges it is told in.
+fn join_joined(ranges: &mut Vec<(usize, usize)>, more: &[(usize, usize)]) {
+    if more.is_empty() {
+        return;
+    }
+    if ranges.is_empty() {
+        ranges.extend_from_slice(more);
+        return;
+    }
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len() + more.len());
+    let (mut a, mut b) = (ranges.iter().copied().peekable(), more.iter().copied().peekable());
+    loop {
+        let next = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) if x <= y => a.next(),
+            (Some(_), Some(_)) => b.next(),
+            _ => a.next().or_else(|| b.next()),
+        };
+        let Some((from, to)) = next else {
+            break;
+        };
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    *ranges = out;
+}
+
+/// What a submission sent ahead writes in title memory, for its flight
+/// ([`Flight::written`]): the ranges its shaders declared and its texture
+/// read-backs' ranges, in order and joined, worked out outside [`LINE`]'s
+/// lock (per-frame review 2026-12-01: every landing joined the ranges of
+/// every flight in the air anew under the lock, and every send joined
+/// all that was in the air again with the new flight's).
+fn flight_writes(back: &[Declared], texture_back_ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    joined(back.iter().flat_map(|(_, ranges)| ranges.iter().copied()).chain(texture_back_ranges.iter().copied()))
+}
+
+/// `ranges` in order and joined ([`join_ranges`] into an empty list).
+fn joined(ranges: impl IntoIterator<Item = (usize, usize)>) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    join_ranges(&mut out, ranges);
+    out
 }
 
 /// Whether anything is in the air.
@@ -6589,18 +6769,16 @@ impl Host {
             kept.extend(landed);
             in_hand.clear();
             landing.clear();
-            // What is still in the air, from the flights that are.
+            // What is still in the air, from the flights that are (each
+            // joined when it was sent).
             written.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
-                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
+                    join_joined(written, &flight.written);
                 }
             }
-            join_ranges(written, ranges);
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -6811,16 +6989,11 @@ impl Host {
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let flight_written = flight_writes(&sent.back, &sent.texture_back_ranges);
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
-            );
+            join_joined(written, &flight_written);
             *flying += order.len();
             *target = *submitted;
             items.push(Late::Run(Flight {
@@ -6831,7 +7004,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
-                texture_back_ranges: sent.texture_back_ranges,
+                written: flight_written,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -6867,16 +7040,11 @@ impl Host {
             return 0;
         };
         let number = sent.number;
+        let flight_written = flight_writes(&sent.back, &sent.texture_back_ranges);
         {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
-            );
+            join_joined(written, &flight_written);
             *flying += 1;
             *target = *submitted;
             items.push(Late::Run(Flight {
@@ -6887,7 +7055,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
-                texture_back_ranges: sent.texture_back_ranges,
+                written: flight_written,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
