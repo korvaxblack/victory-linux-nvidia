@@ -12,9 +12,10 @@
 
 use super::host::{Dispatch, Host, Root, View};
 use super::paired_lower_tests::{
-    EXEC, NAMED, after_loop_program, emitted, k, lane_read, lane_read_after_the_section, lane_write,
-    lds_between_halves, lds_halves_in_execz, lds_pairs, masked_atomics, program, sop1, stores,
-    thread_ids_8_by_8, vop1, vop2, vopc,
+    EXEC, NAMED, after_loop_program, counted_in_threads, emitted, k, lane_broadcast_in_a_section,
+    lane_read, lane_read_after_the_section, lane_reads_after_sections, lane_write, lds_accesses,
+    lds_between_halves, lds_halves_in_execz, lds_pairs, lds_subtracts, masked_atomics, program,
+    sop1, stores, thread_ids_8_by_8, vop1, vop2, vopc, waves_meeting,
 };
 use super::{HostShader, validator};
 use crate::native::{NativeProgram, RootType, StageIo};
@@ -483,4 +484,178 @@ fn a_shared_lds_write_in_a_lane_loop_is_the_consoles() {
         }
     }
     eprintln!("ran on the hardware device: the tile's pixels, LDS shared in a loop");
+}
+
+/// The LDS accesses the paired form takes since ProjectLeonida/mandy #2662 and 0bc6e21a1
+/// ([`lds_accesses`]: two to four dwords, the `2st64` pairs, halves and bytes two lanes of a
+/// thread share a dword of, `_d16`, the returning subtract and compare-and-store, accesses past
+/// the program's LDS), each between the halves of the console wave.
+#[test]
+fn wider_narrower_and_returning_lds_accesses_are_the_consoles() {
+    for (name, native, _, console) in lds_accesses() {
+        let ran = runs_as_the_console(&native, &[(0, 0)], |_, _| {
+            (0..64).flat_map(console).collect()
+        });
+        if !ran {
+            return;
+        }
+        eprintln!("ran on the hardware device: {name}");
+    }
+}
+
+/// `ds_sub_u32` and `ds_add_u32` of `0 - t` by every lane from one dword: a compare-exchange
+/// loop each (ProjectLeonida/mandy 9899a9801), atomic over both halves.
+#[test]
+fn lds_subtracts_are_atomic_over_both_halves() {
+    for negated in [false, true] {
+        let cases = [(10_000, 0), (5, 0), (0, 0)];
+        let ran = runs_as_the_console(&lds_subtracts(negated), &cases, |s0, _| {
+            (0..64)
+                .flat_map(|t| [s0.wrapping_sub(2016), t, t, t])
+                .collect()
+        });
+        if !ran {
+            return;
+        }
+    }
+    eprintln!("ran on the hardware device: LDS subtracts as compare-exchange loops");
+}
+
+/// A whole-wave section's read of one lane inside a branch (`wave::Shape::Lane`): every lane in
+/// the branch stores that lane's value, below 32 and above (ProjectLeonida/mandy #2662).
+#[test]
+fn a_lane_broadcast_in_a_section_is_the_consoles() {
+    for lane in [0u32, 19, 31, 32, 37, 63] {
+        let cases = [(0, 0), (16, 0), (40, 0)];
+        let ran = runs_as_the_console(&lane_broadcast_in_a_section(lane), &cases, |start, _| {
+            (0..64)
+                .flat_map(|t| {
+                    let broadcast = 0x1234_0000 + lane;
+                    if t >= start {
+                        [broadcast, broadcast, 0x1234_0000 + t, t]
+                    } else {
+                        [0; 4]
+                    }
+                })
+                .collect()
+        });
+        if !ran {
+            return;
+        }
+    }
+    eprintln!("ran on the hardware device: one lane's value in every lane of the branch");
+}
+
+/// The wave's OR read after its section from lane 63, and a scalar parked in lane 5 of a VGPR
+/// and read back (ProjectLeonida/mandy #2662, 55c6dcbb2).
+#[test]
+fn lane_reads_after_sections_are_the_consoles() {
+    let cases = [(0xCAFE_BABE, 0), (0x1357_9BDF, 0), (42, 0)];
+    let ran = runs_as_the_console(&lane_reads_after_sections(), &cases, |s0, _| {
+        (0..64).flat_map(|t| [u32::MAX, s0, t, t]).collect()
+    });
+    if ran {
+        eprintln!("ran on the hardware device: the OR from lane 63 and the parked scalar");
+    }
+}
+
+/// Two console waves that branch on s0 and meet at the title's barrier after the join, LDS
+/// written before it and the partner's read after it (`emit::barriers_on_every_way`; the LDS
+/// accesses fenced, not waited for: ProjectLeonida/mandy 0bc6e21a1).
+#[test]
+fn several_waves_that_branch_meet_at_their_barrier() {
+    let ran = runs_as_the_console(&waves_meeting(true, true), &[(0, 0), (1, 0)], |s0, _| {
+        (0..128)
+            .flat_map(|t| [(t ^ 32) + 1, u32::from(s0 != 0), t, t])
+            .collect()
+    });
+    if ran {
+        eprintln!("ran on the hardware device: two waves that branch, meeting at their barrier");
+    }
+}
+
+/// A program dispatched by a count of threads ([`counted_in_threads`]), two groups: a lane past
+/// the count stores nothing, and the others count, OR and read through LDS only the lanes inside
+/// it, each half on its own (ProjectLeonida/mandy #2662).
+#[test]
+fn a_program_counted_in_threads_runs_only_the_counted_lanes() {
+    let shader = paired(&counted_in_threads());
+    let limit = shader
+        .user_data
+        .iter()
+        .find(|u| u.root == RootType::Other(super::USER_DISPATCH_THREADS_X))
+        .expect("the count of threads")
+        .index;
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(host) = device() else {
+        return;
+    };
+    let (root, pso) = match host.compute_pipeline(&shader) {
+        Ok(x) => x,
+        Err(e)
+            if std::env::var_os("VICTORY_REQUIRE_HW_GPU").is_none()
+                && e.contains("maximum wave lane count") =>
+        {
+            eprintln!("the device does not take WaveSize(32) ({e}); not run");
+            return;
+        }
+        Err(e) => {
+            panic!("a device that takes waves of 32 must take the paired form's pipeline: {e}")
+        }
+    };
+    for count in [0u32, 1, 16, 31, 32, 33, 45, 63, 64, 65, 96, 97, 127, 128] {
+        let total = if count == 0 { 128 } else { count };
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        ud[limit as usize] = count;
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(128 * 4)],
+                    samplers: &[],
+                    groups: [2, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("dispatch of {count} threads failed: {e}"));
+        for g in 0..2u32 {
+            let active = total.saturating_sub(g * 64).min(64);
+            let or = (0..active).fold(0u32, |acc, l| acc | 1 << (l >> 1));
+            for l in 0..64u32 {
+                let at = ((g * 64 + l) * 4) as usize;
+                let got = &out[0][at..at + 4];
+                if l >= active {
+                    assert_eq!(
+                        got, [0; 4],
+                        "{count} threads, group {g}, lane {l} past the count"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    got[0], active,
+                    "{count} threads, group {g}, lane {l}: the count"
+                );
+                assert_eq!(
+                    got[1], or,
+                    "{count} threads, group {g}, lane {l}: the wave's OR"
+                );
+                assert_eq!(
+                    got[3],
+                    100 + l,
+                    "{count} threads, group {g}, lane {l}: its own"
+                );
+                if (l ^ 32) < active {
+                    assert_eq!(
+                        got[2],
+                        100 + (l ^ 32),
+                        "{count} threads, group {g}, lane {l}: the partner's"
+                    );
+                }
+            }
+        }
+    }
+    eprintln!("ran on the hardware device: the lanes inside the count of threads alone");
 }

@@ -128,6 +128,10 @@ pub(crate) enum Sym {
 pub(crate) enum Shape {
     K(u32),
     Value(Value),
+    /// Console lane `u32`'s value of `Value` from before the section, in every lane (a
+    /// `v_readlane_b32` broadcast). (ProjectLeonida/mandy #2662, after edsuuu/VI-BR-PORT
+    /// cf3394b.)
+    Lane(Value, u32),
     /// The lane's own `mask ? src : ident`.
     Masked(Value, Value, u32),
     /// `op` over every lane.
@@ -754,6 +758,7 @@ fn single(s: Sym, wave: u32) -> Option<Shape> {
     match s {
         Sym::K(k) => Some(Shape::K(k)),
         Sym::Uni(x) => Some(Shape::Value(x)),
+        Sym::Own(x, lane) if lane < wave => Some(Shape::Lane(x, lane)),
         Sym::Red {
             op: Some(op),
             src,
@@ -824,6 +829,8 @@ fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
         return match first {
             Sym::K(k) => Some(Shape::K(k)),
             Sym::Uni(x) => Some(Shape::Value(x)),
+            // (one lane's value in every lane)
+            Sym::Own(x, lane) if (lane as usize) < lanes.len() => Some(Shape::Lane(x, lane)),
             Sym::Red {
                 op: Some(op),
                 src,
@@ -1056,10 +1063,17 @@ mod tests {
                 let sec = found.get(&0)
                     .expect("whole-wave section");
 
-                let shape = sec.shapes.get(&value);
+                // The read lane's value in every lane (`Shape::Lane`, ProjectLeonida/mandy
+                // #2662), never each lane's own (`Shape::Value`).
+                let source = insts
+                    .iter()
+                    .find(|i| i.name() == "v_mov_b32" && i.write(Reg::V(7)).is_some())
+                    .and_then(|i| i.read(Reg::V(0)))
+                    .expect("v7 copied from v0");
 
+                let shape = sec.shapes.get(&value).copied();
 
-                if shape.is_some() {
+                if shape != Some(Shape::Lane(source, u32::from(lane))) {
                     defects.push(format!(
                         "wave64={wave64}, lane={lane}, shape={shape:?}"
                     ));
@@ -1089,21 +1103,19 @@ mod tests {
                 Some(Shape::Value(src))
             );
 
-            // A lane-specific VGPR value cannot be emitted
-            // as an ordinary scalar or lane-local value.
+            // A lane-specific VGPR value is that lane's value in
+            // every lane (`Shape::Lane`, ProjectLeonida/mandy #2662),
+            // not an ordinary scalar or lane-local value.
             for lane in 0..wave {
                 assert_eq!(
                     single(Sym::Own(src, lane), wave),
-                    None
+                    Some(Shape::Lane(src, lane))
                 );
 
                 let broadcast =
                     vec![Sym::Own(src, lane); wave as usize];
 
-                assert_eq!(
-                    per_lane(&broadcast, all),
-                    None
-                );
+                assert_eq!(per_lane(&broadcast, all), Some(Shape::Lane(src, lane)));
             }
 
             let shuffled: Vec<_> = (0..wave)

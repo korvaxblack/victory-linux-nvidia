@@ -109,6 +109,8 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+#[cfg(all(test, windows))]
+mod twin_bias_tests;
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
@@ -132,14 +134,14 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_settings, sampled_marks_on, set_host_max_wave, set_host_nvidia, set_host_rdna,
+    host_settings, paired_for, sampled_marks_on, set_host_max_wave, set_host_nvidia, set_host_rdna,
     with_pixel_mask, with_program,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_SAMPLED, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_BIAS_MASK, VIEW_BIAS_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    raw_views, set_raw_views, set_view_heap_limit, twin_bias_on, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -1235,17 +1237,24 @@ fn widen(
 /// exchanges, [`widen`]), and a group barrier comes only before an LDS access, where the whole
 /// group is.
 ///
-/// Refused for what the form does not take: a program of the structure builder (spilled; its
-/// dispatches are counted in threads), a group that does not fill its console waves, LDS
-/// operations other than dword reads, writes and order-free atomics without a returned value,
-/// LDS past the group's 32 KiB, and a group of several console waves whose host waves would
-/// have to meet at a barrier after they went their own ways (a barrier needs every wave of the
-/// group), or that nothing orders without the wait for the group (`VICTORY_GROUP_SYNC=0`).
+/// Refused for what the form does not take: a group that does not fill its console waves, LDS
+/// operations other than those [`lower::supports_paired_lds`] names, LDS past the group's
+/// 32 KiB, and a group of several console waves whose host waves would have to meet at a
+/// barrier after they went their own ways (a barrier needs every wave of the group), or that
+/// nothing orders without the wait for the group (`VICTORY_GROUP_SYNC=0`). A group of several
+/// console waves that meet only at barriers each wave passes once whichever way it goes
+/// ([`barriers_on_every_way`]) takes it: the decal heap's relocations
+/// (`CS_DefragHeap_ComputeRelocations`, `02384a60fda6f2d0`), dropped every frame before on
+/// mandy's tree. A program of the structure builder (spilled; its dispatches are counted in
+/// threads) takes it too, each console lane inside the count or not on its own
+/// (`Lower::paired_counted`).
 ///
 /// Only for the programs `VICTORY_PAIRED_FOR` names ([`emit`]). From ProjectLeonida/mandy
 /// `8d300d783` and `584e8e945` (GPL-3.0; after TaynanGT/Vice-Tay 5e588e8, Geckomacabre and
 /// fxceless, ByFxbian's fxceless/victory-fork #1397, PiloteCode #854 and darkworldhm 840243e2,
-/// and edsuuu/VI-BR-PORT cf3394b for the naming).
+/// and edsuuu/VI-BR-PORT cf3394b for the naming), and mandy #2662 and 0bc6e21a1 (after
+/// voidopcode/vilocity add4873) for groups of several waves, spilled programs and the wider
+/// set of LDS operations.
 fn paired(
     c: &Container,
     native: &NativeProgram,
@@ -1282,9 +1291,6 @@ fn paired_form(
     let crate::native::StageIo::Cs(cs) = native.io else {
         return no("the paired form outside compute");
     };
-    if crate::spill::is_spilled(native) {
-        return no("the paired form for a spilled program");
-    }
     let threads = cs.threads.iter().product::<u32>();
     if threads == 0 || threads > 1024 || !threads.is_multiple_of(64) {
         return no("the paired form in a thread group that does not fill its console waves");
@@ -1303,10 +1309,13 @@ fn paired_form(
         return no("an LDS operation the paired form does not take");
     }
     let waits = accesses_lds || insts().any(|i| i.name() == "s_barrier");
-    // (host waves of one group that went their own ways cannot meet again at a barrier; and
-    // without the wait for the group, `VICTORY_GROUP_SYNC=0`, nothing orders the lanes' LDS)
+    // (host waves of one group that went their own ways cannot meet again at a barrier, unless
+    // every barrier is one each wave passes once, [`barriers_on_every_way`]; and without the
+    // wait for the group, `VICTORY_GROUP_SYNC=0`, nothing orders the lanes' LDS)
     let several = threads > 64;
-    if several && p.blocks.len() > 1 && waits || group_sync() == 0 && (several || waits) {
+    if several && p.blocks.len() > 1 && waits && !barriers_on_every_way(p)
+        || group_sync() == 0 && (several || waits)
+    {
         return no("the paired form where host waves would have to meet");
     }
     // every per-lane branch the wave's; again while that leaves another branch per lane
@@ -1338,6 +1347,64 @@ fn paired_form(
         }
     }
     r
+}
+
+/// Whether every console wave of a group meets the others at the same `s_barrier`s, each once,
+/// whichever way it goes between them: the program has a barrier and no indirect exit, and each
+/// block holding one lies on every way from the entry to every end (it dominates each reachable
+/// end) and in no loop. The paired form's host waves, one per console wave, then meet there as
+/// the console's waves do, though each walks its own loops between them (the decal heap's
+/// `CS_DefragHeap_ComputeRelocations`). From ProjectLeonida/mandy 0bc6e21a1 (after
+/// voidopcode/vilocity add4873, GPL-3.0-or-later).
+fn barriers_on_every_way(p: &ir::Program) -> bool {
+    let n = p.blocks.len();
+    let barriers: Vec<usize> = (0..n)
+        .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
+        .collect();
+    if barriers.is_empty()
+        || p.blocks
+            .iter()
+            .any(|b| matches!(b.exit, ir::Exit::Indirect))
+    {
+        return false;
+    }
+    let order = ir::reverse_postorder(&p.blocks);
+    let mut index = vec![usize::MAX; n];
+    for (k, &b) in order.iter().enumerate() {
+        index[b] = k;
+    }
+    let idom = ir::idoms(&p.blocks, &order, &index);
+    // (`a` on every way from the entry to `b`)
+    let dominates = |a: usize, mut b: usize| loop {
+        if b == a {
+            return true;
+        }
+        if b == usize::MAX || idom[b] == b || idom[b] == usize::MAX {
+            return false;
+        }
+        b = idom[b];
+    };
+    // (in a loop: reached again from its own successors)
+    let looped = |b: usize| {
+        let mut seen = vec![false; n];
+        let mut stack = p.blocks[b].exit.successors();
+        while let Some(x) = stack.pop() {
+            if x == b {
+                return true;
+            }
+            if !std::mem::replace(&mut seen[x], true) {
+                stack.extend(p.blocks[x].exit.successors());
+            }
+        }
+        false
+    };
+    let ends: Vec<usize> = (0..n)
+        .filter(|&b| matches!(p.blocks[b].exit, ir::Exit::End) && index[b] != usize::MAX)
+        .collect();
+    !ends.is_empty()
+        && barriers
+            .iter()
+            .all(|&b| !looped(b) && ends.iter().all(|&e| dominates(b, e)))
 }
 
 #[cfg(test)]
