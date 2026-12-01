@@ -979,15 +979,30 @@ pub(super) fn paired_named() -> bool {
     if let Some(list) = TEST_PAIRED_FOR.get() {
         return PROGRAM.with(|p| names_program(list, &p.borrow()));
     }
+    let list = paired_list();
+    !list.is_empty() && PROGRAM.with(|p| names_program(list, &p.borrow()))
+}
+
+/// `VICTORY_PAIRED_FOR`'s names ([`parse_paired_for`]), read once.
+fn paired_list() -> &'static [String] {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let list = LIST.get_or_init(|| {
+    LIST.get_or_init(|| {
         let (names, left_out) = parse_paired_for(std::env::var("VICTORY_PAIRED_FOR").ok().as_deref());
         for name in left_out {
             eprintln!("VICTORY_PAIRED_FOR: {name:?} is no shader hash (8 to 16 hex digits): left out");
         }
         names
-    });
-    !list.is_empty() && PROGRAM.with(|p| names_program(list, &p.borrow()))
+    })
+}
+
+/// Whether `VICTORY_PAIRED_FOR` names the program `program` gives the name of (the 16 hex
+/// digits run logs give a shader by, asked for only while the switch names any): the shader
+/// cache keys the translation of such a program apart, and only of such a program, so that a
+/// change to the list translates again the programs it names or named, not every program.
+/// (ProjectLeonida/mandy 804280d80, `forms_for` and `key_for` in its shader cache.)
+pub fn paired_for(program: impl FnOnce() -> String) -> bool {
+    let list = paired_list();
+    !list.is_empty() && names_program(list, &program())
 }
 
 /// `VICTORY_PAIRED_FOR`'s value: the hash prefixes it names (lower case), and what it holds that
