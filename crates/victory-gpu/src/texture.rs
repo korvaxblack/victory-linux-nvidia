@@ -1062,11 +1062,18 @@ pub(crate) fn let_go_idle() {
 pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = map.as_mut() else {
+        return (0, 0);
+    };
+    if map.is_empty() {
+        return (0, 0);
+    }
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
     let (mut went, mut bytes) = (0u64, 0u64);
-    let gone = sweep(&STAGING, |s| {
+    map.retain(|_, s| {
         let keep = Arc::strong_count(s) > 1
             || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
         if !keep {
@@ -1077,50 +1084,10 @@ pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
         }
         keep
     });
-    // The staging buffers let go are freed here, after the table's lock is
-    // let go, in the order the sweep took them out ([`sweep`]).
-    drop(gone);
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }
     (went, bytes)
-}
-
-/// Takes the entries of `table` that `keep` refuses out of it, as
-/// `HashMap::retain` visits them, and gives back their values in that order
-/// for the caller to drop after the lock: the table's lock is let go before
-/// they are dropped. [`let_go_staging`]'s staging buffers each free a
-/// buffer of the card's or give it to a pool when the last reference goes,
-/// and were freed under this lock, which every recording thread's upload
-/// takes (per-frame review 2026-12-01).
-///
-/// The same entries are taken out and the same values dropped, in the same
-/// order, only later: `retain` visits and decides exactly as before, and
-/// each one taken out is cloned into the list before `retain` drops the
-/// table's reference (so the table's drop no longer frees it). The clone
-/// does not change what `keep` sees of the others: a staging buffer is in
-/// the table under one key only, and one is taken out only when the table
-/// alone holds it.
-fn sweep<V: Clone, S: std::hash::BuildHasher>(
-    table: &Mutex<Option<HashMap<usize, V, S>>>,
-    mut keep: impl FnMut(&V) -> bool,
-) -> Vec<V> {
-    let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
-        return Vec::new();
-    };
-    let mut gone = Vec::new();
-    if map.is_empty() {
-        return gone;
-    }
-    map.retain(|_, v| {
-        let kept = keep(v);
-        if !kept {
-            gone.push(v.clone());
-        }
-        kept
-    });
-    gone
 }
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
@@ -5027,132 +4994,6 @@ mod per_frame_review {
     }
 
     /// A value that notes when it is dropped, and whether the table's lock
-    /// was free then.
-    struct Noted {
-        id: usize,
-        bytes: u64,
-        idle: bool,
-        table: Arc<Mutex<Option<HashMap<usize, Arc<Noted>>>>>,
-        log: Arc<Mutex<Vec<(usize, bool)>>>,
-    }
-
-    impl Drop for Noted {
-        fn drop(&mut self) {
-            let free = self.table.try_lock().is_ok();
-            self.log.lock().unwrap().push((self.id, free));
-        }
-    }
-
-    /// `let_go_staging` before the review, as it was, with `keep` for its
-    /// question of each staging buffer (the counting is in `keep`).
-    fn old_let_go_staging<V>(
-        table: &Mutex<Option<HashMap<usize, V>>>,
-        mut keep: impl FnMut(&V) -> bool,
-    ) {
-        let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(map) = map.as_mut() else {
-            return;
-        };
-        if map.is_empty() {
-            return;
-        }
-        map.retain(|_, s| keep(s));
-    }
-
-    /// The sweep takes out the same staging buffers as before, asks of them
-    /// in the same order, counts the same, and drops the same ones in the
-    /// same order: only after the table's lock is let go, where before they
-    /// were dropped under it. Some are held by a "list" as well (kept), some
-    /// idle; the tables share one std hash state, as one table would.
-    #[test]
-    fn the_sweep_lets_go_of_the_same_buffers_in_the_same_order_after_the_lock() {
-        for seed in 1..=24u64 {
-            let mut rng = Rng(0x5899_65CC_7537_4CC3 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            let hash = std::collections::hash_map::RandomState::new();
-            let count = rng.below(200) as usize;
-            let entries: Vec<(usize, u64, bool, bool)> = (0..count)
-                .map(|i| {
-                    (
-                        0x3_0000_0000 + i * 0x140,
-                        rng.below(1 << 20),
-                        rng.below(3) == 0,
-                        rng.below(4) != 0,
-                    )
-                })
-                .collect();
-            let mut results = Vec::new();
-            let mut held_by_lists = Vec::new();
-            for old in [true, false] {
-                let table = Arc::new(Mutex::new(Some(HashMap::with_hasher(hash.clone()))));
-                let log = Arc::new(Mutex::new(Vec::new()));
-                for &(at, bytes, held, idle) in &entries {
-                    let noted = Arc::new(Noted {
-                        id: at,
-                        bytes,
-                        idle,
-                        table: table.clone(),
-                        log: log.clone(),
-                    });
-                    if held {
-                        held_by_lists.push(noted.clone());
-                    }
-                    table.lock().unwrap().as_mut().unwrap().insert(at, noted);
-                }
-                let (mut went, mut bytes, mut asked) = (0u64, 0u64, Vec::new());
-                let keep = |s: &Arc<Noted>| {
-                    asked.push(s.id);
-                    let keep = Arc::strong_count(s) > 1 || !s.idle;
-                    if !keep {
-                        went += 1;
-                        bytes += s.bytes;
-                    }
-                    keep
-                };
-                if old {
-                    old_let_go_staging(&table, keep);
-                } else {
-                    let gone = sweep(&table, keep);
-                    drop(gone);
-                }
-                let dropped = std::mem::take(&mut *log.lock().unwrap());
-                let mut left: Vec<usize> = table
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap()
-                    .keys()
-                    .copied()
-                    .collect();
-                left.sort_unstable();
-                results.push((went, bytes, asked, dropped, left));
-                // The rest go with the table and the lists (not compared).
-                table.lock().unwrap().take();
-                held_by_lists.clear();
-            }
-            let (new, old) = (results.pop().unwrap(), results.pop().unwrap());
-            assert_eq!((new.0, new.1), (old.0, old.1), "seed {seed}: counts");
-            assert_eq!(new.2, old.2, "seed {seed}: the order asked");
-            let ids = |d: &[(usize, bool)]| d.iter().map(|&(id, _)| id).collect::<Vec<_>>();
-            assert_eq!(
-                ids(&new.3),
-                ids(&old.3),
-                "seed {seed}: the ones dropped, in order"
-            );
-            assert_eq!(new.3.len() as u64, new.0);
-            assert!(
-                old.3.iter().all(|&(_, free)| !free),
-                "before: dropped under the lock"
-            );
-            assert!(new.3.iter().all(|&(_, free)| free), "now: dropped after it");
-            assert_eq!(new.4, old.4, "seed {seed}: the ones kept");
-        }
-        // No table, and an empty one: nothing asked, nothing taken.
-        let none: Mutex<Option<HashMap<usize, Arc<u8>>>> = Mutex::new(None);
-        assert!(sweep(&none, |_| unreachable!()).is_empty());
-        let empty: Mutex<Option<HashMap<usize, Arc<u8>>>> = Mutex::new(Some(HashMap::new()));
-        assert!(sweep(&empty, |_| unreachable!()).is_empty());
-    }
-
     /// `forget`'s part for the memory the host copied into, before the
     /// review, as it was: a scan of the whole table.
     fn old_forget_written_at(map: &mut WrittenAt, resource: usize) {
