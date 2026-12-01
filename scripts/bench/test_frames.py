@@ -575,6 +575,8 @@ class Playtest(unittest.TestCase):
             "widenested": ["VICTORY_WIDE_NESTED=1"], "hashbackoff": ["VICTORY_TEXTURE_HASH_BACKOFF=1"],
             "rangememo": ["VICTORY_RANGE_MEMO=1"], "library0": ["VICTORY_LIBRARY=0"],
             "cardall": ["VICTORY_CARD_ALL=1"], "waterlight0": ["VICTORY_WATER_LIGHT=0"],
+            "hostfloat": ["VICTORY_HOST_FLOAT=1"], "floatshort": ["VICTORY_MINMAX_NONZERO=1", "VICTORY_MED3_CLAMP=1"],
+            "shadowlit": ["VICTORY_SHADOW_RAYS_LIT=1"], "fenceglobal0": ["VICTORY_UAV_FENCE_GLOBAL=0"],
         }
         for name, switches in batch.items():
             self.assertEqual(runs[name], switches, name)
@@ -589,8 +591,15 @@ class Playtest(unittest.TestCase):
                         with open(os.path.join(dirpath, f), encoding="utf-8", errors="replace") as fh:
                             sources += fh.read()
         for switches in batch.values():
-            key = switches[0].split("=", 1)[0]
-            self.assertIn(f'"{key}"', sources, key)
+            for switch in switches:
+                key = switch.split("=", 1)[0]
+                self.assertIn(f'"{key}"', sources, key)
+        # The translator's switches among them are in the shader key: each run translates again.
+        with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "shader_cache.rs")) as f:
+            keyed = re.search(r"const KEYED: \[&str; \d+\] = \[(.*?)\];", f.read(), re.S).group(1)
+        for name in ("hostfloat", "floatshort", "shadowlit", "fenceglobal0"):
+            for switch in batch[name]:
+                self.assertIn(f'"{switch.split("=", 1)[0]}"', keyed, name)
         # VICTORY_BIG_DIRECT acts in release builds only (bigalloc.rs); the session's build is the diag one.
         self.assertNotIn("bigdirect", defaults_listed)
         # VICTORY_HEAP=mi acts only in a build with mimalloc linked in (heap.rs), and changes every

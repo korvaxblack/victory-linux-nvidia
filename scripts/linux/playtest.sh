@@ -28,7 +28,8 @@
 #             picture goes wrong on purpose (stale sky and probe light)
 #   aliasdirect, aliascast, ownstamps, lazytwins, awaited0, refusedkeep,
 #   guardbatch, takeblocks, widenested, hashbackoff, rangememo, library0,
-#   cardall, waterlight0: the fork batch of 2026-12-01
+#   cardall, waterlight0, hostfloat, floatshort, shadowlit, fenceglobal0:
+#             the fork batch of 2026-12-01
 #             (notes/FORK-SWEEP-2026-12-01.md), one switch each
 #   nanscrub0, scrubbits, scrubinf, raymisskeep: for the coloured strips in strong
 #             light (the picture, at a spot that shows them; notes/PLAYTEST-2026-11-30-5090.md)
@@ -122,6 +123,10 @@ rangememo|VICTORY_RANGE_MEMO=1|no|ranges already compared are not read again (up
 library0|VICTORY_LIBRARY=0|no|no host pipeline library: pipelines come from vkd3d-proton and the driver disk cache only (Vice-Tay d9d53e70: under Wine on NVIDIA the library pipelines were compiled again at every launch): the first minute fps and stalls; run it twice in a row
 cardall|VICTORY_CARD_ALL=1|no|every title buffer given a copy on the card, not only those of 64 KiB and up (in upstream 11-30 benchmark set): fps, card memory
 waterlight0|VICTORY_WATER_LIGHT=0|no|the water two tiled light programs left out (upstream default on 32-lane cards since 11-29): fps at the boat, and how much darker the water looks
+hostfloat|VICTORY_HOST_FLOAT=1|no|max, min, med3 and the legacy multiply written as plain host operations on NVIDIA (foxhound 9b11fac5; heavy lighting programs 4.1 to 0.2 ms in 2 of 4 replays there, a night city drive): fps, the heaviest programs in a gputiming dump; shaders translated again, so its first minutes are slow
+floatshort|VICTORY_MINMAX_NONZERO=1 VICTORY_MED3_CLAMP=1|no|float min and max with a non-zero constant and med3 of constants in shorter code with the same bits (mandy 52db6f8d4): fps; shaders translated again
+shadowlit|VICTORY_SHADOW_RAYS_LIT=1|no|shadow rays lit again while no ray-tracing structures are built, as before (now they count as blocked, upstream 8e53c2c5): does a regular grid of white dots in shade come back; shaders translated again
+fenceglobal0|VICTORY_UAV_FENCE_GLOBAL=0|no|programs that write only through global stores without the UAV fence at group barriers, as before (now counted, VIctory-RDNA 7bc31e7): what the fences cost the card; shaders translated again
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
 placedreads|VICTORY_PLACED_READS=1|two|the same fill done on the card out of the bytes the copy reads: flights_wait, and the picture; after placedfills (013)
