@@ -24,3 +24,14 @@ over the texture budget. Not proven by an A/B on this tree: next run is the same
 
 A first attempt (074928) also died at 14:07:58 with no error after host RAM fell to 23 MB free (swap 14/19 GB, Ghidra and browser resident);
 that one is a memory-pressure kill, not this regression.
+
+## A/B: same exe, VICTORY_ALIAS_TARGETS=1 (play-playtest-20261201-083239-alias1)
+| t (s) | alias1 fps | ALIAS_TARGETS=0 fps (081105) |
+|---|---|---|
+| 90-120 | 12.7-14.7 | 0.1 |
+| 150-240 | 10.5-16.4 | 3-5 |
+| 270-420 | 17.3-25.7 (best seen on this box) | (quit) |
+| 480-630 | 13.9 → 3.5 (user: dips to ~10) | (quit) |
+
+No world-entry freeze with aliasing on. Texture queue still over its line at exit (12,222 MB vs 11,795 MB, 18 MB free), so 16 GB is tight either way,
+but ALIAS_TARGETS=0 tips world entry into a ~90 s freeze. Suggest: default ALIAS_TARGETS=0 only when the card has more than ~20 GB, or keep it opt-in.
