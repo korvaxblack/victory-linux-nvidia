@@ -4766,20 +4766,151 @@ pub(crate) fn frame_drew(total: u64) {
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
-pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
+///
+/// `known` is what the first of `ahead` write, as an earlier call left it
+/// (empty at first): only the lists after those are looked at, and added
+/// to it. `ahead` comes in the same order at every call, and only grows at
+/// its end (`crate::queue`'s joined parts).
+pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList], known: &mut JoinedWrites) -> bool {
     if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
         return false;
     }
-    let ahead: Vec<&HostList> = ahead.collect();
-    let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
-    for list in &ahead {
+    let more: Vec<&HostList> = ahead.skip(known.lists).collect();
+    if !more.is_empty() {
+        known.add(more.len(), part_writes(&more));
+    }
+    blocked_by(&known.ranges, next, false).is_none()
+}
+
+/// What the parts of submissions joined so far write in title memory
+/// ([`joinable`]), kept with them (per-frame review 2026-12-01: each part
+/// joined looked anew at every list of the parts before it, its shaders'
+/// declared writes, its bottom-of-pipe writes and its read-backs, and
+/// joined them all). A list's steps do not change while it waits in the
+/// line (it is closed, and taken from the title's), so what it writes is
+/// what it wrote when it was first looked at.
+#[derive(Default)]
+pub(crate) struct JoinedWrites {
+    /// In order and joined.
+    ranges: Vec<(usize, usize)>,
+    /// How many lists, from the front of the joined parts' order, `ranges`
+    /// is of.
+    lists: usize,
+}
+
+impl JoinedWrites {
+    /// The next `lists` lists write `raw`: joined, and put with the rest.
+    fn add(&mut self, lists: usize, raw: impl IntoIterator<Item = (usize, usize)>) {
+        self.lists += lists;
+        join_joined(&mut self.ranges, &joined(raw));
+    }
+}
+
+/// What `lists` write in title memory, as [`joinable`] looks at it: their
+/// shaders' declared writes, their bottom-of-pipe writes and their
+/// read-backs (not joined).
+fn part_writes(lists: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut written: Vec<(usize, usize)> = declared_writes(lists).into_iter().flat_map(|(_, ranges)| ranges).collect();
+    for list in lists {
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
     }
-    let mut joined = Vec::new();
-    join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    written
+}
+
+/// Tests of the per-frame review 2026-12-01's [`JoinedWrites`].
+#[cfg(test)]
+mod joins_review {
+    use super::*;
+
+    /// `joinable`'s ranges before the review: everything the lists ahead
+    /// write (here each list's ranges as `part_writes` gives them), joined
+    /// anew at every call.
+    fn old_ahead_written(ahead: &[Vec<(usize, usize)>]) -> Vec<(usize, usize)> {
+        let written: Vec<(usize, usize)> = ahead.iter().flatten().copied().collect();
+        let mut joined = Vec::new();
+        join_ranges(&mut joined, written);
+        joined
+    }
+
+    /// `joinable`'s ranges now: the lists after those `known` holds added to
+    /// it, as `joinable` adds them.
+    fn new_ahead_written(ahead: &[Vec<(usize, usize)>], known: &mut JoinedWrites) -> Vec<(usize, usize)> {
+        let more = &ahead[known.lists..];
+        if !more.is_empty() {
+            known.add(more.len(), more.iter().flatten().copied());
+        }
+        known.ranges.clone()
+    }
+
+    /// The line's joining as `crate::queue`'s `take_along` does it: a
+    /// submission alone (nothing kept, worked out at each look) or with
+    /// parts joined (kept); signals and waits taken along before any part
+    /// (kept, empty); a part asked about, joined or not (then the joining
+    /// ends and the next submission begins); parts of several lists, a list
+    /// named twice, lists writing nothing, the same ranges in several
+    /// lists. At every look the ranges are those of before.
+    #[test]
+    fn joined_parts_write_what_all_their_lists_write() {
+        let mut state = 0xD6E8_FEB8_6659_FD93_u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        // A list's ranges: up to five, near, over and touching one another's,
+        // empty ones, some at the top of the address space.
+        fn list(next: &mut dyn FnMut(u64) -> u64) -> Vec<(usize, usize)> {
+            (0..next(6))
+                .map(|_| {
+                    let from = [0x1000usize, 0x2_6000_0000, usize::MAX - 0x10_0000][next(3) as usize] + next(0x8000) as usize * 8;
+                    (from, from.saturating_add(next(0x1000) as usize))
+                })
+                .collect()
+        }
+        let mut looks = 0;
+        for _ in 0..800 {
+            // The submission's lists, in order (a list named twice is there twice).
+            let mut ahead: Vec<Vec<(usize, usize)>> = (0..1 + next(3)).map(|_| list(&mut next)).collect();
+            if next(4) == 0 {
+                let again = ahead[0].clone();
+                ahead.push(again);
+            }
+            // None while it is a submission alone.
+            let mut kept: Option<JoinedWrites> = None;
+            loop {
+                match next(5) {
+                    0 => {
+                        // A signal or a met wait taken along: it is joined from then on.
+                        kept.get_or_insert_with(JoinedWrites::default);
+                    }
+                    _ => {
+                        let mut alone = JoinedWrites::default();
+                        let known = kept.as_mut().unwrap_or(&mut alone);
+                        let was = old_ahead_written(&ahead);
+                        assert_eq!(new_ahead_written(&ahead, known), was);
+                        assert_eq!(known.lists, ahead.len());
+                        looks += 1;
+                        if next(6) == 0 {
+                            // Not joinable: the next submission begins.
+                            break;
+                        }
+                        let part: Vec<Vec<(usize, usize)>> = (0..1 + next(4)).map(|_| list(&mut next)).collect();
+                        ahead.extend(part);
+                        if kept.is_none() {
+                            kept = Some(alone);
+                        }
+                    }
+                }
+                if ahead.len() > 48 {
+                    break;
+                }
+            }
+        }
+        assert!(looks > 2000, "{looks}");
+    }
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
