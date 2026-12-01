@@ -1291,21 +1291,44 @@ thread_local! {
     pub(crate) static UPLOAD_STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
-    let first = if crate::resource::held_only() { first } else { 0 };
-    let host_written = HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
+/// [`upload_from`]'s first checks of the upload whose key is `key`
+/// ([`upload_key`]): whether it goes on. `used` and `first_use` are the
+/// list's (`HostList::used`, `HostList::first_use`), `host_written` whether
+/// the host wrote the texture ([`is_host_written`]).
+///
+/// A key the list already asked about ends here whatever the rest says:
+/// the host-written check returns, and so does `first_use`, which finds the
+/// key there and changes nothing. So it is asked first, and the global
+/// host-written set's lock is not taken for each of the list's later uses
+/// of the texture (per-frame review 2026-12-01).
+fn upload_due(
+    key: usize,
+    used: impl FnOnce(usize) -> bool,
+    host_written: impl FnOnce() -> bool,
+    first_use: impl FnOnce(usize) -> bool,
+) -> bool {
+    if used(key) {
+        return false;
+    }
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
-    if host_written {
-        return;
+    if host_written() {
+        return false;
     }
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
-    if !list.first_use(upload_key(resource, first)) {
+    first_use(key)
+}
+
+pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+    let first = if crate::resource::held_only() { first } else { 0 };
+    let due = upload_due(
+        upload_key(resource, first),
+        |key| list.used(key),
+        || is_host_written(resource as usize),
+        |key| list.first_use(key),
+    );
+    if !due {
         return;
     }
     if !list.first_use(resource as usize) && staged_from(resource) <= first {
@@ -4720,5 +4743,174 @@ mod alias_cast_tests {
         let mut buffer = desc(DXGI_FORMAT_R32_UINT, unordered);
         buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         assert!(!super::want_r9g9b9e5_cast(&buffer));
+    }
+}
+
+/// Tests of the per-frame review 2026-12-01's changes: each against the
+/// code it replaced, kept here as it was.
+#[cfg(test)]
+mod per_frame_review {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+
+    /// A seeded xorshift, for the random cases.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// A list's keys as `HostList::first_use` and `HostList::used` keep
+    /// them (`Deferred::textures`: an insertion, a lookup), with every
+    /// question asked of them.
+    #[derive(Default)]
+    struct List {
+        textures: RefCell<HashSet<usize>>,
+        asked: RefCell<Vec<(&'static str, usize)>>,
+    }
+
+    impl List {
+        fn first_use(&self, key: usize) -> bool {
+            self.asked.borrow_mut().push(("first_use", key));
+            self.textures.borrow_mut().insert(key)
+        }
+        fn used(&self, key: usize) -> bool {
+            self.asked.borrow_mut().push(("used", key));
+            self.textures.borrow().contains(&key)
+        }
+    }
+
+    /// `upload_from`'s first checks before the review, as they were, with
+    /// `list` and `written` in place of the host list and `HOST_WRITTEN`:
+    /// whether `upload_from` went on.
+    fn old_upload_from(
+        list: &List,
+        written: &Mutex<Option<std::collections::HashSet<usize>>>,
+        resource: This,
+        first: u32,
+    ) -> bool {
+        let host_written = written
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|set| set.contains(&(resource as usize)));
+        // shortcut: a texture the host copied into keeps the host's contents
+        // even if the title later writes its memory too.
+        if host_written {
+            return false;
+        }
+        // Once a list for each first level; not again for one that the list's
+        // upload of larger ones held too.
+        if !list.first_use(upload_key(resource, first)) {
+            return false;
+        }
+        true
+    }
+
+    /// The same checks now, as `upload_from` asks them.
+    fn new_upload_from(
+        list: &List,
+        written: &Mutex<Option<std::collections::HashSet<usize>>>,
+        resource: This,
+        first: u32,
+    ) -> bool {
+        let host_written = || {
+            written
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|set| set.contains(&(resource as usize)))
+        };
+        upload_due(
+            upload_key(resource, first),
+            |key| list.used(key),
+            host_written,
+            |key| list.first_use(key),
+        )
+    }
+
+    /// What a check changes: the list's keys (the host-written set is only
+    /// read). The answer and those keys are the same as before the review
+    /// for each state: the key asked about before or not, the texture
+    /// written by the host or not, the set made or not.
+    #[test]
+    fn upload_checks_do_as_before_in_every_state() {
+        let resource = 0x7_1230_0040 as This;
+        for first in [0, 1, 3, 15] {
+            for used in [false, true] {
+                for written in [None, Some(false), Some(true)] {
+                    let set = |w: Option<bool>| {
+                        Mutex::new(w.map(|w| HashSet::from_iter(w.then_some(resource as usize))))
+                    };
+                    let (old, new) = (List::default(), List::default());
+                    if used {
+                        old.first_use(upload_key(resource, first));
+                        new.first_use(upload_key(resource, first));
+                    }
+                    let (old_set, new_set) = (set(written), set(written));
+                    let went = old_upload_from(&old, &old_set, resource, first);
+                    assert_eq!(new_upload_from(&new, &new_set, resource, first), went);
+                    assert_eq!(*new.textures.borrow(), *old.textures.borrow());
+                    assert_eq!(went, !used && written != Some(true));
+                    // A key asked about before: nothing but the one lookup.
+                    if used {
+                        assert_eq!(
+                            new.asked.borrow().last(),
+                            Some(&("used", upload_key(resource, first)))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Over random runs of uploads of a few textures and levels, some of
+    /// them written by the host along the way, every answer and the list's
+    /// keys after every step are as before.
+    #[test]
+    fn upload_checks_do_as_before_over_random_runs() {
+        for seed in 1..=16u64 {
+            let mut rng = Rng(0xD1B5_4A32_D192_ED03 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let resources: Vec<usize> = (0..5).map(|i| 0x2_4000_0000 + i * 0x140).collect();
+            let (old, new) = (List::default(), List::default());
+            let old_set = Mutex::new(None);
+            let new_set = Mutex::new(None);
+            for step in 0..3000 {
+                let resource = resources[rng.below(5) as usize] as This;
+                if rng.below(40) == 0 {
+                    // The host writes it (`host_written`).
+                    for s in [&old_set, &new_set] {
+                        s.lock()
+                            .unwrap()
+                            .get_or_insert_with(HashSet::new)
+                            .insert(resource as usize);
+                    }
+                    continue;
+                }
+                let first = rng.below(4) as u32;
+                let went = old_upload_from(&old, &old_set, resource, first);
+                assert_eq!(
+                    new_upload_from(&new, &new_set, resource, first),
+                    went,
+                    "seed {seed} step {step}"
+                );
+                assert_eq!(
+                    *new.textures.borrow(),
+                    *old.textures.borrow(),
+                    "seed {seed} step {step}"
+                );
+            }
+        }
     }
 }
