@@ -1220,7 +1220,11 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        // Drained, so that the list keeps its room: taken, it went with its
+        // room, and the queue's next batch (up to 4,095 commands) grew a new
+        // one under the scheduler's lock ([`queue`]; per-frame review
+        // 2026-12-01).
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -2842,6 +2846,230 @@ mod tests {
         assert_eq!(results(), (E_PENDING, E_PENDING));
         l.finish(&jobs[1], Err(INVALID_DATA));
         assert_eq!(results(), (INVALID_DATA, S_OK));
+    }
+
+    impl Lanes {
+        /// [`Lanes::submit`] as it was before the per-frame review of
+        /// 2026-12-01 (the commands taken, and their list's room with them):
+        /// the reference.
+        fn old_submit(&mut self, id: u64, early: bool) {
+            let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
+                return;
+            };
+            // A class that had nothing waiting starts from now, not from the
+            // credit it left behind.
+            if !self
+                .lanes
+                .values()
+                .any(|l| l.class == class && !l.reads.is_empty())
+            {
+                self.clock[class] = self.clock[class].max(self.now);
+            }
+            let Some(lane) = self.lanes.get_mut(&id) else {
+                return;
+            };
+            if lane.reads.is_empty() {
+                lane.clock = lane.clock.max(self.lane_now[class]);
+            }
+            trace_batch(id, &lane.unsubmitted, early);
+            for command in std::mem::take(&mut lane.unsubmitted) {
+                let seq = self.next_seq;
+                self.next_seq += 1;
+                match command {
+                    Command::Read(mut read) => {
+                        read.note.submitted(&read.request, early);
+                        lane.reads.push_back((seq, read));
+                    }
+                    Command::Status(status) => lane.statuses.push_back((seq, Notice::Status(status))),
+                    Command::Signal(signal) => lane.statuses.push_back((seq, Notice::Signal(signal))),
+                }
+            }
+            lane.flush();
+        }
+    }
+
+    extern "system" fn quiet_count(_: usize) -> u32 {
+        1
+    }
+
+    extern "system" fn quiet_signal(_: usize, _: u64) -> HRESULT {
+        S_OK
+    }
+
+    /// The methods of a fence that counts no references and signals nothing
+    /// (slots 0x08, 0x10 and 0x50 are called), for signals that only pass
+    /// through the scheduler.
+    static QUIET_METHODS: Methods<11> = Methods([
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_signal as *const (),
+    ]);
+
+    /// The fence: its method table first.
+    static QUIET_FENCE: &Methods<11> = &QUIET_METHODS;
+
+    /// What the scheduler holds that submits, starts and finishes change:
+    /// sequence numbers, staging and clocks, and by queue its clock, its
+    /// commands not submitted, its reads (sequence number, request, what the
+    /// note says of the submit), status entries and signals, running reads
+    /// and failures.
+    fn held(l: &Lanes) -> String {
+        let mut out = format!(
+            "next {} staged {} starved {} refused {} clocks {:?} {} {:?}\n",
+            l.next_seq, l.staged, l.starved, l.refused, l.clock, l.now, l.lane_now
+        );
+        let mut ids: Vec<u64> = l.lanes.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let lane = &l.lanes[&id];
+            let reads: Vec<_> = lane
+                .reads
+                .iter()
+                .map(|(seq, Read { request: r, note })| {
+                    (
+                        seq,
+                        r.options,
+                        r.destination_size,
+                        r.source_size,
+                        note.early,
+                    )
+                })
+                .collect();
+            let statuses: Vec<_> = lane
+                .statuses
+                .iter()
+                .map(|(seq, notice)| match notice {
+                    Notice::Status(s) => (seq, 0, s.array as usize, u64::from(s.index)),
+                    Notice::Signal(s) => (seq, 1, s.fence, s.value),
+                })
+                .collect();
+            out += &format!(
+                "{id}: clock {} errors {} unsubmitted {} reads {reads:?} statuses {statuses:?} running {:?} failures {:?}\n",
+                lane.clock,
+                lane.errors,
+                lane.unsubmitted.len(),
+                lane.running,
+                lane.failures
+            );
+        }
+        out
+    }
+
+    /// A submit moves a queue's commands into the scheduler as before the
+    /// per-frame review of 2026-12-01 ([`Lanes::old_submit`]): the same
+    /// commands in the same order with the same sequence numbers, and the
+    /// same starts and status entries after; and its list keeps its room.
+    /// Seeded pseudo-random reads, status entries and signals on three
+    /// queues of each class, submits (early or not), starts and finishes
+    /// (failing or not), the two schedulers compared after each step.
+    #[test]
+    fn submits_move_the_same_commands_as_before() {
+        let array = status_array(64).cast::<Instance<StatusArray>>();
+        let fence = &raw const QUIET_FENCE as usize;
+        let (mut old, mut new) = (lanes(1 << 16), lanes(1 << 16));
+        for l in [&mut old, &mut new] {
+            for (id, priority) in [(0, -1), (1, 0), (2, 1)] {
+                l.lanes.insert(id, Lane::new(priority, 4096));
+            }
+        }
+        let mut running: Vec<(Job, Job)> = Vec::new();
+        let (mut submitted, mut started) = (0, 0);
+        let mut seed = 0xd1b5_4a32_d192_ed03_u64;
+        for step in 0..6000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let (id, r) = (seed % 3, seed >> 8);
+            match r % 16 {
+                0..=6 => {
+                    let options =
+                        [0, ZLIB, PAGE_DESTINATION, ZLIB | MEMORY_SOURCE][(r >> 4) as usize % 4];
+                    let size = 1 + (r >> 6) as u32 % 100_000;
+                    for l in [&mut old, &mut new] {
+                        read(l, id, options, size);
+                    }
+                }
+                7 => {
+                    for l in [&mut old, &mut new] {
+                        add_ref_instance(array);
+                        let status = Status {
+                            array,
+                            index: (r >> 4) as u32 % 64,
+                            enqueued: 0,
+                        };
+                        l.lanes
+                            .get_mut(&id)
+                            .unwrap()
+                            .unsubmitted
+                            .push(Command::Status(status));
+                    }
+                }
+                8 => {
+                    for l in [&mut old, &mut new] {
+                        let signal = Signal {
+                            fence,
+                            value: r >> 4,
+                        };
+                        l.lanes
+                            .get_mut(&id)
+                            .unwrap()
+                            .unsubmitted
+                            .push(Command::Signal(signal));
+                    }
+                }
+                9 | 10 => {
+                    let early = r & 0x10 != 0;
+                    let waiting = new.lanes[&id].unsubmitted.len();
+                    old.old_submit(id, early);
+                    new.submit(id, early);
+                    assert!(
+                        new.lanes[&id].unsubmitted.capacity() >= waiting,
+                        "room kept"
+                    );
+                    submitted += waiting;
+                }
+                11..=13 => match (old.start(), new.start()) {
+                    (Some(a), Some(b)) => {
+                        assert_eq!((a.lane, a.seq, a.staging), (b.lane, b.seq, b.staging));
+                        running.push((a, b));
+                        started += 1;
+                    }
+                    (None, None) => {}
+                    _ => panic!("started by one of the two, step {step}"),
+                },
+                _ if !running.is_empty() => {
+                    let (a, b) = running.swap_remove((r >> 4) as usize % running.len());
+                    let result = if r & 0x100 != 0 {
+                        Err(INVALID_DATA)
+                    } else {
+                        Ok(())
+                    };
+                    old.finish(&a, result);
+                    new.finish(&b, result);
+                }
+                _ => {}
+            }
+            assert_eq!(held(&new), held(&old), "step {step}");
+        }
+        for (a, b) in running.drain(..) {
+            old.finish(&a, Ok(()));
+            new.finish(&b, Ok(()));
+        }
+        assert_eq!(held(&new), held(&old));
+        assert!(
+            submitted > 1000 && started > 500,
+            "{submitted} commands submitted, {started} reads started"
+        );
+        drop((old, new));
+        release(array);
     }
 
     #[test]
