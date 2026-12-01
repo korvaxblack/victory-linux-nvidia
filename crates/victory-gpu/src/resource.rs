@@ -1313,6 +1313,10 @@ pub(crate) struct HostTexture {
     /// Backed by physical-page aliased Tier-2 heap tiles (`crate::alias_rt`):
     /// requires D3D12 aliasing barriers on write transitions.
     pub(crate) aliased_rt: bool,
+    /// Made with R9G9B9E5_SHAREDEXP among its castable formats
+    /// (`crate::texture::alias_cast`): R9G9B9E5 views placed in the title
+    /// texture's memory read it in place ([`cast_alias_of`]).
+    pub(crate) castable_r9g9b9e5: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1597,6 +1601,67 @@ pub(crate) fn alias_of(this: This) -> Option<Held> {
 #[cfg(windows)]
 pub(crate) fn is_aliased(this: This) -> bool {
     alias_with(this, |_| ()).is_some()
+}
+
+/// Whether `this` is an R32_UINT or R32_SINT title texture the host writes
+/// (in [`TARGETS_AT`]): one whose R9G9B9E5 views placed in its memory may
+/// read it in place ([`cast_alias_of`]).
+#[cfg(windows)]
+pub(crate) fn is_castable_alias_source(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    r.desc.dimension != BUFFER && !fills(&r.desc) && matches!(pc_format(r.desc.format), 42 | 43)
+}
+
+/// Whether `this` is an R9G9B9E5_SHAREDEXP texture made for a view the
+/// title placed in memory ([`texture_at`]).
+#[cfg(windows)]
+pub(crate) fn is_r9g9b9e5_placed(this: This) -> bool {
+    const R9G9B9E5: u32 = 67;
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    r.desc.dimension != BUFFER
+        && r.host.placed.load(std::sync::atomic::Ordering::Relaxed)
+        && pc_format(r.desc.format) == R9G9B9E5
+}
+
+/// For `this`, an R9G9B9E5 texture made for a view the title placed in
+/// memory: the texture the host writes there ([`alias_of`], pinned) and its
+/// host copy, when that copy was made castable to R9G9B9E5
+/// (`crate::texture::alias_cast`) and the draw or dispatch being bound does
+/// not write it too (`crate::draw::draw_writes_texture`: the one texture
+/// cannot be in a written and a read state at once, which the copy
+/// separates). The view then reads that copy in place: no copy, no host
+/// texture of its own. `None`: [`alias_of`]'s copy, as before (mandy
+/// d9a75eb8f).
+#[cfg(windows)]
+pub(crate) fn cast_alias_of(this: This) -> Option<(Held, std::sync::Arc<HostTexture>)> {
+    if !crate::texture::alias_cast() || !is_r9g9b9e5_placed(this) {
+        return None;
+    }
+    let held = alias_of(this)?;
+    if crate::draw::draw_writes_texture(held.get()) {
+        return None;
+    }
+    let (copy, _) = hosted(held.get(), true)?;
+    copy.castable_r9g9b9e5.then_some((held, copy))
+}
+
+/// For `this`, an R9G9B9E5 texture made for a view the title placed in
+/// memory, with [`cast_alias_of`] asked for: the serial of the host copy
+/// its views read in place now, 0 when they read its own copy. `None` for
+/// any other resource, and for all without `VICTORY_ALIAS_CAST=1`. Slots
+/// and tables made from such a view are made again when it changes.
+#[cfg(windows)]
+pub(crate) fn cast_alias_serial(this: This) -> Option<u64> {
+    if !crate::texture::alias_cast() || !is_r9g9b9e5_placed(this) {
+        return None;
+    }
+    Some(cast_alias_of(this).map_or(0, |(_, copy)| copy.serial))
 }
 
 /// The lookup behind [`alias_of`]: `found` runs on the texture while the
@@ -1891,24 +1956,34 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
-        let (texture, aliased_rt) = match texture {
-            Some(texture) => (Some(texture), false),
-            None => match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, alias) {
-                Some((t, aliased_rt)) => (Some(t), aliased_rt),
-                None => (None, false),
-            },
+        let (texture, made_as) = match texture {
+            Some(texture) => (Some(texture), MadeAs::Own),
+            None => {
+                match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, alias)
+                {
+                    Some((t, made_as)) => (Some(t), made_as),
+                    None => (None, MadeAs::Own),
+                }
+            }
         };
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
         r.host.twin_tried.store(false, Relaxed);
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        let castable = made_as == MadeAs::CastableR9g9b9e5;
+        // (A castable texture starts in the common layout: the common state.)
+        let state = if castable {
+            0
+        } else {
+            crate::host::legal_state(&texture, crate::host::texture_state(r.host.state))
+        };
         let mut host = match tiled {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
-            None if aliased_rt => HostTexture::new_aliased_rt(texture, state),
+            None if made_as == MadeAs::AliasedRt => HostTexture::new_aliased_rt(texture, state),
             None => HostTexture::new(texture, state),
         };
+        host.castable_r9g9b9e5 = castable;
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
@@ -3472,6 +3547,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: false,
+            castable_r9g9b9e5: false,
         }
     }
 
@@ -3498,6 +3574,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: true,
+            castable_r9g9b9e5: false,
         }
     }
 
@@ -3524,6 +3601,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: false,
+            castable_r9g9b9e5: false,
         }
     }
 }
@@ -3617,6 +3695,19 @@ fn host_texture(
     host_texture_as(desc, state, clear, false, None).map(|(t, _)| t)
 }
 
+/// How [`host_texture_as`] made a host texture.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MadeAs {
+    /// In memory of its own or a block's, as always.
+    Own,
+    /// On physical-page aliased heap tiles (`crate::alias_rt`).
+    AliasedRt,
+    /// Committed, with R9G9B9E5_SHAREDEXP among its castable formats, in the
+    /// common layout (`crate::texture::create_committed_r9g9b9e5_or_legacy`).
+    CastableR9g9b9e5,
+}
+
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
 /// tiles level by level (`crate::tiles`).
 #[cfg(windows)]
@@ -3626,7 +3717,7 @@ fn host_texture_as(
     clear: *const c_void,
     reserved: bool,
     alias: Option<(usize, u64)>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, MadeAs)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -3699,7 +3790,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some((t, false));
+        return Some((t, MadeAs::Own));
     }
     // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
     // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
@@ -3719,10 +3810,11 @@ fn host_texture_as(
             crate::host::name(&t, || {
                 format!("aliased RT {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
             });
-            return Some((t, true));
+            return Some((t, MadeAs::AliasedRt));
         }
     }
     let mut texture: Option<ID3D12Resource> = None;
+    let mut made_as = MadeAs::Own;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
@@ -3738,6 +3830,35 @@ fn host_texture_as(
                 &mut texture,
             )
         }
+    } else if !fills(desc)
+        // SAFETY: the description has the host layout (checked size, same
+        // fields).
+        && crate::texture::want_r9g9b9e5_cast(unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() })
+    {
+        // A texture the host writes that R9G9B9E5 views the title places in
+        // its memory may read in place (`crate::texture::alias_cast`): made
+        // with that castable format when asked for and offered, else as
+        // below.
+        // SAFETY: as below; the description has the host layout.
+        unsafe {
+            crate::texture::create_committed_r9g9b9e5_or_legacy(
+                &host.device,
+                &heap,
+                crate::host::not_resident(),
+                &*(&raw const d).cast::<D3D12_RESOURCE_DESC>(),
+                D3D12_RESOURCE_STATES(crate::host::legal_for(
+                    d.flags,
+                    crate::host::texture_state(state),
+                ) as i32),
+                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+            )
+        }
+        .map(|(made, castable)| {
+            if castable {
+                made_as = MadeAs::CastableR9g9b9e5;
+            }
+            texture = Some(made);
+        })
     } else {
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
@@ -3772,7 +3893,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture.map(|t| (t, false))
+    texture.map(|t| (t, made_as))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -3941,6 +4062,12 @@ fn hand_out_resource(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
+            // Slots of R9G9B9E5 views placed there that read the texture
+            // there before in place are made again (`cast_alias_of`): the
+            // title's slots are not written for it.
+            if crate::texture::alias_cast() {
+                crate::descriptor::host::levels_changed(resource.data() as u64);
+            }
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -3969,6 +4096,11 @@ impl Drop for Resource {
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
+                    // As where it is made (`hand_out_resource`).
+                    if crate::texture::alias_cast() {
+                        drop(targets);
+                        crate::descriptor::host::levels_changed(at);
+                    }
                 }
             }
         }

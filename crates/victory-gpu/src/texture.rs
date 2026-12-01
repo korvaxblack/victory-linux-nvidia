@@ -394,6 +394,196 @@ unsafe impl Sync for Through {}
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`alias_cast`], for its thread only.
+    pub(crate) static TEST_ALIAS_CAST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Alias copies [`alias`] recorded on this thread.
+    pub(crate) static TEST_ALIAS_COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The castable formats an R32_UINT or R32_SINT texture the host writes is
+/// made with ([`create_committed_r9g9b9e5_or_legacy`]): the format of the
+/// views the title places in its memory.
+const R9G9B9E5_CASTABLE: [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT; 1] =
+    [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R9G9B9E5_SHAREDEXP];
+
+/// Whether an R9G9B9E5_SHAREDEXP view the title placed in the memory of an
+/// R32_UINT or R32_SINT texture the host writes reads that host texture in
+/// place, through a view in the castable format it was made with, instead
+/// of [`alias`]'s copy into a host texture of its own at each list's read
+/// (`VICTORY_ALIAS_CAST=1`; off by default).
+///
+/// Ported from mandy d9a75eb8f (PR #2660, LEONIDA_ALIAS_CAST; fix fdfe5ccbf,
+/// tests 8aaf91fd9), where the copies were 1.8 ms of a timing run's card
+/// time a frame (86 commands); ours were 7.05 ms in 79.8 a frame (session
+/// E). The copy stays where a draw or dispatch writes the source while it
+/// reads the view (`crate::draw::draw_writes_texture`), where the device
+/// lacks enhanced barriers or relaxed format casting
+/// ([`relaxed_format_casting`]), and where the host refuses the castable
+/// texture. Unset, no texture is made castable and no view is made on
+/// another texture than before.
+pub(crate) fn alias_cast() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ALIAS_CAST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_CAST").is_some_and(|v| v == "1"))
+}
+
+/// Whether the host device makes textures with castable formats that legacy
+/// barriers may move: `ID3D12Device10`, and `EnhancedBarriersSupported` and
+/// `RelaxedFormatCastingSupported` (OPTIONS12). Asked once and said once,
+/// with whether [`alias_cast`] is asked for.
+pub(crate) fn relaxed_format_casting(device: &ID3D12Device) -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        use windows::core::Interface;
+        let device10 = device.cast::<ID3D12Device10>().is_ok();
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let asked = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut options).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        }
+        .is_ok();
+        let barriers = asked && options.EnhancedBarriersSupported.as_bool();
+        let relaxed = asked && options.RelaxedFormatCastingSupported.as_bool();
+        let supported = device10 && barriers && relaxed;
+        tracing::info!(
+            supported,
+            device10,
+            enhanced_barriers = barriers,
+            relaxed_format_casting = relaxed,
+            asked_for = alias_cast(),
+            "aliased R9G9B9E5 views read in place (VICTORY_ALIAS_CAST=1): what the host device offers"
+        );
+        supported
+    })
+}
+
+/// Whether a host texture of `desc` is one an R9G9B9E5 view placed in its
+/// memory may read in place: single-sample R32_UINT or R32_SINT of one,
+/// two or three dimensions, not depth, readable by shaders, in a layout
+/// the host chooses.
+pub(crate) fn want_r9g9b9e5_cast(desc: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32_UINT};
+    matches!(
+        desc.Dimension,
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D
+            | D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            | D3D12_RESOURCE_DIMENSION_TEXTURE3D
+    ) && desc.SampleDesc.Count <= 1
+        && !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        && !desc
+            .Flags
+            .contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        && desc.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE
+        && matches!(desc.Format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_SINT)
+}
+
+/// Makes the committed texture `desc` with R9G9B9E5_SHAREDEXP among its
+/// castable formats (`CreateCommittedResource3`) when [`want_r9g9b9e5_cast`]
+/// and [`alias_cast`] say so and the device offers it
+/// ([`relaxed_format_casting`]), else as before (`CreateCommittedResource`
+/// in `state`); the bool says which. The castable one starts in the common
+/// layout: the legacy common state, from which the layer's legacy barriers
+/// move it as any other texture. A refusal other than for room falls back
+/// to the plain texture, said once.
+///
+/// # Safety
+/// `heap`, `desc` and `clear` are valid for the call.
+pub(crate) unsafe fn create_committed_r9g9b9e5_or_legacy(
+    device: &ID3D12Device,
+    heap: &D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    desc: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    clear: Option<*const D3D12_CLEAR_VALUE>,
+) -> windows::core::Result<(ID3D12Resource, bool)> {
+    use windows::Win32::Foundation::E_OUTOFMEMORY;
+    use windows::core::Interface;
+    if want_r9g9b9e5_cast(desc)
+        && relaxed_format_casting(device)
+        && alias_cast()
+        && let Ok(device10) = device.cast::<ID3D12Device10>()
+    {
+        let desc1 = D3D12_RESOURCE_DESC1 {
+            Dimension: desc.Dimension,
+            Alignment: desc.Alignment,
+            Width: desc.Width,
+            Height: desc.Height,
+            DepthOrArraySize: desc.DepthOrArraySize,
+            MipLevels: desc.MipLevels,
+            Format: desc.Format,
+            SampleDesc: desc.SampleDesc,
+            Layout: desc.Layout,
+            Flags: desc.Flags,
+            SamplerFeedbackMipRegion: Default::default(),
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: the caller's descriptions; the castable list and the out
+        // pointer are ours.
+        let result = unsafe {
+            device10.CreateCommittedResource3(
+                heap,
+                heap_flags,
+                &desc1,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                clear,
+                None::<&ID3D12ProtectedResourceSession>,
+                Some(&R9G9B9E5_CASTABLE),
+                &mut made,
+            )
+        };
+        match (result, made) {
+            (Ok(()), Some(made)) => return Ok((made, true)),
+            (Err(e), _) if e.code() == E_OUTOFMEMORY => return Err(e),
+            (result, _) => {
+                once!(
+                    error = ?result.err(),
+                    format = desc.Format.0,
+                    "a texture with R9G9B9E5 among its castable formats was refused: made plain, its aliased views copied"
+                );
+            }
+        }
+    }
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: the caller's descriptions; the out pointer is ours.
+    unsafe { device.CreateCommittedResource(heap, heap_flags, desc, state, clear, &mut made)? };
+    made.map(|made| (made, false))
+        .ok_or_else(windows::core::Error::empty)
+}
+
+/// Since the last frame line: reads of aliased views served in place
+/// ([`alias_cast`]), and those that recorded [`alias`]'s copy.
+#[cfg(feature = "diagnostics")]
+static ALIAS_READS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Notes one read of an aliased view served in place ([`alias_cast`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn alias_cast_counted() {
+    ALIAS_READS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The frame line's: aliased views read in place and copied per frame
+/// (with [`alias_cast`] only).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn alias_cast_line(frames: f64) {
+    let [cast, copied] = [0, 1]
+        .map(|i| ALIAS_READS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if alias_cast() {
+        tracing::info!(
+            "aliased views per frame (VICTORY_ALIAS_CAST=1): {cast:.1} read in place through a castable view, {copied:.1} copied"
+        );
+    }
+}
+
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
@@ -542,6 +732,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !first && before.is_none() {
         return true;
     }
+    #[cfg(test)]
+    TEST_ALIAS_COPIES.set(TEST_ALIAS_COPIES.get() + 1);
+    #[cfg(feature = "diagnostics")]
+    ALIAS_READS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     card_writes(list, placed, to, None);
     crate::list::ensure_state(list, placed, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
@@ -3265,5 +3459,1039 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+}
+
+/// GPU tests of R9G9B9E5 views read in place ([`alias_cast`]), ported from
+/// mandy d9a75eb8f / 8aaf91fd9 (its `alias_cast_tests`, root signatures
+/// serialized by hand for Wine's compiler). Each skips where there is no
+/// host device, or where it lacks enhanced barriers or relaxed format
+/// casting ([`relaxed_format_casting`]).
+#[cfg(all(test, windows))]
+mod alias_cast_tests {
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::s;
+
+    use super::{TEST_ALIAS_CAST, TEST_ALIAS_COPIES};
+    use crate::descriptor::View;
+    use crate::descriptor::host::HostHeap;
+    use crate::object::{This, guid};
+    use victory_shader::{ResourceType, RootType, UsedResource};
+
+    /// Sets [`super::alias_cast`] for this thread while it lives.
+    struct CastGuard(Option<bool>);
+
+    impl CastGuard {
+        fn set(cast: bool) -> Self {
+            CastGuard(TEST_ALIAS_CAST.replace(Some(cast)))
+        }
+    }
+
+    impl Drop for CastGuard {
+        fn drop(&mut self) {
+            TEST_ALIAS_CAST.set(self.0);
+        }
+    }
+
+    /// Zeroed memory standing for the title's, kept for the run (the
+    /// textures made at it are views of it).
+    fn title_pages(bytes: usize) -> u64 {
+        let layout = std::alloc::Layout::from_size_align(bytes.max(65536), 65536).unwrap();
+        // SAFETY: a non-zero aligned allocation, never freed.
+        unsafe { std::alloc::alloc_zeroed(layout) as u64 }
+    }
+
+    /// A title texture description: dimension, size, layers (or depth) and
+    /// levels, format, flags (4: unordered access).
+    fn texture_words(
+        dimension: u32,
+        w: u32,
+        h: u32,
+        layers: u16,
+        levels: u16,
+        format: u32,
+        flags: u32,
+    ) -> [u32; 14] {
+        [
+            dimension,
+            0,
+            0,
+            0,
+            w,
+            0,
+            h,
+            u32::from(layers) | u32::from(levels) << 16,
+            format,
+            1,
+            0,
+            0x105,
+            flags,
+            0,
+        ]
+    }
+
+    #[repr(C, align(8))]
+    struct Aligned([u32; 14]);
+
+    /// A title texture at `address` (`create_at_address`).
+    fn texture_at(address: u64, words: &[u32; 14]) -> This {
+        let aligned = Aligned(*words);
+        let iid = guid(
+            0x696442be,
+            0xa72e,
+            0x4059,
+            [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+        );
+        let mut out: This = std::ptr::null();
+        let hr = crate::resource::create_at_address(
+            std::ptr::null(),
+            address,
+            aligned.0.as_ptr().cast(),
+            0,
+            std::ptr::null(),
+            &iid,
+            &mut out,
+        );
+        assert_eq!(hr, 0, "create_at_address: {hr:#x}");
+        out
+    }
+
+    /// The words of a shader view the title places at `address`: format,
+    /// dimension, the default mapping, then the levels.
+    fn placed_desc(format: u32, dimension: u32, levels: u32, address: u64) -> [u32; 16] {
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&[format, dimension, 5768, 0, 0, levels, 0, 0, 0, 0]);
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        desc
+    }
+
+    #[derive(Clone, Copy)]
+    enum Slot {
+        SrvTable,
+        UavTable,
+        SrvUavTable,
+        Uav(u32),
+        Constants(u32, u32),
+    }
+
+    fn root(device: &ID3D12Device, slots: &[Slot], point_sampler: bool) -> ID3D12RootSignature {
+        let range = |kind, base, offset| D3D12_DESCRIPTOR_RANGE {
+            RangeType: kind,
+            NumDescriptors: 1,
+            BaseShaderRegister: base,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: offset,
+        };
+        let srv = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 0)];
+        let uav = [range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 0)];
+        let srv_uav = [
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 0),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 1),
+        ];
+        let table = |ranges: &[D3D12_DESCRIPTOR_RANGE]| D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let params: Vec<D3D12_ROOT_PARAMETER> = slots
+            .iter()
+            .map(|&slot| match slot {
+                Slot::SrvTable => table(&srv),
+                Slot::UavTable => table(&uav),
+                Slot::SrvUavTable => table(&srv_uav),
+                Slot::Uav(register) => D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR {
+                            ShaderRegister: register,
+                            RegisterSpace: 0,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                Slot::Constants(register, count) => D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        Constants: D3D12_ROOT_CONSTANTS {
+                            ShaderRegister: register,
+                            RegisterSpace: 0,
+                            Num32BitValues: count,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+            })
+            .collect();
+        let sampler = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxLOD: f32::MAX,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        };
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: u32::from(point_sampler),
+            pStaticSamplers: if point_sampler {
+                &sampler
+            } else {
+                std::ptr::null()
+            },
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let (mut blob, mut error): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+        // SAFETY: the parameters, ranges and sampler outlive the call; the
+        // blob holds the bytes while the root signature is made.
+        unsafe {
+            if let Err(e) = D3D12SerializeRootSignature(
+                &desc,
+                D3D_ROOT_SIGNATURE_VERSION_1,
+                &mut blob,
+                Some(&mut error),
+            ) {
+                let text = error.map_or_else(String::new, |b| {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(
+                        b.GetBufferPointer().cast::<u8>(),
+                        b.GetBufferSize(),
+                    ))
+                    .into_owned()
+                });
+                panic!("D3D12SerializeRootSignature: {e}: {text}");
+            }
+            let blob = blob.unwrap();
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            device.CreateRootSignature(0, bytes).unwrap()
+        }
+    }
+
+    fn compute(
+        hlsl: &str,
+        slots: &[Slot],
+        point_sampler: bool,
+    ) -> (ID3D12RootSignature, ID3D12PipelineState) {
+        let host = crate::host::host().unwrap();
+        let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+        // SAFETY: the source and the names live through the call.
+        let compiled = unsafe {
+            D3DCompile(
+                hlsl.as_ptr().cast(),
+                hlsl.len(),
+                s!("alias_cast_test"),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_0"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        if let Err(e) = compiled {
+            // SAFETY: the compiler's message, while its blob lives.
+            let text = errors.map_or_else(String::new, |b| unsafe {
+                String::from_utf8_lossy(std::slice::from_raw_parts(
+                    b.GetBufferPointer().cast::<u8>(),
+                    b.GetBufferSize(),
+                ))
+                .into_owned()
+            });
+            panic!("D3DCompile: {e}: {text}");
+        }
+        let code = code.unwrap();
+        let root = root(&host.device, slots, point_sampler);
+        // SAFETY: the root signature and the code outlive the pipeline's making.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(
+                code.GetBufferPointer().cast::<u8>(),
+                code.GetBufferSize(),
+            );
+            let pipeline: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            (root, pipeline)
+        }
+    }
+
+    /// Exact integer mantissas `(r, g, b)` below 512 with an exponent of
+    /// 24 (a scale of 1): R9G9B9E5 reads them as `[r, g, b]`.
+    fn pack(r: u32, g: u32, b: u32) -> u32 {
+        24 << 27 | (r & 0x1ff) | (g & 0x1ff) << 9 | (b & 0x1ff) << 18
+    }
+
+    fn gpu_slot(heap: &HostHeap, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        let host = crate::host::host().unwrap();
+        // SAFETY: plain queries on a live device and heap.
+        unsafe {
+            let step = host
+                .device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let start = heap.heap.GetGPUDescriptorHandleForHeapStart();
+            D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: start.ptr + u64::from(slot) * u64::from(step),
+            }
+        }
+    }
+
+    /// The host device, if it can run these tests.
+    fn host() -> Option<&'static crate::host::Host> {
+        let host = crate::host::host()?;
+        if !super::relaxed_format_casting(&host.device) {
+            eprintln!("the host device lacks enhanced barriers or relaxed format casting: skipped");
+            return None;
+        }
+        Some(host)
+    }
+
+    const WRITE_2D: &str = "RWTexture2D<uint> u : register(u0);\n\
+        cbuffer C : register(b0) { uint packed; };\n\
+        [numthreads(4, 4, 1)]\n\
+        void main(uint3 id : SV_DispatchThreadID) { u[id.xy] = packed; }";
+
+    /// R9G9B9E5 views placed over R32_UINT and R32_SINT textures a compute
+    /// program writes (2D, with the view's format given or unknown; four
+    /// levels; a cube of six layers; a volume) read what was written in
+    /// place: no alias copy, and no host texture for the placed view; the
+    /// same values as through the copy.
+    #[test]
+    fn castable_r9g9b9e5_views_read_written_r32_textures_without_copies() {
+        let Some(host) = host() else {
+            return;
+        };
+        let heap = HostHeap::new(false, 64).unwrap();
+        let (out, out_ptr) = host.shared_buffer(4096).unwrap();
+        // SAFETY: a live buffer.
+        let out_gpu = unsafe { out.GetGPUVirtualAddress() };
+        let write_uint = compute(WRITE_2D, &[Slot::UavTable, Slot::Constants(0, 1)], false);
+        let write_sint = compute(
+            "RWTexture2D<int> u : register(u0);\n\
+             cbuffer C : register(b0) { uint packed; };\n\
+             [numthreads(4, 4, 1)]\n\
+             void main(uint3 id : SV_DispatchThreadID) { u[id.xy] = asint(packed); }",
+            &[Slot::UavTable, Slot::Constants(0, 1)],
+            false,
+        );
+        let read_2d = compute(
+            "Texture2D<float3> t : register(t0);\n\
+             RWByteAddressBuffer o : register(u0);\n\
+             cbuffer C : register(b0) { uint level; };\n\
+             [numthreads(1, 1, 1)]\n\
+             void main(uint3 id : SV_DispatchThreadID) { o.Store3(level * 12, asuint(t.Load(int3(1, 1, level)))); }",
+            &[Slot::SrvTable, Slot::Uav(0), Slot::Constants(0, 1)],
+            false,
+        );
+
+        // 1. 2D: R32_UINT and R32_SINT, the view's format given or not;
+        // copied, then read in place.
+        for (format, view_format, writer) in [
+            (42u32, 67u32, &write_uint),
+            (43, 67, &write_sint),
+            (42, 0, &write_uint),
+        ] {
+            let mut results = [[0.0f32; 3]; 2];
+            for (i, cast) in [false, true].into_iter().enumerate() {
+                let _cast = CastGuard::set(cast);
+                let at = title_pages(256 << 10);
+                let source = texture_at(at, &texture_words(3, 16, 16, 1, 1, format, 4));
+                let srv = View::Placed(
+                    false,
+                    texture_words(3, 16, 16, 1, 1, 67, 0),
+                    placed_desc(view_format, 4, 1, at),
+                );
+                let uav = View::Unordered(
+                    source as usize,
+                    0,
+                    Some([format, 4, 0, 0, 0, 0, 0, 0, 0, 0]),
+                );
+                let placed = match crate::descriptor::host::placed_texture(&srv) {
+                    Some(View::Shader(r, _)) => r as This,
+                    _ => panic!("no placed texture"),
+                };
+                let slots = heap.dynamic(2).unwrap();
+                heap.make_at(slots, &uav);
+                heap.make_at(slots + 1, &srv);
+                let copies = TEST_ALIAS_COPIES.get();
+                let packed = pack(37 + format, 19, 105);
+                let list = host.new_list().unwrap();
+                crate::draw::readable(&list, ResourceType::Uav, &uav);
+                // SAFETY: an open list and live descriptors and pipelines.
+                unsafe {
+                    list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                    list.list.SetComputeRootSignature(&writer.0);
+                    list.list.SetPipelineState(&writer.1);
+                    list.list
+                        .SetComputeRootDescriptorTable(0, gpu_slot(&heap, slots));
+                    list.list
+                        .SetComputeRoot32BitConstants(1, 1, (&raw const packed).cast(), 0);
+                    list.list.Dispatch(4, 4, 1);
+                }
+                crate::draw::readable(&list, ResourceType::Srv, &srv);
+                let level = 0u32;
+                // SAFETY: as above.
+                unsafe {
+                    list.list.SetComputeRootSignature(&read_2d.0);
+                    list.list.SetPipelineState(&read_2d.1);
+                    list.list
+                        .SetComputeRootDescriptorTable(0, gpu_slot(&heap, slots + 1));
+                    list.list.SetComputeRootUnorderedAccessView(1, out_gpu);
+                    list.list
+                        .SetComputeRoot32BitConstants(2, 1, (&raw const level).cast(), 0);
+                    list.list.Dispatch(1, 1, 1);
+                }
+                list.close();
+                host.execute(&[&list]);
+                let copied = TEST_ALIAS_COPIES.get() - copies;
+                if cast {
+                    assert_eq!(copied, 0, "a view read in place records no alias copy");
+                    assert!(
+                        crate::resource::made_copy(placed).is_none(),
+                        "nor a host texture of its own"
+                    );
+                } else {
+                    assert_eq!(copied, 1, "the copy, as before");
+                }
+                // SAFETY: the list has run; the buffer is mapped.
+                results[i] = unsafe { out_ptr.cast::<[f32; 3]>().read_volatile() };
+                heap.release(heap.id(), slots, 2);
+                crate::object::release(source);
+            }
+            let want = [(37 + format) as f32, 19.0, 105.0];
+            assert_eq!(
+                results[1], want,
+                "read in place, format {format}, view format {view_format}"
+            );
+            assert_eq!(results[1], results[0], "the same as through the copy");
+        }
+
+        // 2. Four levels (the screen probes' atlas): each its own light.
+        {
+            let _cast = CastGuard::set(true);
+            let at = title_pages(512 << 10);
+            let source = texture_at(at, &texture_words(3, 64, 64, 1, 4, 42, 4));
+            let srv = View::Placed(
+                false,
+                texture_words(3, 64, 64, 1, 4, 67, 0),
+                placed_desc(67, 4, 4, at),
+            );
+            let slots = heap.dynamic(5).unwrap();
+            for level in 0..4u32 {
+                let uav = View::Unordered(
+                    source as usize,
+                    0,
+                    Some([42, 4, level, 0, 0, 0, 0, 0, 0, 0]),
+                );
+                heap.make_at(slots + level, &uav);
+            }
+            heap.make_at(slots + 4, &srv);
+            let copies = TEST_ALIAS_COPIES.get();
+            let list = host.new_list().unwrap();
+            let uav = View::Unordered(source as usize, 0, Some([42, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+            crate::draw::readable(&list, ResourceType::Uav, &uav);
+            // SAFETY: an open list and live descriptors and pipelines.
+            unsafe {
+                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.list.SetComputeRootSignature(&write_uint.0);
+                list.list.SetPipelineState(&write_uint.1);
+                for level in 0..4u32 {
+                    let packed = pack(10 + level * 20, 3 + level * 7, 100 + level);
+                    list.list
+                        .SetComputeRootDescriptorTable(0, gpu_slot(&heap, slots + level));
+                    list.list
+                        .SetComputeRoot32BitConstants(1, 1, (&raw const packed).cast(), 0);
+                    list.list.Dispatch(16 >> level, 16 >> level, 1);
+                }
+            }
+            crate::draw::readable(&list, ResourceType::Srv, &srv);
+            // SAFETY: as above.
+            unsafe {
+                list.list.SetComputeRootSignature(&read_2d.0);
+                list.list.SetPipelineState(&read_2d.1);
+                list.list
+                    .SetComputeRootDescriptorTable(0, gpu_slot(&heap, slots + 4));
+                list.list.SetComputeRootUnorderedAccessView(1, out_gpu);
+                for level in 0..4u32 {
+                    list.list
+                        .SetComputeRoot32BitConstants(2, 1, (&raw const level).cast(), 0);
+                    list.list.Dispatch(1, 1, 1);
+                }
+            }
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(TEST_ALIAS_COPIES.get() - copies, 0);
+            for level in 0..4u32 {
+                // SAFETY: the list has run; the buffer is mapped.
+                let got = unsafe {
+                    out_ptr
+                        .add(level as usize * 12)
+                        .cast::<[f32; 3]>()
+                        .read_volatile()
+                };
+                let want = [
+                    (10 + level * 20) as f32,
+                    (3 + level * 7) as f32,
+                    (100 + level) as f32,
+                ];
+                assert_eq!(got, want, "level {level}");
+            }
+            heap.release(heap.id(), slots, 5);
+            crate::object::release(source);
+        }
+
+        // 3. A cube of six layers (the sky light cache), and a volume.
+        {
+            let _cast = CastGuard::set(true);
+            let write_layers = compute(
+                "RWTexture2DArray<uint> u : register(u0);\n\
+                 [numthreads(4, 4, 1)]\n\
+                 void main(uint3 id : SV_DispatchThreadID) {\n\
+                     uint face = id.z;\n\
+                     u[id] = (24u << 27) | (face * 10u + 1u) | ((face * 5u + 2u) << 9) | ((face + 3u) << 18);\n\
+                 }",
+                &[Slot::UavTable],
+                false,
+            );
+            let read_cube = compute(
+                "TextureCube<float3> t : register(t0);\n\
+                 SamplerState s : register(s0);\n\
+                 RWByteAddressBuffer o : register(u0);\n\
+                 [numthreads(1, 1, 1)]\n\
+                 void main(uint3 id : SV_DispatchThreadID) {\n\
+                     float3 dirs[6] = { float3(1,0,0), float3(-1,0,0), float3(0,1,0), float3(0,-1,0), float3(0,0,1), float3(0,0,-1) };\n\
+                     [unroll] for (uint f = 0; f < 6; ++f) { o.Store3(f * 12, asuint(t.SampleLevel(s, dirs[f], 0))); }\n\
+                 }",
+                &[Slot::SrvTable, Slot::Uav(0)],
+                true,
+            );
+            let at = title_pages(512 << 10);
+            let source = texture_at(at, &texture_words(3, 16, 16, 6, 1, 42, 4));
+            let cube = D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32;
+            let srv = View::Placed(
+                false,
+                texture_words(3, 16, 16, 6, 1, 67, 0),
+                placed_desc(67, cube, 1, at),
+            );
+            let uav = View::Unordered(source as usize, 0, Some([42, 5, 0, 0, 6, 0, 0, 0, 0, 0]));
+            let slots = heap.dynamic(2).unwrap();
+            heap.make_at(slots, &uav);
+            heap.make_at(slots + 1, &srv);
+            let copies = TEST_ALIAS_COPIES.get();
+            let list = host.new_list().unwrap();
+            crate::draw::readable(&list, ResourceType::Uav, &uav);
+            // SAFETY: an open list and live descriptors and pipelines.
+            unsafe {
+                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.list.SetComputeRootSignature(&write_layers.0);
+                list.list.SetPipelineState(&write_layers.1);
+                list.list
+                    .SetComputeRootDescriptorTable(0, gpu_slot(&heap, slots));
+                list.list.Dispatch(4, 4, 6);
+            }
+            crate::draw::readable(&list, ResourceType::Srv, &srv);
+            // SAFETY: as above.
+            unsafe {
+                list.list.SetComputeRootSignature(&read_cube.0);
+                list.list.SetPipelineState(&read_cube.1);
+                list.list
+                    .SetComputeRootDescriptorTable(0, gpu_slot(&heap, slots + 1));
+                list.list.SetComputeRootUnorderedAccessView(1, out_gpu);
+                list.list.Dispatch(1, 1, 1);
+            }
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(TEST_ALIAS_COPIES.get() - copies, 0);
+            for face in 0..6u32 {
+                // SAFETY: the list has run; the buffer is mapped.
+                let got = unsafe {
+                    out_ptr
+                        .add(face as usize * 12)
+                        .cast::<[f32; 3]>()
+                        .read_volatile()
+                };
+                assert_eq!(
+                    got,
+                    [
+                        (face * 10 + 1) as f32,
+                        (face * 5 + 2) as f32,
+                        (face + 3) as f32
+                    ],
+                    "face {face}"
+                );
+            }
+            heap.release(heap.id(), slots, 2);
+            crate::object::release(source);
+
+            let write_volume = compute(
+                "RWTexture3D<uint> u : register(u0);\n\
+                 [numthreads(4, 4, 4)]\n\
+                 void main(uint3 id : SV_DispatchThreadID) {\n\
+                     u[id] = (24u << 27) | (id.x + 10u) | ((id.y + 20u) << 9) | ((id.z + 30u) << 18);\n\
+                 }",
+                &[Slot::UavTable],
+                false,
+            );
+            let read_volume = compute(
+                "Texture3D<float3> t : register(t0);\n\
+                 RWByteAddressBuffer o : register(u0);\n\
+                 [numthreads(1, 1, 1)]\n\
+                 void main(uint3 id : SV_DispatchThreadID) { o.Store3(0, asuint(t.Load(int4(3, 5, 7, 0)))); }",
+                &[Slot::SrvTable, Slot::Uav(0)],
+                false,
+            );
+            let at = title_pages(512 << 10);
+            let source = texture_at(at, &texture_words(4, 8, 8, 8, 1, 42, 4));
+            let srv = View::Placed(
+                false,
+                texture_words(4, 8, 8, 8, 1, 67, 0),
+                placed_desc(67, 8, 1, at),
+            );
+            let uav = View::Unordered(source as usize, 0, Some([42, 8, 0, 0, 8, 0, 0, 0, 0, 0]));
+            let slots = heap.dynamic(2).unwrap();
+            heap.make_at(slots, &uav);
+            heap.make_at(slots + 1, &srv);
+            let copies = TEST_ALIAS_COPIES.get();
+            let list = host.new_list().unwrap();
+            crate::draw::readable(&list, ResourceType::Uav, &uav);
+            // SAFETY: an open list and live descriptors and pipelines.
+            unsafe {
+                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.list.SetComputeRootSignature(&write_volume.0);
+                list.list.SetPipelineState(&write_volume.1);
+                list.list
+                    .SetComputeRootDescriptorTable(0, gpu_slot(&heap, slots));
+                list.list.Dispatch(2, 2, 2);
+            }
+            crate::draw::readable(&list, ResourceType::Srv, &srv);
+            // SAFETY: as above.
+            unsafe {
+                list.list.SetComputeRootSignature(&read_volume.0);
+                list.list.SetPipelineState(&read_volume.1);
+                list.list
+                    .SetComputeRootDescriptorTable(0, gpu_slot(&heap, slots + 1));
+                list.list.SetComputeRootUnorderedAccessView(1, out_gpu);
+                list.list.Dispatch(1, 1, 1);
+            }
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(TEST_ALIAS_COPIES.get() - copies, 0);
+            // SAFETY: the list has run; the buffer is mapped.
+            let got = unsafe { out_ptr.cast::<[f32; 3]>().read_volatile() };
+            assert_eq!(got, [13.0, 25.0, 37.0]);
+            heap.release(heap.id(), slots, 2);
+            crate::object::release(source);
+        }
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// Another source texture made at the same address, with the title's
+    /// slot of the view not written again: the slot (`HostHeap::mirror`)
+    /// and the list's made view (`HostHeap::make_listed`) read the new one.
+    #[test]
+    fn a_view_read_in_place_follows_a_new_source_at_its_address() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _cast = CastGuard::set(true);
+        let heap = HostHeap::new(false, 8).unwrap();
+        let (out, out_ptr) = host.shared_buffer(256).unwrap();
+        // SAFETY: a live buffer.
+        let out_gpu = unsafe { out.GetGPUVirtualAddress() };
+        let write = compute(WRITE_2D, &[Slot::UavTable, Slot::Constants(0, 1)], false);
+        let read = compute(
+            "Texture2D<float3> t : register(t0);\n\
+             RWByteAddressBuffer o : register(u0);\n\
+             [numthreads(1, 1, 1)]\n\
+             void main(uint3 id : SV_DispatchThreadID) { o.Store3(0, asuint(t.Load(int3(0, 0, 0)))); }",
+            &[Slot::SrvTable, Slot::Uav(0)],
+            false,
+        );
+        let at = title_pages(256 << 10);
+        let mut source = texture_at(at, &texture_words(3, 8, 8, 1, 1, 42, 4));
+        let placed_words = texture_words(3, 8, 8, 1, 1, 67, 0);
+        let desc = placed_desc(67, 4, 1, at);
+        let srv = View::Placed(false, placed_words, desc);
+        // The title's slot of the view, in its memory.
+        let mut slot_words = [0u32; 8];
+        crate::descriptor::create_placed_srv(
+            std::ptr::null(),
+            &placed_words,
+            &desc,
+            slot_words.as_mut_ptr() as u64,
+        );
+        let handle = slot_words.as_ptr() as u64;
+        let record = [slot_words[0], slot_words[1], slot_words[2]];
+        let slots = heap.dynamic(2).unwrap();
+        let phase = |source: This, r: u32| {
+            let uav = View::Unordered(source as usize, 0, Some([42, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+            heap.make_at(slots, &uav);
+            assert!(heap.mirror(0, handle, true).is_some());
+            assert!(heap.make_listed(0x7777, record, slots + 1).is_some());
+            for (i, srv_slot) in [0u32, slots + 1].into_iter().enumerate() {
+                let copies = TEST_ALIAS_COPIES.get();
+                let red = r + i as u32;
+                let packed = pack(red, 12, 34);
+                let list = host.new_list().unwrap();
+                crate::draw::readable(&list, ResourceType::Uav, &uav);
+                // SAFETY: an open list and live descriptors and pipelines.
+                unsafe {
+                    list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                    list.list.SetComputeRootSignature(&write.0);
+                    list.list.SetPipelineState(&write.1);
+                    list.list
+                        .SetComputeRootDescriptorTable(0, gpu_slot(&heap, slots));
+                    list.list
+                        .SetComputeRoot32BitConstants(1, 1, (&raw const packed).cast(), 0);
+                    list.list.Dispatch(2, 2, 1);
+                }
+                crate::draw::readable(&list, ResourceType::Srv, &srv);
+                // SAFETY: as above.
+                unsafe {
+                    list.list.SetComputeRootSignature(&read.0);
+                    list.list.SetPipelineState(&read.1);
+                    list.list
+                        .SetComputeRootDescriptorTable(0, gpu_slot(&heap, srv_slot));
+                    list.list.SetComputeRootUnorderedAccessView(1, out_gpu);
+                    list.list.Dispatch(1, 1, 1);
+                }
+                list.close();
+                host.execute(&[&list]);
+                assert_eq!(TEST_ALIAS_COPIES.get() - copies, 0);
+                // SAFETY: the list has run; the buffer is mapped.
+                let got = unsafe { out_ptr.cast::<[f32; 3]>().read_volatile() };
+                assert_eq!(got, [red as f32, 12.0, 34.0], "slot {srv_slot}");
+            }
+        };
+        phase(source, 40);
+        phase(source, 80);
+        // Another texture at the very address; the title's slot as it was.
+        crate::object::release(source);
+        source = texture_at(at, &texture_words(3, 8, 8, 1, 1, 42, 4));
+        phase(source, 110);
+        heap.release(heap.id(), slots, 2);
+        crate::object::release(source);
+    }
+
+    /// A dispatch that writes the source (level 1) and reads the view of it
+    /// (level 0) goes by the copy (`crate::draw::draw_writes_texture`), so
+    /// the source stays in unordered access and the view's own texture is
+    /// read; the next read alone reads the source in place again, level 1
+    /// included.
+    #[test]
+    fn a_dispatch_that_writes_the_source_reads_the_copy() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _cast = CastGuard::set(true);
+        let heap = HostHeap::new(false, 16).unwrap();
+        let (out, out_ptr) = host.shared_buffer(256).unwrap();
+        // SAFETY: a live buffer.
+        let out_gpu = unsafe { out.GetGPUVirtualAddress() };
+        let seed = compute(WRITE_2D, &[Slot::UavTable, Slot::Constants(0, 1)], false);
+        let downsample = compute(
+            "Texture2D<float3> src : register(t0);\n\
+             RWTexture2D<uint> dst : register(u0);\n\
+             [numthreads(2, 2, 1)]\n\
+             void main(uint3 id : SV_DispatchThreadID) {\n\
+                 float3 c = src.Load(int3(id.xy * 2, 0)) * 2.0;\n\
+                 dst[id.xy] = (24u << 27) | (uint)round(c.r) | ((uint)round(c.g) << 9) | ((uint)round(c.b) << 18);\n\
+             }",
+            &[Slot::SrvUavTable],
+            false,
+        );
+        let read_level1 = compute(
+            "Texture2D<float3> t : register(t0);\n\
+             RWByteAddressBuffer o : register(u0);\n\
+             [numthreads(1, 1, 1)]\n\
+             void main(uint3 id : SV_DispatchThreadID) { o.Store3(0, asuint(t.Load(int3(0, 0, 1)))); }",
+            &[Slot::SrvTable, Slot::Uav(0)],
+            false,
+        );
+        let at = title_pages(256 << 10);
+        let source = texture_at(at, &texture_words(3, 16, 16, 1, 2, 42, 4));
+        let placed_words = texture_words(3, 16, 16, 1, 2, 67, 0);
+        let uav0 = View::Unordered(source as usize, 0, Some([42, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let uav1 = View::Unordered(source as usize, 0, Some([42, 4, 1, 0, 0, 0, 0, 0, 0, 0]));
+        let srv0 = View::Placed(false, placed_words, placed_desc(67, 4, 1, at));
+        let srv_all = View::Placed(false, placed_words, placed_desc(67, 4, 2, at));
+        let placed = match crate::descriptor::host::placed_texture(&srv0) {
+            Some(View::Shader(r, _)) => r as This,
+            _ => panic!("no placed texture"),
+        };
+        let slots = heap.dynamic(4).unwrap();
+        heap.make_at(slots, &uav0);
+        let list = host.new_list().unwrap();
+        let packed = pack(15, 25, 35);
+        crate::draw::readable(&list, ResourceType::Uav, &uav0);
+        // SAFETY: an open list and live descriptors and pipelines.
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            list.list.SetComputeRootSignature(&seed.0);
+            list.list.SetPipelineState(&seed.1);
+            list.list
+                .SetComputeRootDescriptorTable(0, gpu_slot(&heap, slots));
+            list.list
+                .SetComputeRoot32BitConstants(1, 1, (&raw const packed).cast(), 0);
+            list.list.Dispatch(4, 4, 1);
+        }
+        // Read (level 0) and written (level 1) by one dispatch.
+        let copies = TEST_ALIAS_COPIES.get();
+        crate::draw::with_test_written_cast_source(source, || {
+            assert!(crate::resource::cast_alias_of(placed).is_none());
+            heap.make_at(slots + 1, &srv0);
+            heap.make_at(slots + 2, &uav1);
+            crate::draw::readable(&list, ResourceType::Uav, &uav1);
+            crate::draw::readable(&list, ResourceType::Srv, &srv0);
+        });
+        assert_eq!(TEST_ALIAS_COPIES.get() - copies, 1);
+        // SAFETY: as above.
+        unsafe {
+            list.list.SetComputeRootSignature(&downsample.0);
+            list.list.SetPipelineState(&downsample.1);
+            list.list
+                .SetComputeRootDescriptorTable(0, gpu_slot(&heap, slots + 1));
+            list.list.Dispatch(4, 4, 1);
+        }
+        // Read alone: in place again, level 1 twice level 0.
+        assert!(crate::resource::cast_alias_of(placed).is_some());
+        heap.make_at(slots + 3, &srv_all);
+        let copies = TEST_ALIAS_COPIES.get();
+        crate::draw::readable(&list, ResourceType::Srv, &srv_all);
+        assert_eq!(TEST_ALIAS_COPIES.get() - copies, 0);
+        // SAFETY: as above.
+        unsafe {
+            list.list.SetComputeRootSignature(&read_level1.0);
+            list.list.SetPipelineState(&read_level1.1);
+            list.list
+                .SetComputeRootDescriptorTable(0, gpu_slot(&heap, slots + 3));
+            list.list.SetComputeRootUnorderedAccessView(1, out_gpu);
+            list.list.Dispatch(1, 1, 1);
+        }
+        list.close();
+        host.execute(&[&list]);
+        // SAFETY: the list has run; the buffer is mapped.
+        let got = unsafe { out_ptr.cast::<[f32; 3]>().read_volatile() };
+        assert_eq!(got, [30.0, 50.0, 70.0]);
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        heap.release(heap.id(), slots, 4);
+        crate::object::release(source);
+    }
+
+    /// A list's table made fresh (it holds a constant buffer) is made again
+    /// when the source its aliased view reads in place is another texture at
+    /// the same address, the title's slots unchanged: its key holds the
+    /// source's serial (`crate::draw::State::tables`).
+    #[test]
+    fn a_fresh_table_is_made_again_for_a_new_source_at_its_view_address() {
+        let Some(host) = host() else {
+            return;
+        };
+        let _cast = CastGuard::set(true);
+        let heap_iid = guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
+        // A shader-visible view heap of 16 slots, its memory its own.
+        let heap_desc: [u32; 8] = [0, 16, 1, 0, 0, 0, 0, 0];
+        let mut title_heap: This = std::ptr::null();
+        let made = crate::descriptor::create_heap(
+            std::ptr::null(),
+            heap_desc.as_ptr().cast(),
+            &heap_iid,
+            &mut title_heap,
+        );
+        assert_eq!(made, 0);
+        let heap = crate::descriptor::heap(title_heap);
+        let host_heap = heap.host().unwrap();
+        let table = heap.start;
+        let constants = title_pages(65536);
+        crate::descriptor::create_cbv(
+            std::ptr::null(),
+            &[constants as u32, (constants >> 32) as u32, 256, 0],
+            table,
+        );
+        let at = title_pages(256 << 10);
+        let first = texture_at(at, &texture_words(3, 8, 8, 1, 1, 42, 4));
+        let placed_words = texture_words(3, 8, 8, 1, 1, 67, 0);
+        crate::descriptor::create_placed_srv(
+            std::ptr::null(),
+            &placed_words,
+            &placed_desc(67, 4, 1, at),
+            table + 32,
+        );
+        let entry = |kind, offset, dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: offset,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data: 0,
+            slot: 0,
+        };
+        let plan = crate::draw::TablePlan::new(
+            &[
+                entry(ResourceType::Cbv, 0, 4),
+                entry(ResourceType::Srv, 8, 8),
+            ],
+            &[],
+        );
+        let mut state = crate::draw::test_state_for_table(title_heap, table);
+        let (out, out_ptr) = host.shared_buffer(256).unwrap();
+        // SAFETY: a live buffer.
+        let out_gpu = unsafe { out.GetGPUVirtualAddress() };
+        let write = compute(WRITE_2D, &[Slot::UavTable, Slot::Constants(0, 1)], false);
+        let read = compute(
+            "Texture2D<float3> t : register(t0);\n\
+             RWByteAddressBuffer o : register(u0);\n\
+             cbuffer C : register(b0) { uint at; };\n\
+             [numthreads(1, 1, 1)]\n\
+             void main(uint3 id : SV_DispatchThreadID) { o.Store3(at, asuint(t.Load(int3(0, 0, 0)))); }",
+            &[Slot::SrvTable, Slot::Uav(0), Slot::Constants(0, 1)],
+            false,
+        );
+        let uav_slots = host_heap.dynamic(2).unwrap();
+        let list = host.new_list().unwrap();
+        // SAFETY: an open list and a live heap.
+        unsafe {
+            list.list
+                .SetDescriptorHeaps(&[Some(host_heap.heap.clone())])
+        };
+        let record_write = |source: This, slot: u32, rgb: [u32; 3]| {
+            let uav = View::Unordered(source as usize, 0, Some([42, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+            host_heap.make_at(slot, &uav);
+            let packed = pack(rgb[0], rgb[1], rgb[2]);
+            crate::draw::readable(&list, ResourceType::Uav, &uav);
+            // SAFETY: an open list and live descriptors and pipelines.
+            unsafe {
+                list.list.SetComputeRootSignature(&write.0);
+                list.list.SetPipelineState(&write.1);
+                list.list
+                    .SetComputeRootDescriptorTable(0, gpu_slot(host_heap, slot));
+                list.list
+                    .SetComputeRoot32BitConstants(1, 1, (&raw const packed).cast(), 0);
+                list.list.Dispatch(2, 2, 1);
+            }
+        };
+        let record_read = |srv_slot: u32, at: u32| {
+            // SAFETY: as above.
+            unsafe {
+                list.list.SetComputeRootSignature(&read.0);
+                list.list.SetPipelineState(&read.1);
+                list.list
+                    .SetComputeRootDescriptorTable(0, gpu_slot(host_heap, srv_slot));
+                list.list.SetComputeRootUnorderedAccessView(1, out_gpu);
+                list.list
+                    .SetComputeRoot32BitConstants(2, 1, (&raw const at).cast(), 0);
+                list.list.Dispatch(1, 1, 1);
+            }
+        };
+        // Made, then found again unchanged.
+        record_write(first, uav_slots, [45, 11, 22]);
+        let copies = TEST_ALIAS_COPIES.get();
+        let made_a = state.tables(&list, &plan, true)[0].1;
+        assert_eq!(
+            state.tables(&list, &plan, true)[0].1,
+            made_a,
+            "the same table, found again"
+        );
+        assert_eq!(TEST_ALIAS_COPIES.get() - copies, 0);
+        record_read(made_a / 32 + 1, 0);
+        // Another texture at the view's address, the table's slots unchanged.
+        crate::object::release(first);
+        let second = texture_at(at, &texture_words(3, 8, 8, 1, 1, 42, 4));
+        record_write(second, uav_slots + 1, [75, 22, 88]);
+        let copies = TEST_ALIAS_COPIES.get();
+        let made_b = state.tables(&list, &plan, true)[0].1;
+        assert_ne!(made_b, made_a, "not the table made for the first source");
+        assert_eq!(TEST_ALIAS_COPIES.get() - copies, 0);
+        record_read(made_b / 32 + 1, 16);
+        list.close();
+        host.execute(&[&list]);
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        for (i, want) in [[45.0f32, 11.0, 22.0], [75.0, 22.0, 88.0]]
+            .iter()
+            .enumerate()
+        {
+            // SAFETY: the list has run; the buffer is mapped.
+            let got = unsafe { out_ptr.add(i * 16).cast::<[f32; 3]>().read_volatile() };
+            assert_eq!(&got, want, "read {i}");
+        }
+        host_heap.release(host_heap.id(), uav_slots, 2);
+        drop(state);
+        crate::object::release(second);
+        crate::object::release(title_heap);
+    }
+
+    /// Only single-sample R32_UINT and R32_SINT textures shaders may read,
+    /// not depth, in a layout the host chooses, are made castable.
+    #[test]
+    fn only_readable_r32_textures_are_made_castable() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let desc = |format, flags| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: flags,
+            ..Default::default()
+        };
+        let unordered = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        assert!(super::want_r9g9b9e5_cast(&desc(
+            DXGI_FORMAT_R32_UINT,
+            unordered
+        )));
+        assert!(super::want_r9g9b9e5_cast(&desc(
+            DXGI_FORMAT_R32_SINT,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        )));
+        assert!(!super::want_r9g9b9e5_cast(&desc(
+            DXGI_FORMAT_R32_FLOAT,
+            unordered
+        )));
+        let denied = unordered | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        assert!(!super::want_r9g9b9e5_cast(&desc(
+            DXGI_FORMAT_R32_UINT,
+            denied
+        )));
+        let mut sampled = desc(DXGI_FORMAT_R32_UINT, unordered);
+        sampled.SampleDesc.Count = 4;
+        assert!(!super::want_r9g9b9e5_cast(&sampled));
+        let mut tiled = desc(DXGI_FORMAT_R32_UINT, unordered);
+        tiled.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+        assert!(!super::want_r9g9b9e5_cast(&tiled));
+        let mut buffer = desc(DXGI_FORMAT_R32_UINT, unordered);
+        buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        assert!(!super::want_r9g9b9e5_cast(&buffer));
     }
 }

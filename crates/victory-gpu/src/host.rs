@@ -10462,6 +10462,8 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::pipeline::pieces::line();
         crate::descriptor::sync_line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::texture::alias_cast_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
