@@ -82,8 +82,15 @@ impl Journal {
 
     /// The pages of `[first, last)` written since tracking began and the
     /// asking that last found each written, in page order.
+    ///
+    /// Counted first, then put in a list made that long: collected as they
+    /// came, the list of the heap's span grew some ten times, each a copy,
+    /// at every [`writes`] of it, under the journal's write lock (per-frame
+    /// review 2026-12-01).
     fn of(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
-        self.written.range(first, last).collect()
+        let mut pages = Vec::with_capacity(self.written.range(first, last).count());
+        pages.extend(self.written.range(first, last));
+        pages
     }
 
     /// What the journal answers for `[first, last)` if the range lies in
@@ -221,8 +228,21 @@ impl Ahead {
 /// the asking it took the page at): the parts to take again, a bit for each
 /// 4 KiB, in the same order.
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
+    let mut parts = Vec::new();
+    parts_written_into(pages, &mut parts);
+    parts
+}
+
+/// [`parts_written`] into `parts` (emptied first), whose room is kept for
+/// the next refresh (per-frame review 2026-12-01). For no pages the journal
+/// is not looked at: there is nothing to look up.
+pub(crate) fn parts_written_into(pages: &[(usize, u64)], parts: &mut Vec<u16>) {
+    parts.clear();
+    if pages.is_empty() {
+        return;
+    }
     let j = journal();
-    pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
+    parts.extend(pages.iter().map(|&(page, taken)| j.parts_since(page, taken)));
 }
 
 /// Numbers the askings; 0 is "never". Counted up with the journal held
@@ -4624,6 +4644,34 @@ mod journal_model_tests {
                 assert_eq!(old.written.get(&page).copied().unwrap_or(0), new.written.get(page));
             }
             assert_eq!(old_of(&old, 0, usize::MAX), new.of(0, usize::MAX));
+        }
+    }
+
+    /// `parts_written_into` against `parts_written` before, on the journal
+    /// itself (at pages where no memory is, just under 128 TiB), into one
+    /// list kept from each to the next.
+    #[test]
+    fn the_parts_written_are_the_same_into_a_list_kept() {
+        /// `parts_written` before.
+        fn old_parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
+            let j = journal();
+            pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
+        }
+        let base = Written::NEAR - 64;
+        let first = ASKED.load(std::sync::atomic::Ordering::Relaxed);
+        for k in 0..16 {
+            let now = next_asking();
+            journal_mut().note(base + k, if k % 3 == 0 { WHOLE } else { 0b101 << (k % 8) }, now);
+        }
+        let mut state = 5_u64;
+        let mut rng = move || xorshift(&mut state);
+        let mut parts = vec![7; 3];
+        for _ in 0..500 {
+            let since = |r: u64| first + r % 20;
+            let pages: Vec<(usize, u64)> = (0..rng() % 6).map(|_| (base + (rng() % 20) as usize, since(rng()))).collect();
+            parts_written_into(&pages, &mut parts);
+            assert_eq!(parts, old_parts_written(&pages), "{pages:?}");
+            assert_eq!(parts_written(&pages), parts);
         }
     }
 

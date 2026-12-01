@@ -3541,15 +3541,19 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
 /// held before (`pages`: page number and asking, in order) to the parts of
-/// each page that were written since (`parts`: a bit for each 4 KiB).
-fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u16]) -> Vec<(usize, usize, bool)> {
+/// each page that were written since (`parts`: a bit for each 4 KiB): put
+/// in `out` (emptied first), and `true`; `false` if they stand as they are
+/// (every part written). Into a list of the caller's, whose room is kept
+/// for the next refresh (per-frame review 2026-12-01).
+fn by_parts_into(runs: &[(usize, usize, bool)], pages: &[(usize, u64)], parts: &[u16], out: &mut Vec<(usize, usize, bool)>) -> bool {
     const PART: usize = PAGE / 16;
+    out.clear();
     if parts.iter().all(|&p| p == u16::MAX) {
-        return runs;
+        return false;
     }
-    let mut out: Vec<(usize, usize, bool)> = Vec::with_capacity(runs.len() + pages.len());
+    out.reserve(runs.len() + pages.len());
     let mut pages = pages.iter().zip(parts).peekable();
-    for (from, to, known) in runs {
+    for &(from, to, known) in runs {
         if !known {
             out.push((from, to, known));
             continue;
@@ -3567,7 +3571,28 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
             }
         }
     }
-    out
+    true
+}
+
+/// [`Shadow::copy_stale`]'s lists: the runs it takes, the pages taken
+/// before and written since, their parts written, and the runs cut to
+/// those parts.
+#[derive(Default)]
+struct StaleLists {
+    runs: Vec<(usize, usize, bool)>,
+    again_at: Vec<(usize, u64)>,
+    parts: Vec<u16>,
+    cut: Vec<(usize, usize, bool)>,
+}
+
+thread_local! {
+    /// [`StaleLists`], kept with their room between this thread's
+    /// refreshes (per-frame review 2026-12-01): each refresh that copied
+    /// something made three to five lists and let them go. Taken out while
+    /// used (a refresh within one finds none and makes its own).
+    static STALE_LISTS: std::cell::Cell<StaleLists> = const {
+        std::cell::Cell::new(StaleLists { runs: Vec::new(), again_at: Vec::new(), parts: Vec::new(), cut: Vec::new() })
+    };
 }
 
 #[cfg(test)]
@@ -3670,7 +3695,83 @@ mod landing_tests {
 
 #[cfg(test)]
 mod parts_tests {
-    use super::{PAGE, by_parts};
+    use super::{PAGE, by_parts_into};
+
+    /// `by_parts` before (per-frame review 2026-12-01: `by_parts_into`).
+    fn old_by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u16]) -> Vec<(usize, usize, bool)> {
+        const PART: usize = PAGE / 16;
+        if parts.iter().all(|&p| p == u16::MAX) {
+            return runs;
+        }
+        let mut out: Vec<(usize, usize, bool)> = Vec::with_capacity(runs.len() + pages.len());
+        let mut pages = pages.iter().zip(parts).peekable();
+        for (from, to, known) in runs {
+            if !known {
+                out.push((from, to, known));
+                continue;
+            }
+            while let Some((&(page, _), &parts)) = pages.next_if(|((page, _), _)| page * PAGE < to) {
+                for k in (0..16).filter(|k| parts >> k & 1 != 0) {
+                    let (a, b) = ((page * PAGE + k * PART).max(from), (page * PAGE + (k + 1) * PART).min(to));
+                    if a >= b {
+                        continue;
+                    }
+                    match out.last_mut() {
+                        Some((_, end, true)) if *end == a => *end = b,
+                        _ => out.push((a, b, true)),
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// What `by_parts_into` leaves to be taken, into a list used before.
+    fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u16]) -> Vec<(usize, usize, bool)> {
+        let mut out = vec![(1, 2, false); 3];
+        if by_parts_into(&runs, pages, parts, &mut out) { out } else { runs }
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Random runs over two dozen pages, random pages taken before with
+    /// random parts written (all of them now and then): what is taken is
+    /// what `by_parts` gave, with one list kept from each to the next.
+    #[test]
+    fn runs_are_cut_as_before_into_a_list_kept() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut rng = move || xorshift(&mut state);
+        let mut out = Vec::new();
+        for _ in 0..4000 {
+            let mut runs = Vec::new();
+            let mut at = (rng() % 3) as usize * PAGE / 16;
+            while at < 24 * PAGE && runs.len() < 6 {
+                let len = 1 + (rng() % (3 * PAGE as u64)) as usize;
+                runs.push((at, at + len, rng() % 3 != 0));
+                at += len + if rng() % 2 == 0 { 0 } else { (rng() % PAGE as u64) as usize };
+            }
+            let mut pages: Vec<(usize, u64)> = Vec::new();
+            for page in 0..26 {
+                if rng() % 2 == 0 {
+                    pages.push((page, rng() % 9));
+                }
+            }
+            let parts: Vec<u16> = if rng() % 5 == 0 {
+                vec![u16::MAX; pages.len()]
+            } else {
+                pages.iter().map(|_| match rng() % 4 { 0 => u16::MAX, 1 => 0, _ => rng() as u16 }).collect()
+            };
+            let was = old_by_parts(runs.clone(), &pages, &parts);
+            let cut = by_parts_into(&runs, &pages, &parts, &mut out);
+            assert_eq!(cut, !parts.iter().all(|&p| p == u16::MAX));
+            assert_eq!(if cut { &out } else { &runs }, &was, "{runs:?} {pages:?} {parts:?}");
+        }
+    }
 
     #[test]
     fn runs_are_cut_to_the_parts_written() {
@@ -4981,9 +5082,12 @@ impl Shadow {
         // the two slots alone would have had copied ([`MEMO_SAVED`]).
         #[cfg(feature = "diagnostics")]
         let mut memo_kept = 0usize;
-        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
+        let mut lists = STALE_LISTS.take();
+        let StaleLists { runs, again_at, parts, cut } = &mut lists;
+        runs.clear();
+        let mut run = None::<(usize, bool)>;
         // Pages taken before and written since: in the order of their runs.
-        let mut again_at: Vec<(usize, u64)> = Vec::new();
+        again_at.clear();
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -5029,8 +5133,10 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        crate::watch::parts_written_into(again_at, parts);
+        let runs: &[(usize, usize, bool)] = if by_parts_into(runs, again_at, parts, cut) { cut } else { runs };
         let bytes = self.take_all(runs);
+        STALE_LISTS.set(lists);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             copied.took_whole(from, to, now);
@@ -5045,18 +5151,18 @@ impl Shadow {
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
-    fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
+    fn take_all(&self, runs: &[(usize, usize, bool)]) -> usize {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
-            for (from, to, known) in runs {
+            for &(from, to, known) in runs {
                 self.take(from, to, known);
             }
             return bytes;
         }
         let mut parts = Vec::with_capacity(bytes / PART + runs.len());
-        for (from, to, known) in runs {
+        for &(from, to, known) in runs {
             let mut at = from;
             while at < to {
                 // Whole pages to a part.
