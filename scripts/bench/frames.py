@@ -462,6 +462,18 @@ def report(path, defaults):
     stamps = last("the card's own stamps per frame:")
     if stamps:
         out.append("card stamps (the last): " + scrub(stamps.split("the card's own stamps per frame: ", 1)[1], 300))
+    # The layer's own lists, timed on the card (VICTORY_OWN_STAMPS=1, host/ownstamps.rs): the work no command of the
+    # title's carries, which gputiming leaves out (notes/CARD-TIME-PLAN.md 3).
+    own = last("the layer's own lists on the card per frame:")
+    if own:
+        out.append("our own lists on the card (the last): " + scrub(own.split("the layer's own lists on the card per frame: ", 1)[1], 300))
+    # Aliased R9G9B9E5 views read in place (VICTORY_ALIAS_CAST=1, texture.rs): what the device offers, then per frame.
+    offer = last("aliased R9G9B9E5 views read in place (VICTORY_ALIAS_CAST=1): what the host device offers")
+    if offer:
+        out.append("alias cast offered: " + scrub(offer.split(": what the host device offers", 1)[1].strip(" :"), 200))
+    cast = last("aliased views per frame (VICTORY_ALIAS_CAST=1):")
+    if cast:
+        out.append("alias cast per frame (the last): " + scrub(cast.split("aliased views per frame (VICTORY_ALIAS_CAST=1): ", 1)[1], 200))
     out.extend(card_by_command(messages))
 
     by_address = last("title memory by address:", "copies in all")
