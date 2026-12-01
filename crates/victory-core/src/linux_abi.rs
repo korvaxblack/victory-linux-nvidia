@@ -454,21 +454,41 @@ impl Tracker {
     /// What is shown at `[at, at + len)` is about to go. What was written
     /// through it and not asked about since is told at the other addresses of
     /// its pages: the kernel's note of it goes with the mapping.
+    ///
+    /// The blocks shown elsewhere too are looked at a run of them side by side
+    /// at a time, one walk of the kernel's for the run, each run it names
+    /// split into its blocks' parts as [`Tracker::written`] does (per-frame
+    /// review 2026-12-01: a walk for every 64 KiB block before, at every
+    /// show and hide). The walk does not clear, and the kernel says the same
+    /// of each page whatever the walk's ends, so each block is marked with
+    /// the parts it was marked with before. Only once the kernel refuses can
+    /// it differ (blocks of the run ahead of the one refused are not marked
+    /// now); nothing is told after a refusal ([`Tracker::written`] says
+    /// `None` for good), so that is never seen.
     fn leave(&self, books: &mut Books, at: usize, len: usize) {
         let shared: Vec<usize> = books.at.range(at..at + len).filter(|(_, shown)| shown.shared).map(|(&block, _)| block).collect();
-        for block in shared {
+        let mut written: Vec<u16> = Vec::new();
+        for run in shared.chunk_by(|a, b| a + BLOCK == *b) {
             if self.failure().is_some() {
                 break;
             }
-            let mut written = 0;
+            let (first, last) = (run[0], run[run.len() - 1] + BLOCK);
+            written.clear();
+            written.resize(run.len(), 0);
             // (Protected and not there is clean: the protection is kept for a page that is dropped.)
-            let scanned = self.scan(block, block + BLOCK, false, Named::WrittenOrAway, |start, end, is| {
+            let scanned = self.scan(first, last, false, Named::WrittenOrAway, |start, end, is| {
                 if is & PAGE_IS_WRITTEN != 0 || is & (PAGE_IS_PRESENT | PAGE_IS_SWAPPED) == 0 {
-                    written |= parts(block, start, end);
+                    for block in (start.max(first) / BLOCK * BLOCK..end.min(last)).step_by(BLOCK) {
+                        written[(block - first) / BLOCK] |= parts(block, start, end);
+                    }
                 }
             });
             match scanned {
-                Ok(()) => books.mark(block, written),
+                Ok(()) => {
+                    for (&block, &parts) in run.iter().zip(&written) {
+                        books.mark(block, parts);
+                    }
+                }
                 Err(error) => self.fail("PAGEMAP_SCAN of a view that goes", error),
             }
         }
@@ -1043,5 +1063,188 @@ mod tests {
             assert!(shared > 10, "blocks shown at several addresses were asked about: {shared}");
             assert_eq!((old.tracker.failure(), new.tracker.failure()), (None, None));
         }
+    }
+
+    /// `Tracker::leave` before the per-frame review of 2026-12-01: a walk of
+    /// the kernel's for each block shown at another address too.
+    fn old_leave(tracker: &Tracker, books: &mut Books, at: usize, len: usize) {
+        let shared: Vec<usize> = books.at.range(at..at + len).filter(|(_, shown)| shown.shared).map(|(&block, _)| block).collect();
+        for block in shared {
+            if tracker.failure().is_some() {
+                break;
+            }
+            let mut written = 0;
+            // (Protected and not there is clean: the protection is kept for a page that is dropped.)
+            let scanned = tracker.scan(block, block + BLOCK, false, Named::WrittenOrAway, |start, end, is| {
+                if is & PAGE_IS_WRITTEN != 0 || is & (PAGE_IS_PRESENT | PAGE_IS_SWAPPED) == 0 {
+                    written |= parts(block, start, end);
+                }
+            });
+            match scanned {
+                Ok(()) => books.mark(block, written),
+                Err(error) => tracker.fail("PAGEMAP_SCAN of a view that goes", error),
+            }
+        }
+        books.forget(at, len);
+    }
+
+    /// `Tracker::show`, as it is, with [`old_leave`].
+    fn old_show(tracker: &Tracker, at: usize, len: usize, file: u64, offset: u64, map: impl FnOnce() -> bool) -> bool {
+        let mut books = tracker.books();
+        old_leave(tracker, &mut books, at, len);
+        if !map() {
+            return false;
+        }
+        if tracker.failure().is_some() {
+            return true;
+        }
+        if !(at | len | offset as usize).is_multiple_of(BLOCK) {
+            tracker.fail("a mapping that is not of whole blocks", 0);
+        } else if let Err((what, error)) = tracker.watch(at, len) {
+            tracker.fail(what, error);
+        } else {
+            for k in (0..len).step_by(BLOCK) {
+                books.add(at + k, file, offset + k as u64);
+                books.pending.insert(at + k, WHOLE);
+            }
+        }
+        true
+    }
+
+    /// `Tracker::hide`, as it is, with [`old_leave`].
+    fn old_hide<R>(tracker: &Tracker, at: usize, len: usize, unmap: impl FnOnce() -> R) -> R {
+        let mut books = tracker.books();
+        old_leave(tracker, &mut books, at, len);
+        unmap()
+    }
+
+    /// What a rig's books hold to be told, by address in its space, and what
+    /// its tracker refused.
+    fn left(rig: &Rig) -> (Vec<(usize, u16)>, Option<Failure>) {
+        let pending = rig.tracker.books().pending.iter().map(|(&at, &parts)| (at - rig.space, parts)).collect();
+        (pending, rig.tracker.failure())
+    }
+
+    /// The runs of two or more blocks side by side, shown at another address
+    /// too, in `[at, at + len)` of a rig's books.
+    fn shared_runs(rig: &Rig, at: usize, len: usize) -> usize {
+        let books = rig.tracker.books();
+        let shared: Vec<usize> = books.at.range(at..at + len).filter(|(_, shown)| shown.shared).map(|(&block, _)| block).collect();
+        shared.chunk_by(|a, b| a + BLOCK == *b).filter(|run| run.len() > 1).count()
+    }
+
+    /// Twin rigs, one with the old `leave`: the same random shows (over
+    /// what is shown too), hides, writes (a page's last byte and the next
+    /// page's first among them: one run of the kernel's over two blocks),
+    /// pages dropped, tellings and askings on both. After every show and
+    /// hide both books hold the same to tell, and every asking tells the
+    /// same. Then a view whose mapping was lost behind the tracker's back
+    /// goes in a run of blocks shown elsewhere: both refuse the same way and
+    /// tell nothing from then on.
+    #[test]
+    fn a_view_that_goes_leaves_what_it_left_before() {
+        const SLOTS: usize = 40;
+        let mut runs = 0;
+        for seed in [7_u64, 0x2545_f491_4f6c_dd1d, 0x9e37_79b9_7f4a_7c15, 0xdead_beef] {
+            let (old, new) = (Rig::new(2), Rig::new(2));
+            let mut state = seed;
+            let mut rng = move |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % n as u64) as usize
+            };
+            let mut shown = [false; SLOTS];
+            let show = |rig: &Rig, old: bool, slot: usize, file: usize, from: usize, blocks: usize| {
+                let (at, len, fd) = (rig.space + slot * BLOCK, blocks * BLOCK, rig.files[file]);
+                let map = || sys().call(SYS_MMAP, [at, len, PROT_READ_WRITE, MAP_SHARED | MAP_FIXED, fd, from * BLOCK]) == Ok(at);
+                let (file, offset) = (fd as u64, (from * BLOCK) as u64);
+                assert!(if old { old_show(&rig.tracker, at, len, file, offset, map) } else { rig.tracker.show(at, len, file, offset, map) });
+            };
+            let hide = |rig: &Rig, old: bool, slot: usize, blocks: usize| {
+                let (at, len) = (rig.space + slot * BLOCK, blocks * BLOCK);
+                let unmap = || sys().call(SYS_MMAP, [at, len, 0, MAP_PRIVATE_ANONYMOUS_FIXED, usize::MAX, 0]);
+                let unmapped = if old { old_hide(&rig.tracker, at, len, unmap) } else { rig.tracker.hide(at, len, unmap) };
+                assert_eq!(unmapped, Ok(at));
+            };
+            for step in 0..1500 {
+                match rng(16) {
+                    0..=3 => {
+                        // Two files of sixteen blocks: views of the same blocks are many.
+                        let (slot, file, from, blocks) = (rng(SLOTS - 6), rng(2), rng(10), 1 + rng(6));
+                        runs += shared_runs(&new, new.space + slot * BLOCK, blocks * BLOCK);
+                        show(&old, true, slot, file, from, blocks);
+                        show(&new, false, slot, file, from, blocks);
+                        shown[slot..slot + blocks].fill(true);
+                        assert_eq!(left(&old), left(&new), "seed {seed:#x}, step {step}: show");
+                    }
+                    4..=5 => {
+                        let (slot, blocks) = (rng(SLOTS - 5), 1 + rng(5));
+                        runs += shared_runs(&new, new.space + slot * BLOCK, blocks * BLOCK);
+                        hide(&old, true, slot, blocks);
+                        hide(&new, false, slot, blocks);
+                        shown[slot..slot + blocks].fill(false);
+                        assert_eq!(left(&old), left(&new), "seed {seed:#x}, step {step}: hide");
+                    }
+                    6..=10 => {
+                        let (slot, page, byte) = (rng(SLOTS), rng(16), rng(PAGE));
+                        // Now and then the last byte of a block and the first of the next.
+                        let across = rng(4) == 0 && slot + 1 < SLOTS && shown[slot + 1];
+                        if shown[slot] {
+                            for rig in [&old, &new] {
+                                if across {
+                                    write(rig.space + slot * BLOCK + BLOCK - 1);
+                                    write(rig.space + (slot + 1) * BLOCK);
+                                } else {
+                                    write(rig.space + slot * BLOCK + page * PAGE + byte);
+                                }
+                            }
+                        }
+                    }
+                    11 => {
+                        // Pages dropped from the page tables (counted as written when a view goes).
+                        let (slot, page, pages) = (rng(SLOTS), rng(16), 1 + rng(20));
+                        if shown[slot..(slot + (page + pages).div_ceil(16)).min(SLOTS)].iter().all(|&s| s) {
+                            for rig in [&old, &new] {
+                                let at = rig.space + slot * BLOCK + page * PAGE;
+                                sys().call(SYS_MADVISE, [at, pages * PAGE, MADV_DONTNEED, 0, 0, 0]).unwrap();
+                            }
+                        }
+                    }
+                    12 => {
+                        let (at, len) = (rng(SLOTS * BLOCK), rng(3 * BLOCK));
+                        for rig in [&old, &new] {
+                            rig.tracker.told(rig.space + at, len);
+                        }
+                    }
+                    _ => {
+                        let (at, len) = (rng(SLOTS * BLOCK), rng(8 * BLOCK));
+                        let answer = |rig: &Rig| {
+                            let told = rig.tracker.written(rig.space + at, rig.space + at + len).expect("tracked");
+                            told.into_iter().map(|(block, parts)| (block - rig.space / BLOCK, parts)).collect::<Vec<_>>()
+                        };
+                        assert_eq!(answer(&old), answer(&new), "seed {seed:#x}, step {step}: {at:#x} {len:#x}");
+                    }
+                }
+            }
+            assert_eq!(left(&old), left(&new), "seed {seed:#x}");
+            assert_eq!((old.tracker.failure(), new.tracker.failure()), (None, None));
+            // A run of three blocks shown elsewhere too, the middle one's mapping lost behind
+            // the tracker's back: the kernel refuses the walk, the same way for both.
+            for (rig, old) in [(&old, true), (&new, false)] {
+                show(rig, old, 0, 0, 0, 3);
+                show(rig, old, 10, 0, 0, 3);
+                write(rig.space + 2 * BLOCK + 3 * PAGE);
+                let at = rig.space + 11 * BLOCK;
+                assert_eq!(sys().call(SYS_MMAP, [at, BLOCK, PROT_READ_WRITE, MAP_SHARED | MAP_FIXED, rig.files[1], 0]), Ok(at));
+                hide(rig, old, 10, 3);
+            }
+            assert_eq!(old.tracker.failure(), Some(("PAGEMAP_SCAN of a view that goes", 1)));
+            assert_eq!(old.tracker.failure(), new.tracker.failure());
+            for rig in [&old, &new] {
+                assert_eq!(rig.tracker.written(rig.space, rig.space + SLOTS * BLOCK), None);
+            }
+        }
+        assert!(runs > 100, "views went where runs of blocks were shown elsewhere too: {runs}");
     }
 }
