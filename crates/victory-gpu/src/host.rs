@@ -3004,8 +3004,8 @@ impl Deferred {
 
     /// Empties it for a list's next recording ([`HostList::reset`]), as a
     /// new one in its place did, keeping the room its collections have.
-    /// Replacing it every reset of every list let go of the memory of some
-    /// sixteen lists and five tables, which the next recording made anew
+    /// Replacing it every reset of every list let go of the memory of its
+    /// twelve lists and five tables, which the next recording made anew
     /// (per-frame review 2026-12-01).
     ///
     /// The same happens, in the same order: what `Drop for Deferred` does
