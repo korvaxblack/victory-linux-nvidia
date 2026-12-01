@@ -515,25 +515,36 @@ fn null_when_empty(bytes: &[u8]) -> *const std::ffi::c_void {
     bytes.as_ptr().cast()
 }
 
+/// A library made from `bytes` (none: an empty one), with a null blob for
+/// no bytes ([`null_when_empty`]): the host's call itself, as windows-rs
+/// passes an empty slice's pointer, which is not null.
+///
+/// # Safety
+///
+/// `bytes` outlive the library.
+unsafe fn create(device: &ID3D12Device1, bytes: &[u8]) -> windows::core::Result<ID3D12PipelineLibrary1> {
+    let pointer = null_when_empty(bytes);
+    let mut library: Option<ID3D12PipelineLibrary> = None;
+    // SAFETY: a blob of `bytes.len()` bytes at `pointer` (null for none),
+    // which the caller keeps; the library is written to `library`.
+    unsafe {
+        (Interface::vtable(device).CreatePipelineLibrary)(
+            Interface::as_raw(device),
+            pointer,
+            bytes.len(),
+            &ID3D12PipelineLibrary::IID,
+            (&raw mut library).cast(),
+        )
+        .ok()?;
+    }
+    library.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?.cast()
+}
+
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
-    let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        let pointer = null_when_empty(bytes);
-        let mut library: Option<ID3D12PipelineLibrary> = None;
-        // SAFETY: the bytes outlive the library (kept beside it).
-        unsafe {
-            (Interface::vtable(device).CreatePipelineLibrary)(
-                Interface::as_raw(device),
-                pointer,
-                bytes.len(),
-                &ID3D12PipelineLibrary::IID,
-                (&raw mut library).cast(),
-            )
-            .ok()?;
-        }
-        library.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?.cast()
-    };
+    // SAFETY: the bytes outlive the library (kept beside it).
+    let make = |bytes: &[u8]| unsafe { create(device, bytes) };
     if !blob.bytes().is_empty() {
         match make(blob.bytes()) {
             Ok(library) => {
@@ -865,8 +876,10 @@ fn rebuild(
     device: &ID3D12Device1,
     live: &[(HSTRING, Later)],
 ) -> windows::core::Result<(ID3D12PipelineLibrary1, Rebuilt)> {
-    // SAFETY: an empty library reads no bytes.
-    let fresh: ID3D12PipelineLibrary1 = unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[])?.cast()? };
+    // SAFETY: an empty library reads no bytes. (Asked for with a null blob:
+    // vkd3d-proton refuses the empty slice windows-rs would pass, and the
+    // library was never rebuilt there, "not rebuilt; saved whole".)
+    let fresh = unsafe { create(device, &[])? };
     let mut seen = HashSet::new();
     let mut rebuilt = Rebuilt::default();
     for (name, Later(pso)) in live {
@@ -1198,6 +1211,23 @@ mod tests {
             assert!(STATIC_SAMPLERS.get());
         }
         assert!(!STATIC_SAMPLERS.get());
+    }
+
+    /// An empty library is asked for with a null blob, which vkd3d-proton
+    /// takes ([`create`], for `open` and `rebuild` alike), not with an empty
+    /// slice's own pointer, which is never null.
+    #[test]
+    fn an_empty_library_is_asked_for_with_a_null_blob() {
+        assert!(null_when_empty(&[]).is_null());
+        let bytes = [1u8, 2, 3];
+        assert_eq!(null_when_empty(&bytes), bytes.as_ptr().cast::<std::ffi::c_void>());
+        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
+            return; // no host GPU here
+        };
+        // SAFETY: no bytes to outlive it.
+        let library = unsafe { create(&device, &[]) }.expect("an empty library");
+        // SAFETY: a plain query on a live library.
+        assert!(unsafe { library.GetSerializedSize() } > 0);
     }
 
     #[test]
