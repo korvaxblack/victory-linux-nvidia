@@ -206,7 +206,13 @@ pub(crate) extern "system" fn wait(
     }
     let _called = crate::timeline::span("the title's frame wait");
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        // A poll (no time-out) answers at once: `sleep(ZERO)` is `Sleep(0)`,
+        // which gives the rest of the thread's time slice away (a yield under
+        // Wine), at every origin poll of the title's, for the same answer
+        // (per-frame review 2026-12-01).
+        if !limit.is_zero() {
+            std::thread::sleep(limit);
+        }
         TIMEOUT
     } else {
         if !wait.is_zero() {
@@ -350,8 +356,16 @@ mod tests {
         assert_eq!(parse_ms("fast"), None);
     }
 
+    /// The clock, the ticks and the frame count are the process's: the
+    /// tests that wait take turns.
+    fn turn() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn waits_end_on_ticks_and_count_frames() {
+        let _turn = turn();
         let null = std::ptr::null();
         assert_eq!(set_interval(null, null, 2_000, 1, 0), S_OK);
         let mut first = 0;
@@ -406,5 +420,124 @@ mod tests {
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
+    }
+
+    /// [`wait`] as it was before the per-frame review of 2026-12-01: the
+    /// reference for what a wait answers.
+    extern "system" fn old_wait(
+        _: This,
+        kind: u32,
+        timeout_ms: u32,
+        _list: *const u8,
+        flags: u32,
+        token: *mut u64,
+    ) -> HRESULT {
+        let origin = kind == ORIGIN;
+        let (mut tick, mut wait) = next_tick(kind);
+        let limit = Duration::from_millis(u64::from(timeout_ms));
+        // A blocking wait for an event that has happened since the last wait
+        // for it ended (a frame took longer than a tick) ends at once, on the
+        // tick that passed: sleeping on to the next one cost 17 ms of every
+        // 730 ms frame (run 58: "2.0 frame waits sleeping 16.8 ms"). Polls (a
+        // time-out shorter than a tick) answer as before.
+        // `VICTORY_LATE_WAITS=1` sleeps to the next tick, as before.
+        static SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*SLEEP.get_or_init(|| std::env::var_os("VICTORY_LATE_WAITS").is_some_and(|v| v == "1"))
+            && limit >= wait
+            && tick > last(kind).load(Ordering::Relaxed) + 1
+        {
+            tick -= 1;
+            wait = Duration::ZERO;
+        }
+        let _called = crate::timeline::span("the title's frame wait");
+        let hr = if wait > limit {
+            std::thread::sleep(limit);
+            TIMEOUT
+        } else {
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+            last(kind).fetch_max(tick, Ordering::Relaxed);
+            S_OK
+        };
+        #[cfg(all(windows, feature = "diagnostics"))]
+        {
+            use crate::copystat::{C, add};
+            add(C::PaceWaits, 1);
+            add(C::PaceUs, wait.min(limit).as_micros() as u64);
+        }
+        // A frame begun on a time-out takes no tick: its flip still does.
+        if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+            // Tokens count frames (consecutive), not ticks.
+            let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+            pace::begun();
+            if !token.is_null() {
+                // SAFETY: checked non-null; the title passes its token.
+                unsafe { token.write(frame) };
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        tracing::debug!(
+            kind,
+            timeout_ms,
+            flags,
+            hr,
+            tick,
+            wait_us = wait.as_micros() as u64,
+            frame = current(),
+            "frame wait"
+        );
+        hr
+    }
+
+    /// A wait whose time-out comes first, a poll (none) or a wait of a few
+    /// milliseconds, answers as before the per-frame review of 2026-12-01,
+    /// when a poll slept for no time too: `TIMEOUT`, a token for the same
+    /// frame, the frames counted alike and every kind's last tick left as it
+    /// was.
+    #[test]
+    fn a_wait_that_times_out_answers_as_before() {
+        type Wait = extern "system" fn(This, u32, u32, *const u8, u32, *mut u64) -> HRESULT;
+        let _turn = turn();
+        let null = std::ptr::null();
+        // Ticks 71 minutes apart: each wait here times out.
+        assert_eq!(set_interval(null, null, u32::MAX, 1, 0), S_OK);
+        // What a wait answers: its result, the token it wrote (counted from
+        // the frames begun before it; none if it wrote none), the frames it
+        // began, and whether every kind's last tick is as it was.
+        let answer = |wait: Wait, kind: u32, timeout_ms: u32, flags: u32| {
+            let ticks = || LAST.each_ref().map(|t| t.load(Ordering::Relaxed));
+            let (frames, before) = (current(), ticks());
+            let mut token = u64::MAX;
+            let hr = wait(null, kind, timeout_ms, std::ptr::null(), flags, &mut token);
+            let token = (token != u64::MAX).then(|| token - frames);
+            (hr, token, current() - frames, ticks() == before)
+        };
+        let both = |kind: u32, timeout_ms: u32, flags: u32| {
+            let old = answer(old_wait, kind, timeout_ms, flags);
+            let new = answer(wait, kind, timeout_ms, flags);
+            assert_eq!(new, old, "kind {kind}, time-out {timeout_ms} ms, flags {flags:#x}");
+            new
+        };
+        // Fixed cases: a poll and a wait of 1 ms, for the origin without and
+        // with a token on time-out, and for the flip.
+        for timeout_ms in [0, 1] {
+            assert_eq!(both(ORIGIN, timeout_ms, 0), (TIMEOUT, None, 0, true));
+            assert_eq!(both(ORIGIN, timeout_ms, TOKEN_ON_TIMEOUT), (TIMEOUT, Some(1), 1, true));
+            assert_eq!(both(2, timeout_ms, TOKEN_ON_TIMEOUT), (TIMEOUT, None, 0, true));
+        }
+        // Seeded pseudo-random ones: kinds (3 and on count as the flip),
+        // polls and waits of 1 or 2 ms, flags.
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        for _ in 0..2000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let kind = (seed % 5) as u32;
+            let timeout_ms = if seed >> 8 & 3 == 0 { 1 + (seed >> 10 & 1) as u32 } else { 0 };
+            let token_on_timeout = if seed >> 12 & 7 == 0 { TOKEN_ON_TIMEOUT } else { 0 };
+            let (hr, ..) = both(kind, timeout_ms, token_on_timeout | (seed >> 16 & 1) as u32);
+            assert_eq!(hr, TIMEOUT);
+        }
     }
 }
