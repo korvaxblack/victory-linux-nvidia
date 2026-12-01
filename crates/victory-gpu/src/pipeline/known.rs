@@ -365,7 +365,9 @@ pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>>
         let workers: Vec<_> = (0..threads)
             .map(|t| {
                 s.spawn(move || {
-                    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
+                    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else {
+                        return Vec::new();
+                    };
                     let mut read = |hash: &[u8; 32]| {
                         let &(at, len) = places.get(hash)?;
                         let mut bytes = vec![0; len as usize];
@@ -376,8 +378,9 @@ pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>>
                     (t..entries.len())
                         .step_by(threads)
                         .map(|i| {
-                            let name = parse(&entries[i], &mut read)
-                                .and_then(|(shaders, g)| HostPipeline::name_of(&shaders, g.as_deref()));
+                            let name = parse(&entries[i], &mut read).and_then(|(shaders, g)| {
+                                HostPipeline::name_of(&shaders, g.as_deref())
+                            });
                             (i, name)
                         })
                         .collect()

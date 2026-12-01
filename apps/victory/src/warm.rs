@@ -32,7 +32,9 @@ fn folder() -> Result<PathBuf> {
 
 /// This program's path, lowercased: the driver keeps what it makes by it.
 fn program() -> String {
-    std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default()
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
 }
 
 /// Whether the pipelines made are marked done by what is in them (their
@@ -68,7 +70,13 @@ fn mark_fingerprint(base: &str, program: &str, card: &str) -> String {
 /// under a fingerprint that holds the translator) are under other
 /// fingerprints and count for nothing.
 fn done_names<'a>(text: &'a str, marks: &str) -> HashSet<&'a str> {
-    text.lines().filter_map(|line| line.split_once(' ').filter(|(of, _)| *of == marks).map(|(_, name)| name)).collect()
+    text.lines()
+        .filter_map(|line| {
+            line.split_once(' ')
+                .filter(|(of, _)| *of == marks)
+                .map(|(_, name)| name)
+        })
+        .collect()
 }
 
 /// The pipelines of `candidates` (numbers in the file) to make: those whose
@@ -97,7 +105,10 @@ fn to_make(
 /// The rounds `VICTORY_WARM_ROUNDS` (`asked`) asks for: [`ROUNDS`] unless it
 /// is a number, and at least 1 (`=1`: one pass, as before).
 fn rounds_asked(asked: Option<&str>) -> usize {
-    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(ROUNDS).max(1)
+    asked
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(ROUNDS)
+        .max(1)
 }
 
 /// Has `pass` make `todo`, then again those it left unanswered (`pass`
@@ -137,7 +148,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
-    let card = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
+    let card = victory_shader::emit::host::hardware_adapter()
+        .map(|(_, name, _)| name)
+        .unwrap_or_default();
     let by_name = by_name();
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
@@ -170,16 +183,28 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // Taken after the naming, which adds a static sampler it meets to the
     // cache's list as the processes would: they make the samplers in the
     // list's order.
-    let base = if by_name { known::made_for() } else { known::fingerprint() };
+    let base = if by_name {
+        known::made_for()
+    } else {
+        known::fingerprint()
+    };
     let marks = mark_fingerprint(&base, &program(), &card);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let done = done_names(&listed, &marks);
     let unnamed = names.iter().filter(|n| n.is_none()).count();
     let (mut all, reused, twins) = to_make(&candidates, &names, &done, again);
     all.truncate(limit.unwrap_or(usize::MAX));
-    let names: HashMap<usize, String> =
-        candidates.iter().copied().zip(names).filter_map(|(n, name)| Some((n, name?))).collect();
-    let by = if by_name { "by what is in them" } else { "by key (VICTORY_WARM_BY_NAME=0)" };
+    let names: HashMap<usize, String> = candidates
+        .iter()
+        .copied()
+        .zip(names)
+        .filter_map(|(n, name)| Some((n, name?)))
+        .collect();
+    let by = if by_name {
+        "by what is in them"
+    } else {
+        "by key (VICTORY_WARM_BY_NAME=0)"
+    };
     println!(
         "{} pipelines known, {} to warm, named in {:.1} s ({unnamed} have no host pipeline here); \
          {reused} made before {by} ({marks}, on {card}), {twins} the same as another, {} bad; {} to make, {jobs} processes",
@@ -224,7 +249,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 state.1 += usize::from(!there);
                                 let count = state.0.len();
                                 if count.is_multiple_of(1000) {
-                                    println!("{count} of {total}, {:.0} s", began.elapsed().as_secs_f64());
+                                    println!(
+                                        "{count} of {total}, {:.0} s",
+                                        began.elapsed().as_secs_f64()
+                                    );
                                 }
                                 drop(state);
                                 // One with no host pipeline was left out (a
@@ -430,7 +458,10 @@ mod tests {
     fn done_marks_are_read_by_name_under_their_fingerprint() {
         let (a, b) = (name('a').unwrap(), name('b').unwrap());
         let text = format!("1111111111111111 {a}\n2222222222222222 {b}\n\nfffffffffffffff {b}\n");
-        assert_eq!(done_names(&text, "1111111111111111"), HashSet::from([a.as_str()]));
+        assert_eq!(
+            done_names(&text, "1111111111111111"),
+            HashSet::from([a.as_str()])
+        );
         assert!(done_names(&text, "3333333333333333").is_empty());
     }
 
@@ -464,7 +495,9 @@ mod tests {
     fn a_change_of_the_translator_makes_only_the_pipelines_it_changed() {
         let (program, card) = ("c:\\victory\\victory.exe", "the card");
         let marks = mark_fingerprint("driver+samplers", program, card);
-        let by_key = |translator: &str| mark_fingerprint(&format!("{translator}+driver+samplers"), program, card);
+        let by_key = |translator: &str| {
+            mark_fingerprint(&format!("{translator}+driver+samplers"), program, card)
+        };
         // The title's pipelines 1 and 2: their keys stay; their names were
         // 'a' and 'b', and after the change are 'a' (its code as it was) and
         // 'c' (its code changed).
@@ -473,19 +506,26 @@ mod tests {
         let old = by_key("before");
         let listed = format!("{old} {key1}\n{old} {key2}\n{marks} {a}\n{marks} {b}\n");
         let done = done_names(&listed, &marks);
-        assert_eq!(done, HashSet::from([a.as_str(), b.as_str()]), "a mark by key was read");
-        let (all, reused, twins) = to_make(&[1, 2], &[name('a'), name('c')], &done, false);
+        assert_eq!(
+            done,
+            HashSet::from([a.as_str(), b.as_str()]),
+            "a mark by key was read"
+        );
+        let names = [name('a'), name('c')];
+        let (all, reused, twins) = to_make(&[1, 2], &names, &done, false);
         assert_eq!((all, reused, twins), (vec![2], 1, 0));
         // Only marks by key (the first warm by name): both are made.
         let listed = format!("{old} {key1}\n{old} {key2}\n");
         let done = done_names(&listed, &marks);
         assert!(done.is_empty());
-        assert_eq!(to_make(&[1, 2], &[name('a'), name('c')], &done, false).0, vec![1, 2]);
+        assert_eq!(to_make(&[1, 2], &names, &done, false).0, vec![1, 2]);
         // `VICTORY_WARM_BY_NAME=0`: the keys under the translator's
         // fingerprint, as before: both made after the change, neither without it.
         let keys = [Some(key1), Some(key2)];
-        assert_eq!(to_make(&[1, 2], &keys, &done_names(&listed, &by_key("after")), false).0, vec![1, 2]);
-        assert!(to_make(&[1, 2], &keys, &done_names(&listed, &old), false).0.is_empty());
+        let after = done_names(&listed, &by_key("after"));
+        let unchanged = done_names(&listed, &old);
+        assert_eq!(to_make(&[1, 2], &keys, &after, false).0, vec![1, 2]);
+        assert!(to_make(&[1, 2], &keys, &unchanged, false).0.is_empty());
     }
 
     /// The marks follow `base` (by name the driver and the samplers' order;
@@ -520,9 +560,13 @@ mod tests {
         assert_eq!((left, ran), (vec![], 3));
         assert_eq!(given, [vec![1, 2, 3, 4, 5], vec![3, 4, 5], vec![5]]);
         // No more rounds than asked; one round is one pass, as before.
-        let (left, ran) = in_rounds(vec![1, 2, 3, 4, 5], 2, |todo| todo.iter().copied().take(2).collect());
+        let (left, ran) = in_rounds(vec![1, 2, 3, 4, 5], 2, |todo| {
+            todo.iter().copied().take(2).collect()
+        });
         assert_eq!((left, ran), (vec![5], 2));
-        let (left, ran) = in_rounds(vec![1, 2, 3], 1, |todo| todo.iter().copied().take(1).collect());
+        let (left, ran) = in_rounds(vec![1, 2, 3], 1, |todo| {
+            todo.iter().copied().take(1).collect()
+        });
         assert_eq!((left, ran), (vec![2, 3], 1));
         // A round that answers none ends them.
         let mut passes = 0;
@@ -532,7 +576,10 @@ mod tests {
         });
         assert_eq!((left, ran, passes), (vec![2, 3], 2, 2));
         // Nothing to make: one pass over nothing.
-        assert_eq!(in_rounds(Vec::new(), ROUNDS, |_| HashSet::new()), (vec![], 1));
+        assert_eq!(
+            in_rounds(Vec::new(), ROUNDS, |_| HashSet::new()),
+            (vec![], 1)
+        );
     }
 
     /// `VICTORY_WARM_ROUNDS`: five rounds unless it is a number, one at least.

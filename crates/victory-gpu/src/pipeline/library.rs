@@ -672,7 +672,10 @@ pub(crate) fn pipeline(
         None => false,
     });
     if named {
-        return Err(windows::core::Error::new(windows::Win32::Foundation::E_ABORT, "named only"));
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_ABORT,
+            "named only",
+        ));
     }
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
