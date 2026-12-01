@@ -37,6 +37,12 @@ mod nan_exact;
 #[cfg(test)]
 pub(super) use nan_exact::TEST_NAN_EXACT;
 use nan_exact::nan_exact;
+/// Saturating float-to-integer conversions and the carry of the shift-adds, a child module so
+/// it shares the emitter's state.
+mod int_edges;
+#[cfg(test)]
+pub(super) use int_edges::{TEST_CVT_SATURATE, TEST_LSHL_ADD_SCC};
+use int_edges::{cvt_saturate, lshl_add_scc};
 
 type Why = &'static str;
 
@@ -8760,9 +8766,11 @@ impl<'a> Lower<'a> {
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
+                let n = u32::from(name.as_bytes()[6] - b'0');
+                let k = self.s.m.i32(n);
                 let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                let r = self.s.m.bin(c, Bin::Add, t, b);
+                (r, lshl_add_scc().then(|| self.lshl_add_carry(a, n, t, r)))
             }
             "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
                 // D = {S1 half, S0 half}: the low half is S0[15:0] (ll, lh) or
@@ -11447,13 +11455,24 @@ impl<'a> Lower<'a> {
                     a = self.unary(27, a);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
-                // hardware does (checked on the RX 6700 XT and WARP).
+                // hardware does (checked on the RX 6700 XT and WARP). With
+                // [`cvt_saturate`] the operand is also clamped here first: out
+                // of range, DXIL's conversion is undefined.
                 let op = if name == "v_cvt_u32_f32" {
                     Cast::FpToUi
                 } else {
                     Cast::FpToSi
                 };
-                let r = self.s.m.cast(c, op, a, self.s.t.i32);
+                let over = cvt_saturate().then(|| {
+                    let (clamped, over, top) = self.saturating_operand(a, name == "v_cvt_u32_f32");
+                    a = clamped;
+                    (over, top)
+                });
+                let mut r = self.s.m.cast(c, op, a, self.s.t.i32);
+                if let Some((over, top)) = over {
+                    let top = self.s.m.i32(top);
+                    r = self.s.m.select(c, over, top, r);
+                }
                 int(self, r)
             }
             "v_ldexp_f32" => {

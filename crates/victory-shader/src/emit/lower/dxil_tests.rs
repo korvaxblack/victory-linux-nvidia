@@ -239,3 +239,50 @@ fn a_group_of_one_dimension_takes_its_console_threads_from_the_flat_id() {
     assert_eq!(tiles.group_barriers, 3);
     assert_eq!(tiles.dxil, tiles_counted.dxil);
 }
+
+/// The compare predicates of `body` lowered by [`lower_valu`].
+fn valu_preds(body: &[u32]) -> Vec<u8> {
+    INSPECT_OFFSETS.set(Some(|m| PREDS.set(m.cmp_preds().collect())));
+    lower_valu(body).unwrap();
+    assert!(INSPECT_OFFSETS.get().is_none());
+    PREDS.take()
+}
+
+/// `v_cvt_u32_f32` and `v_cvt_i32_f32` clamp their operand into the range first, NaN to 0, and
+/// give the top past it (`VICTORY_CVT_SATURATE`, on; mandy 1341d658b): the NaN test by the
+/// bits and the compare with the top are there, and not with the switch off.
+#[test]
+fn float_to_integer_conversions_clamp_their_operand() {
+    use crate::emit::bitcode::pred;
+    // v_cvt_u32_f32 v0, v1; v_cvt_i32_f32 v0, v1
+    for cvt in [0x7E00_0F01, 0x7E00_1101] {
+        let preds = valu_preds(&[cvt]);
+        assert!(
+            preds.contains(&pred::OGT) && preds.contains(&pred::IUGT),
+            "{cvt:#x}: {preds:?}"
+        );
+        super::TEST_CVT_SATURATE.set(Some(false));
+        let preds = valu_preds(&[cvt]);
+        super::TEST_CVT_SATURATE.set(None);
+        assert!(!preds.contains(&pred::OGT), "{cvt:#x} as before: {preds:?}");
+    }
+}
+
+/// `s_lshl2_add_u32`'s SCC, read by `s_cselect_b32`, is the carry of the 64-bit sum (bits
+/// shifted out, or the add wrapping: `VICTORY_LSHL_ADD_SCC`, on; mandy 1341d658b), not whether
+/// the result is 0 as before.
+#[test]
+fn scalar_shift_adds_set_scc_to_their_carry() {
+    use crate::emit::bitcode::pred;
+    let body = [
+        0x9782_0100, // s_lshl2_add_u32 s2, s0, s1
+        0x8503_8081, // s_cselect_b32 s3, 1, 0
+        0x7E00_0203, // v_mov_b32 v0, s3
+    ];
+    let preds = valu_preds(&body);
+    assert!(preds.contains(&pred::IULT), "the add wrapping: {preds:?}");
+    super::TEST_LSHL_ADD_SCC.set(Some(false));
+    let before = valu_preds(&body);
+    super::TEST_LSHL_ADD_SCC.set(None);
+    assert!(!before.contains(&pred::IULT), "as before: {before:?}");
+}
