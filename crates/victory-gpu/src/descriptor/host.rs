@@ -4148,6 +4148,7 @@ impl HostHeap {
         if self.sampler {
             return None;
         }
+        let key = listed_key(words);
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
@@ -4164,8 +4165,8 @@ impl HostHeap {
             // this recording made it (another texture at its memory, or a
             // draw that writes the source: [`view_cast_serial`]): made
             // again in its place, or no more listed if it cannot be.
-            let stale_at = views.cast_serials.get(&words).and_then(|&was| {
-                let made = views.made.get(&words)?;
+            let stale_at = views.cast_serials.get(&key).and_then(|&was| {
+                let made = views.made.get(&key)?;
                 (view_cast_serial(&made.view) != Some(was)).then(|| (made.at, made.view.clone()))
             });
             if let Some((at, view)) = stale_at {
@@ -4174,21 +4175,21 @@ impl HostHeap {
                 let Some(kept) = kept else {
                     // (Its place stays its own: asked again, made again.)
                     null_for(&view, views.slot(at));
-                    if let Some(made) = views.made.get_mut(&words) {
+                    if let Some(made) = views.made.get_mut(&key) {
                         made.kept = None;
                         made.twin = false;
                         made.listed.ready = (0, 0, false);
                     }
-                    views.cast_serials.insert(words, u64::MAX);
+                    views.cast_serials.insert(key, u64::MAX);
                     return None;
                 };
-                if let Some(made) = views.made.get_mut(&words) {
+                if let Some(made) = views.made.get_mut(&key) {
                     made.kept = kept;
                     made.listed.ready = (0, 0, false);
                 }
                 match cast_serial {
-                    Some(serial) => views.cast_serials.insert(words, serial),
-                    None => views.cast_serials.remove(&words),
+                    Some(serial) => views.cast_serials.insert(key, serial),
+                    None => views.cast_serials.remove(&key),
                 };
             }
             let emit = |made: &ListView, views: &ListViews| -> Listed {
@@ -4205,7 +4206,7 @@ impl HostHeap {
                 self.keep_ref(index, made.kept.as_ref());
                 made.listed
             };
-            if let Some(made) = views.made.get(&words) {
+            if let Some(made) = views.made.get(&key) {
                 return Some(emit(made, views));
             }
             let view = super::view_at(words[1], words[2])?;
@@ -4221,7 +4222,7 @@ impl HostHeap {
             let stride_word = with_twin_bias(view_stride_word(&view), take_twin_bias());
             let kept = kept?;
             if let Some(serial) = cast_serial {
-                views.cast_serials.insert(words, serial);
+                views.cast_serials.insert(key, serial);
             }
             let listed = Listed {
                 kind: crate::draw::view_kind(&view),
@@ -4231,7 +4232,7 @@ impl HostHeap {
             };
             let entry = ListView { view, at, twin, stride_word, kept, listed };
             let result = emit(&entry, views);
-            views.made.insert(words, entry);
+            views.made.insert(key, entry);
             Some(result)
         })
     }
@@ -9000,14 +9001,22 @@ struct ListViews {
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// By [`listed_key`].
+    made: FastMap<u64, ListView>,
     /// Of those, R9G9B9E5 views read in place: the serial of the host copy
     /// each was made on ([`view_cast_serial`]).
-    cast_serials: std::collections::HashMap<
-        [u32; 3],
-        u64,
-        std::hash::BuildHasherDefault<crate::host::AddressHash>,
-    >,
+    cast_serials: FastMap<u64, u64>,
+}
+
+/// The key in [`ListViews`] of the record `words`: its view's number and
+/// generation. Every record a list's tables hold is a view's
+/// (`crate::descriptor::record_at`), so its first word is the same tag
+/// for all; keyed by all three words, each key was thirteen steps of
+/// [`crate::host::AddressHash`], a byte at a time, where these two are
+/// one (per-frame review 2026-12-01).
+fn listed_key(words: [u32; 3]) -> u64 {
+    debug_assert_eq!(words[0], VIEW_TAG);
+    u64::from(words[1]) | u64::from(words[2]) << 32
 }
 
 impl ListViews {
@@ -9053,7 +9062,7 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
+        views.made.get(&listed_key(words)).map(|m| m.view.clone())
     })
 }
 
@@ -9061,7 +9070,7 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
         if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&words)
+            && let Some(made) = views.made.get_mut(&listed_key(words))
         {
             made.listed = listed;
         }
@@ -9072,6 +9081,97 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+#[cfg(test)]
+mod listed_key_tests {
+    use super::*;
+
+    /// The maps of [`ListViews`] before the per-frame review of 2026-12-01:
+    /// keyed by the record's three words.
+    type OldMap<V> = std::collections::HashMap<
+        [u32; 3],
+        V,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >;
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[test]
+    fn records_that_differ_have_keys_that_differ() {
+        let edges = [0, 1, 2, 0x7fff_ffff, 0x8000_0000, u32::MAX - 1, u32::MAX];
+        let mut keys = std::collections::HashSet::new();
+        for i in edges {
+            for generation in edges {
+                assert_eq!(listed_key([VIEW_TAG, i, generation]) as u32, i);
+                assert_eq!(
+                    (listed_key([VIEW_TAG, i, generation]) >> 32) as u32,
+                    generation
+                );
+                assert!(keys.insert(listed_key([VIEW_TAG, i, generation])));
+            }
+        }
+    }
+
+    /// The same seeded operations on a map keyed as before (the record's
+    /// words) and on one keyed by [`listed_key`]: every result, and the
+    /// length, the same after every step, and the same records held at
+    /// the end of each round.
+    #[test]
+    fn keyed_by_view_and_generation_as_by_the_words() {
+        let mut seed = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..4 {
+            let mut old: OldMap<u64> = Default::default();
+            let mut new: FastMap<u64, u64> = Default::default();
+            for step in 0..5000u32 {
+                let r = xorshift(&mut seed);
+                // A few views and generations, met again and again, and
+                // at times the ends of the range.
+                let i = match r % 8 {
+                    0 => u32::MAX - (r >> 8) as u32 % 3,
+                    1 => 0,
+                    _ => (r >> 8) as u32 % 64,
+                };
+                let generation = match (r >> 20) % 8 {
+                    0 => u32::MAX,
+                    1 => 0,
+                    _ => (r >> 24) as u32 % 4,
+                };
+                let words = [VIEW_TAG, i, generation];
+                let key = listed_key(words);
+                let value = r >> 32;
+                match (r >> 40) % 8 {
+                    0 | 1 => assert_eq!(old.get(&words), new.get(&key)),
+                    2 | 3 => assert_eq!(old.insert(words, value), new.insert(key, value)),
+                    4 => assert_eq!(old.remove(&words), new.remove(&key)),
+                    5 => {
+                        let (a, b) = (old.get_mut(&words), new.get_mut(&key));
+                        assert_eq!(a.as_deref(), b.as_deref());
+                        if let (Some(a), Some(b)) = (a, b) {
+                            *a = a.wrapping_add(value);
+                            *b = b.wrapping_add(value);
+                        }
+                    }
+                    6 if step % 1500 == 1499 => {
+                        old.clear();
+                        new.clear();
+                    }
+                    _ => assert_eq!(old.contains_key(&words), new.contains_key(&key)),
+                }
+                assert_eq!(old.len(), new.len());
+            }
+            for (words, value) in &old {
+                assert_eq!(new.get(&listed_key(*words)), Some(value));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
