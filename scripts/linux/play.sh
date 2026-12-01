@@ -50,9 +50,10 @@
 #   VICTORY_WINDOWS_BAR_MB: 6144 by default on Linux (section 4): the title memory draws
 #                 read kept in card memory the processor writes through a resizable
 #                 BAR; 0 keeps it in the PC's memory, as before.
-#   VICTORY_ALIAS_TARGETS: 0 by default on Linux (section 4): short-lived render
-#                 targets and UAV textures each in memory of their own, not on pages
-#                 they share; 1 shares them, as before.
+#   VICTORY_ALIAS_TARGETS: unset, the layer decides by the card it chose (section 4):
+#                 on a card with more than 20 GB of its own, short-lived render targets
+#                 and UAV textures each in memory of their own; on a smaller card, on
+#                 pages they share. 0 or 1 chooses either way.
 #
 # Nothing here is title-specific: no paths, names or bytes of a game.
 set -euo pipefail
@@ -157,14 +158,35 @@ default __GL_SHADER_DISK_CACHE_SKIP_CLEANUP "1"
 #      first: without a resizable BAR, or where vkd3d-proton does not offer that memory,
 #      the log says "card memory the CPU maps supported=false" and windows stay in the
 #      PC's memory. Windows go there only while a fifth of the card's budget is free.
-#    - Short-lived render targets and UAV textures each in memory of their own
-#      (VICTORY_ALIAS_TARGETS=0), not on 64 KiB pages they share as on the console: the
-#      first run in any session without the coloured strips and the glitter on the boat
-#      (session E, with the paired reflection programs), fps within the noise, about
-#      3 GB more of the card's memory. Shared, a target made over pages another used
-#      reads that one's bytes until it is written; on NVIDIA's compressed targets that
-#      can be garbage. (Kemerd's fork made the sharing opt-in for the same reason: no
-#      discard when the pages change hands.)
+#    - Short-lived render targets and UAV textures each in memory of their own on a card
+#      with more than 20 GB of its own (VICTORY_ALIAS_TARGETS unset: the layer decides by
+#      the card it chose, alias_rt.rs; 0 or 1 to choose), not on 64 KiB pages they share
+#      as on the console: the first run in any session without the coloured strips and
+#      the glitter on the boat (session E; session G's alias1 brought them all back), fps
+#      within the noise, about 3 GB more of the card's memory. Shared, a target made over
+#      pages another used reads that one's bytes until it is written; on NVIDIA's
+#      compressed targets that can be garbage. (Kemerd's fork made the sharing opt-in for
+#      the same reason: no discard when the pages change hands.) On an RTX 5060 Ti of
+#      16 GB the 3 GB put world entry over the texture budget: ~90 s frozen, against no
+#      freeze with the pages shared (confirmations/025), hence the line at 20 GB.
+#    - Session G, 2026-12-01 (build e69682c, RTX 5090 PC; notes/PLAYTEST-2026-11-30-5090.md):
+#      - The lighting images the title reads as R9G9B9E5 straight from the R32 texture the
+#        card wrote, through a castable view, with no copy (VICTORY_ALIAS_CAST=1): +16.1 %
+#        fps, p95 -24.5 %, the sky and room light as before; 816.5 views a frame read in
+#        place, 1 copied. The copies were 7 ms of the card's frame; with them gone the
+#        processor is the limit. Where the device lacks relaxed format casting or enhanced
+#        barriers, the copy stays (the report's "alias cast offered" line says which).
+#      - Those copies that stay made texture to texture in one copy (VICTORY_ALIAS_DIRECT=1):
+#        +15.5 % fps on its own.
+#      - The two reflection programs in the paired form (VICTORY_PAIRED_FOR): +6.5 % fps,
+#        p95 -5.1 %, no glowing eyes, no mosaic on faces, no glitter on glass. The list keys
+#        the two programs it names alone: they are translated at their first use, no preload.
+#      - mimalloc as the layer's heap (VICTORY_HEAP=mi): +4.9 % fps, over 50 ms -20 %; a
+#        build without mimalloc says so and keeps the system's heap. It won within what
+#        two bases differ by; session H's heapsys run checks it.
+#      (Every title buffer on the card, VICTORY_CARD_ALL=1, gave +1.1 %, within the noise,
+#      and its lower RAM peak was too: RAM peaks of two identical bases differed by 8.4 GB
+#      in session E. It is left off, so as not to spend card memory a 16 GB card lacks.)
 #    VICTORY_WINE_MAP maps each block of title pages it shows, 50,000 and more in the
 #    world: where the kernel's limit on a process's mappings is lower than 262,144
 #    (some distributions keep 65,530), the three stay off and the run says how to
@@ -173,7 +195,10 @@ default WINEFSYNC "1"
 default WINEESYNC "1"
 default WINENTSYNC "1"
 default VICTORY_WINDOWS_BAR_MB "6144"
-default VICTORY_ALIAS_TARGETS "0"
+default VICTORY_ALIAS_CAST "1"
+default VICTORY_ALIAS_DIRECT "1"
+default VICTORY_PAIRED_FOR "71883e40620a567a,34992f2b65a789a5"
+default VICTORY_HEAP "mi"
 MAX_MAPS="$(cat "${MAX_MAP_COUNT_FILE:-/proc/sys/vm/max_map_count}" 2>/dev/null || true)"
 case "$MAX_MAPS" in ''|*[!0-9]*) MAX_MAPS=0 ;; esac
 NOTE=""
