@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
-use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
+use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, Ty, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
@@ -478,6 +478,10 @@ struct Lower<'a> {
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
+    /// Handles of raw twins ([`Lower::twin_handle`]) and the bytes each twin begins before its
+    /// view ([`super::shader::VIEW_BIAS_MASK`]), added to every offset through it
+    /// ([`Lower::buffer_op`]). Empty unless [`super::shader::twin_bias_on`].
+    twin_bias: HashMap<V, V>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -2803,6 +2807,7 @@ impl<'a> Lower<'a> {
             heap_indices: HashMap::new(),
             pending_marks: Vec::new(),
             strides: HashMap::new(),
+            twin_bias: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -3027,7 +3032,7 @@ impl<'a> Lower<'a> {
                 Some(h) => {
                     let c = l.cur;
                     let (u, mask, al) = (l.s.m.undef(l.s.t.i32), l.s.m.i8(1), l.s.m.i32(4));
-                    let r = l.s.op(
+                    let r = l.buffer_op(
                         c,
                         "rawBufferLoad.f32",
                         Attr::ReadOnly,
@@ -4693,7 +4698,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let (iu, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let mask = self.s.m.i8((1u8 << n) - 1);
-        let r = self.s.op(
+        let r = self.buffer_op(
             c,
             "rawBufferLoad.f32",
             Attr::ReadOnly,
@@ -4933,7 +4938,7 @@ impl<'a> Lower<'a> {
             let (h, byte) = self.memory(lo, hi, guard, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
+            let r = self.buffer_op(
                 c,
                 "rawBufferLoad.f32",
                 Attr::ReadOnly,
@@ -4959,8 +4964,14 @@ impl<'a> Lower<'a> {
             args.push(self.s.m.i8((1u8 << n) - 1));
             args.push(align);
             let at = self.begin_guarded(guard);
-            self.s
-                .op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+            self.buffer_op(
+                self.cur,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &args,
+            );
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -5004,7 +5015,7 @@ impl<'a> Lower<'a> {
         let was = match simple {
             Some((code, x)) => {
                 let code = self.s.m.i32(code);
-                self.s.op(
+                self.buffer_op(
                     self.cur,
                     "atomicBinOp.i32",
                     Attr::NoUnwind,
@@ -5021,7 +5032,7 @@ impl<'a> Lower<'a> {
                 // the limit only keeps a broken card from hanging.
                 let head = self.cur;
                 let mask = self.s.m.i8(1);
-                let first = self.s.op(
+                let first = self.buffer_op(
                     head,
                     "rawBufferLoad.f32",
                     Attr::ReadOnly,
@@ -5044,7 +5055,7 @@ impl<'a> Lower<'a> {
                     .s
                     .op(pass, "binary.f32", Attr::ReadNone, f32t, pick, &[fseen, fv]);
                 let wanted = self.as_int(wanted);
-                let found = self.s.op(
+                let found = self.buffer_op(
                     pass,
                     "atomicCompareExchange.i32",
                     Attr::NoUnwind,
@@ -5117,7 +5128,7 @@ impl<'a> Lower<'a> {
             let (h, byte) = self.memory(lo, hi, None, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
+            let r = self.buffer_op(
                 c,
                 "rawBufferLoad.f32",
                 Attr::ReadOnly,
@@ -8925,7 +8936,7 @@ impl<'a> Lower<'a> {
             let off = self.s.m.i32(4 * first);
             let a = self.s.m.bin(c, Bin::Add, addr, off);
             let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
+            let r = self.buffer_op(
                 c,
                 "rawBufferLoad.f32",
                 Attr::ReadOnly,
@@ -9044,7 +9055,7 @@ impl<'a> Lower<'a> {
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
                 let mask = self.s.m.i8(1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
+                let r = self.buffer_op(
                     b,
                     "rawBufferLoad.f32",
                     Attr::ReadOnly,
@@ -9103,7 +9114,7 @@ impl<'a> Lower<'a> {
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let mask = self.s.m.i8(1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
+                let r = self.buffer_op(
                     c,
                     "rawBufferLoad.f32",
                     Attr::ReadOnly,
@@ -9123,9 +9134,12 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        // (through a raw twin with a bias, a computed address: `cbuffer_dword`)
         let constant = match addr {
             V::Const(_)
-                if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
+                if matches!(soffset, Operand::Scalar { code: NULL, .. })
+                    && extra.is_none()
+                    && !self.twin_bias.contains_key(&h) =>
             {
                 Some(*offset as u32)
             }
@@ -9430,6 +9444,17 @@ impl<'a> Lower<'a> {
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
                 let n = field(self, 0);
+                // A raw twin counts the bytes it shows before the view too.
+                let n = match self.twin_bias.get(&h).copied() {
+                    Some(bias) => {
+                        let i32t = self.s.t.i32;
+                        let n = self
+                            .s
+                            .op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, bias]); // UMax
+                        self.s.m.bin(c, Bin::Sub, n, bias)
+                    }
+                    None => n,
+                };
                 let stride = used.map_or(0, |u| u.stride);
                 let counted = inst
                     .write(Reg::S(code + first + 2))
@@ -9596,6 +9621,8 @@ impl<'a> Lower<'a> {
 
     /// The dword at a computed byte address of a constant buffer.
     fn cbuffer_dword(&mut self, h: V, a: V) -> V {
+        // (through a raw twin, its bias: a multiple of 4, so still a dword of a row)
+        let a = self.biased(h, a);
         let c = self.cur;
         let four = self.s.m.i32(4);
         let ri = self.s.m.bin(c, Bin::LShr, a, four);
@@ -9673,7 +9700,7 @@ impl<'a> Lower<'a> {
         let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let load = |l: &mut Self, at: V, n: u32| -> Vec<V> {
             let mask = l.s.m.i8((1u8 << n) - 1);
-            let r = l.s.op(
+            let r = l.buffer_op(
                 c,
                 "rawBufferLoad.f32",
                 Attr::ReadOnly,
@@ -10133,11 +10160,10 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self.heap_handle_noted(index, sampler, per_lane, props, bounded);
+                let h = self.twin_handle(src, index, sampler, per_lane, props);
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -10184,8 +10210,7 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.heap_handle_noted(index, sampler, false, props, bounded))
+                Ok(self.twin_handle(src, phi, sampler, false, props))
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -10203,16 +10228,14 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.heap_handle_noted(index, sampler, false, props, bounded))
+                Ok(self.twin_handle(src, index, sampler, false, props))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.heap_handle_noted(index, sampler, true, props, bounded))
+                Ok(self.twin_handle(src, index, sampler, true, props))
             }
         }
     }
@@ -10223,13 +10246,20 @@ impl<'a> Lower<'a> {
     /// twin of that slot ([`super::shader::raw_views`]), whose reads end where
     /// the view does. Everything else (textures, typed buffers, tables'
     /// constant buffers) stays in place. And whether it is a twin's (inside
-    /// the host's heap).
+    /// the host's heap), and with [`super::shader::twin_bias_on`] the bytes
+    /// the twin begins before the view ([`Lower::twin_bias_of`]).
     ///
     /// Tables too: a view that does not begin on 16 bytes cannot be raw, and
     /// a pixel program of the main pass (3711fdad456538a1, stopped at in the
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
-    fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
+    fn raw_twin(
+        &mut self,
+        src: &Source,
+        index: V,
+        sampler: bool,
+        props: (u32, u32),
+    ) -> (V, bool, Option<V>) {
         // Raw and constant buffers (DXIL resource kinds 11 and 13).
         const RAW: u32 = 11;
         const CONSTANT: u32 = 13;
@@ -10246,7 +10276,7 @@ impl<'a> Lower<'a> {
                 })
         };
         if first == 0 || sampler || !matches!(props.0 & 0xFF, RAW | CONSTANT) || !src.leaves().iter().all(picked) {
-            return (index, false);
+            return (index, false, None);
         }
         let c = self.cur;
         let (last, first) = (self.s.m.i32(first - 1), self.s.m.i32(first));
@@ -10254,7 +10284,125 @@ impl<'a> Lower<'a> {
         // (As `dx.op.binary` UMin, see `heap_handle`.)
         let index = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
         self.s.m.tag(index, Tag::Clamp);
-        (self.s.m.bin(c, Bin::Or, index, first), true)
+        let bias = super::shader::twin_bias_on().then(|| self.twin_bias_of(index));
+        (self.s.m.bin(c, Bin::Or, index, first), true, bias)
+    }
+
+    /// The bytes the raw twin of title slot `slot` (inside the heap already) begins before the
+    /// slot's view: bits 24..27 of the host's word for the slot
+    /// ([`super::shader::VIEW_BIAS_MASK`]), read in the current block at the index the twin is
+    /// picked at, whatever chose that index. Read from [`super::shader::SLOT_TABLE_STRIDES`],
+    /// the table of [`super::shader::SLOT_STRIDES`] without the host's sweep of the whole heap.
+    /// (ProjectLeonida/mandy 1bb188cf5.)
+    fn twin_bias_of(&mut self, slot: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let slot = if super::shader::raw_views() > super::shader::SLOT_STRIDES_COUNT {
+            let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+            let v = self
+                .s
+                .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+            self.s.m.tag(v, Tag::Clamp);
+            v
+        } else {
+            slot
+        };
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        let h = self.s.root_srv_handle(super::shader::SLOT_TABLE_STRIDES);
+        let (iu, mask, align) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
+        let res = self.s.t.res_ret;
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, r, 0);
+        let word = self.as_int(f);
+        let shift = self.s.m.i32(super::shader::VIEW_BIAS_SHIFT);
+        let bits = self.s.m.bin(c, Bin::LShr, word, shift);
+        let fifteen = self
+            .s
+            .m
+            .i32(super::shader::VIEW_BIAS_MASK >> super::shader::VIEW_BIAS_SHIFT);
+        self.s.m.bin(c, Bin::And, bits, fifteen)
+    }
+
+    /// The heap handle of descriptor `src` at title heap index `index`: its raw twin's where
+    /// [`Lower::raw_twin`] says, noted with the twin's bias for [`Lower::buffer_op`].
+    fn twin_handle(
+        &mut self,
+        src: &Source,
+        index: V,
+        sampler: bool,
+        per_lane: bool,
+        props: (u32, u32),
+    ) -> V {
+        let (index, bounded, bias) = self.raw_twin(src, index, sampler, props);
+        let h = self.heap_handle_noted(index, sampler, per_lane, props, bounded);
+        if let Some(bias) = bias {
+            self.twin_bias.insert(h, bias);
+        }
+        h
+    }
+
+    /// `offset` plus `bias` in `block`, keeping offsets of 32-bit sentinels and negative ones
+    /// (`u32::MAX * stride + field`, `x - 4` at `x = 0`) out of bounds instead of wrapping
+    /// modulo 2^32 into the bytes before the view (a four-dword access included).
+    /// (ProjectLeonida/mandy de66085aa.)
+    fn add_bias(&mut self, block: usize, offset: V, bias: V) -> V {
+        let sum = self.s.m.bin(block, Bin::Add, offset, bias);
+        let ceiling = self.s.m.i32(0xFFFF_FFD0);
+        let outside = self.s.m.i32(0xFFFF_FFE0);
+        let wraps = self.s.m.cmp(block, pred::IUGT, offset, ceiling);
+        self.s.m.select(block, wraps, outside, sum)
+    }
+
+    /// `offset` plus the bias of the raw twin `h` is, if it is one ([`Lower::twin_handle`]),
+    /// in the current block.
+    fn biased(&mut self, h: V, offset: V) -> V {
+        match self.twin_bias.get(&h).copied() {
+            Some(bias) => self.add_bias(self.cur, offset, bias),
+            None => offset,
+        }
+    }
+
+    /// `dx.op` call `name` ([`super::shader::Shader::op`]) of a raw buffer access: through a
+    /// raw twin with a bias ([`Lower::twin_handle`]), its byte offset moved by the bias first.
+    /// Every raw load and store and every buffer atomic goes through here: a twin read
+    /// without its bias would read bytes from before the view. (ProjectLeonida/mandy
+    /// 1bb188cf5.)
+    fn buffer_op(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+    ) -> V {
+        // The byte offset: rawBufferLoad (139) [h, offset, ..], rawBufferStore (140)
+        // [h, offset, ..], atomicCompareExchange (79) [h, c0, c1, c2, ..], atomicBinOp (78)
+        // [h, op, c0, ..].
+        let at = match opcode {
+            139 | 140 | 79 => 1,
+            78 => 2,
+            _ => return self.s.op(block, name, attr, ret, opcode, args),
+        };
+        match (
+            args.first().and_then(|h| self.twin_bias.get(h)).copied(),
+            args.get(at),
+        ) {
+            (Some(bias), Some(&offset)) => {
+                let mut moved = args.to_vec();
+                moved[at] = self.add_bias(block, offset, bias);
+                self.s.op(block, name, attr, ret, opcode, &moved)
+            }
+            _ => self.s.op(block, name, attr, ret, opcode, args),
+        }
     }
 
     /// The heap index a descriptor phi picks. Each predecessor computes its
@@ -10430,7 +10578,11 @@ impl<'a> Lower<'a> {
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
         let word = self.slot_word(src, false)?;
         Ok(word.map(|word| {
-            let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+            // (with `twin_bias_on`, bits 24..27 are a raw twin's bias)
+            let bits = self.s.m.i32(match super::shader::twin_bias_on() {
+                true => super::shader::VIEW_STRIDE_BITS & !super::shader::VIEW_BIAS_MASK,
+                false => super::shader::VIEW_STRIDE_BITS,
+            });
             self.s.m.bin(self.cur, Bin::And, word, bits)
         }))
     }
@@ -13978,9 +14130,7 @@ impl<'a> Lower<'a> {
                 )
             };
             let at = self.begin_guarded(guard);
-            let r = self
-                .s
-                .op(self.cur, intrinsic, Attr::NoUnwind, ty, opcode, &args);
+            let r = self.buffer_op(self.cur, intrinsic, Attr::NoUnwind, ty, opcode, &args);
             if cache.glc {
                 let old = self.end_guarded(at, &[(r, original)])[0];
                 if wide {
@@ -14968,7 +15118,7 @@ impl<'a> Lower<'a> {
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
                 let dword = |l: &mut Self, at: V| {
-                    let r = l.s.op(
+                    let r = l.buffer_op(
                         c,
                         "rawBufferLoad.f32",
                         Attr::ReadOnly,
@@ -14993,6 +15143,15 @@ impl<'a> Lower<'a> {
             let shift = self.s.m.bin(c, Bin::Shl, within, k3);
             let four = self.s.m.i32(4);
             let next = self.s.m.bin(c, Bin::Add, aligned, four);
+            // (with `twin_bias_on`: the dword after the last one is past the end, not 0, which
+            // through a twin with a bias is before the view: ProjectLeonida/mandy de66085aa)
+            let next = if super::shader::twin_bias_on() {
+                let at_end = self.s.m.i32(0xFFFF_FFFC);
+                let wraps = self.s.m.cmp(c, pred::EQ, aligned, at_end);
+                self.s.m.select(c, wraps, at_end, next)
+            } else {
+                next
+            };
             let ones = self.s.m.i32(if bits == 8 { 0xff } else { 0xffff });
             let k8 = self.s.m.i32(8);
             let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
@@ -15009,15 +15168,13 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(guard);
             for (op, x) in [(and, keep), (or, set)] {
                 let args = [h, op, aligned, iu, iu, x];
-                self.s
-                    .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+                self.buffer_op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
             }
             if bits == 16 {
                 let second = self.begin_guarded(Some(straddles));
                 for (op, x) in [(and, keep_next), (or, set_next)] {
                     let args = [h, op, next, iu, iu, x];
-                    self.s
-                        .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+                    self.buffer_op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
                 }
                 self.end_guarded(second, &[]);
             }
@@ -15058,7 +15215,7 @@ impl<'a> Lower<'a> {
                 let mut args = vec![h];
                 args.extend(coords);
                 args.extend([vals[1], vals[0]]);
-                self.s.op(
+                self.buffer_op(
                     self.cur,
                     "atomicCompareExchange.i32",
                     Attr::NoUnwind,
@@ -15070,8 +15227,7 @@ impl<'a> Lower<'a> {
                 let mut args = vec![h, self.s.m.i32(op)];
                 args.extend(coords);
                 args.push(vals[0]);
-                self.s
-                    .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
+                self.buffer_op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
             };
             let r = self.end_guarded(at, &[(r, old)])[0];
             if returns {
@@ -15162,7 +15318,7 @@ impl<'a> Lower<'a> {
             }
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
-            self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
+            self.buffer_op(self.cur, name, Attr::NoUnwind, void, op, &args);
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -15208,7 +15364,7 @@ impl<'a> Lower<'a> {
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     let byte = self.s.m.bin(c, Bin::Add, index, off);
                     let h = self.handle(site, src, false, (11 | u, 0))?;
-                    self.s.op(
+                    self.buffer_op(
                         c,
                         "rawBufferLoad.f32",
                         Attr::ReadOnly,
@@ -15223,7 +15379,7 @@ impl<'a> Lower<'a> {
                         return Err("a structured buffer of unknown stride");
                     }
                     let h = self.handle(site, src, false, (12 | u, stride))?;
-                    self.s.op(
+                    self.buffer_op(
                         c,
                         "rawBufferLoad.f32",
                         Attr::ReadOnly,
@@ -15234,7 +15390,7 @@ impl<'a> Lower<'a> {
                 }
                 None => {
                     let h = self.handle(site, src, false, (11 | u, 0))?;
-                    self.s.op(
+                    self.buffer_op(
                         c,
                         "rawBufferLoad.f32",
                         Attr::ReadOnly,
@@ -16641,6 +16797,74 @@ mod tests {
         )
         .unwrap();
         assert!(INSPECT_OFFSETS.get().is_none());
+    }
+
+    thread_local! {
+        /// The byte offsets of the raw loads of the last lowering, where they are constants.
+        static RAW_LOADS: std::cell::RefCell<Vec<Option<u32>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A table's raw buffer read (dword 1) and its raw UAV written through their raw twins
+    /// (twins from heap slot 4), with `VICTORY_TWIN_BIAS` off or on: the root SRVs it asks for,
+    /// and the constant offsets of its raw loads.
+    fn twin_reads(bias: bool) -> (Vec<u8>, Vec<Option<u32>>) {
+        let words = [
+            0xBE82_0300, // s_mov_b32 s2, s0
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xF408_0501,
+            0xFA00_0040, // s_load_dwordx4 s[20:23], s[2:3], 64: the UAV
+            0xF408_0201,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[2:3], 0: the SRV
+            0xE030_0004,
+            0x8002_0500, // buffer_load_dword v5, off, s[8:11], 0 offset:4
+            0xE070_0000,
+            0x8005_0500, // buffer_store_dword v5, off, s[20:23], 0
+            S_ENDPGM,
+        ];
+        let range = |kind, table_offset_dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        INSPECT_OFFSETS.set(Some(|m| {
+            let loads = m
+                .call_args("dx.op.rawBufferLoad.f32")
+                .map(|args| m.address_value(args[2], &[]))
+                .collect();
+            RAW_LOADS.set(loads);
+        }));
+        super::super::shader::RAW_VIEWS_HERE.set(Some(4));
+        super::super::shader::TEST_TWIN_BIAS.set(Some(bias));
+        let lowered = lower_with(
+            &words,
+            vec![root(RootType::Table, 0, 0)],
+            vec![range(ResourceType::Srv, 0), range(ResourceType::Uav, 16)],
+        );
+        super::super::shader::TEST_TWIN_BIAS.set(None);
+        super::super::shader::RAW_VIEWS_HERE.set(None);
+        let lowered = lowered.expect("lowers");
+        assert!(INSPECT_OFFSETS.get().is_none());
+        (lowered.root_srvs, RAW_LOADS.take())
+    }
+
+    /// `VICTORY_TWIN_BIAS=1` (ProjectLeonida/mandy 1bb188cf5): a program reads the bias of each
+    /// raw twin from the table of strides (`SLOT_TABLE_STRIDES`) and moves its offsets through
+    /// the twin by it; off (the default), it reads its twins at the offsets it gives, as before.
+    #[test]
+    fn raw_twins_add_their_bias_only_with_the_switch() {
+        let (srvs, loads) = twin_reads(false);
+        assert!(srvs.is_empty(), "{srvs:?}");
+        assert_eq!(loads, [Some(4)]);
+        let (srvs, loads) = twin_reads(true);
+        assert_eq!(srvs, [super::super::shader::SLOT_TABLE_STRIDES]);
+        // (the SRV's bias and the UAV's, then the load at 4 plus its bias)
+        assert_eq!(loads.len(), 3, "{loads:?}");
+        assert!(!loads.contains(&Some(4)), "{loads:?}");
     }
 
     #[test]
