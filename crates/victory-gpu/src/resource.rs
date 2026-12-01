@@ -3015,7 +3015,9 @@ pub(crate) fn let_go_idle() {
         }
     }
     // Every 5 s, also reclaim placed render targets / UAVs whose title memory
-    // has been unmapped and which have been idle and unreferenced for 30 s.
+    // has been unmapped (their first page, a quick filter; all of their
+    // range before one goes, `take_unmapped_host`) and which have been idle
+    // and unreferenced for 30 s.
     static NEXT_DEAD_RT_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now_ms = crate::host::now_ms();
     let next_rt = NEXT_DEAD_RT_SWEEP.load(Relaxed);
@@ -3036,6 +3038,13 @@ pub(crate) fn let_go_idle() {
             {
                 continue;
             }
+            // Views the runtime maps lazily are made real first, as
+            // `committed` does for the first page: the proof below asks
+            // Windows (`crate::texture::wholly_unmapped`).
+            if crate::watch::soft().is_none() {
+                let span = footprint(&r.desc).map_or(1, |f| f.size as usize);
+                crate::watch::materialize(r.data() as usize, span);
+            }
             let gone = {
                 let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
                 let idle = made.as_ref().is_some_and(|(host, _)| {
@@ -3043,12 +3052,13 @@ pub(crate) fn let_go_idle() {
                         && std::sync::Arc::strong_count(host) == 1
                         && crate::host::references(&host.texture) == 1
                 });
-                if idle {
-                    r.host.used.store(0, Relaxed);
-                    r.host.twin_tried.store(false, Relaxed);
-                    made.take()
-                } else {
-                    None
+                match idle.then(|| r.take_unmapped_host(&mut made)).flatten() {
+                    Some(copy) => {
+                        r.host.used.store(0, Relaxed);
+                        r.host.twin_tried.store(false, Relaxed);
+                        Some(copy)
+                    }
+                    None => None,
                 }
             };
             if let Some((host, twin)) = gone {
@@ -4011,7 +4021,52 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
 }
 
+/// Takes `slot` when `[at, at + len)` is proven wholly unmapped
+/// (`crate::texture::wholly_unmapped`); `None`, `slot` left as it was, when
+/// it is not, when the range is bad or when the runtime is changing a
+/// mapping (the guard is only tried, never waited for: the caller holds the
+/// table of textures and the texture's own lock). The guard is held while
+/// the copy leaves `slot`. Broadside-RT 61df6b30 / 01a8414a: a render target
+/// whose first page was unmapped went with its host copy, the only place
+/// its contents are, while the rest of its memory was still mapped.
+#[cfg(windows)]
+fn take_if_unmapped<T>(at: usize, len: usize, slot: &mut Option<T>) -> Option<T> {
+    if at == 0 || len == 0 || at.checked_add(len).is_none() {
+        return None;
+    }
+    let reading = crate::watch::title_memory_reading_now()?;
+    take_if_unmapped_under(at, len, &reading, slot)
+}
+
+/// [`take_if_unmapped`] under a guard the caller holds.
+#[cfg(windows)]
+fn take_if_unmapped_under<T>(
+    at: usize,
+    len: usize,
+    reading: &crate::watch::Reading,
+    slot: &mut Option<T>,
+) -> Option<T> {
+    if !crate::texture::wholly_unmapped(at, len, reading) {
+        return None;
+    }
+    slot.take()
+}
+
 impl Resource {
+    /// The host copy out of `made` (the texture's own lock, held by the
+    /// caller) if all of the texture's range is unmapped
+    /// ([`take_if_unmapped`]); `None`, the copy left, when its size is not
+    /// known, it is not placed at an address, or the runtime is changing a
+    /// mapping.
+    #[cfg(windows)]
+    fn take_unmapped_host(&self, made: &mut Option<Made>) -> Option<Made> {
+        let Backing::Address(address) = self.backing else {
+            return None;
+        };
+        let size = usize::try_from(footprint(&self.desc)?.size).ok()?;
+        take_if_unmapped(address as usize, size, made)
+    }
+
     fn data(&self) -> *mut u8 {
         match self.backing {
             Backing::Committed(ref memory) => memory.ptr.as_ptr(),
@@ -5340,6 +5395,48 @@ mod tests {
         for row in 0..4 {
             let at = row * 256;
             assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
+        }
+    }
+
+    /// A host copy leaves its slot only once all of its range is unmapped: a
+    /// committed page between two reserved ones keeps it (Broadside-RT
+    /// 61df6b30's test, under a guard the test holds as in 01a8414a).
+    #[cfg(windows)]
+    #[test]
+    fn idle_detach_keeps_a_mapped_middle_page() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: only this test's own three-page reservation.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!base.is_null());
+            let middle = base.byte_add(PAGE);
+            assert_eq!(
+                VirtualAlloc(middle, PAGE, MEM_COMMIT, PAGE_READWRITE),
+                middle
+            );
+            let mut owner = Some(7);
+            {
+                let reading = crate::watch::title_memory_reading();
+                assert_eq!(
+                    take_if_unmapped_under(base as usize, 3 * PAGE, &reading, &mut owner),
+                    None
+                );
+            }
+            assert_eq!(owner, Some(7));
+            assert_ne!(VirtualFree(middle, PAGE, MEM_DECOMMIT), 0);
+            {
+                let reading = crate::watch::title_memory_reading();
+                assert_eq!(
+                    take_if_unmapped_under(base as usize, 3 * PAGE, &reading, &mut owner),
+                    Some(7)
+                );
+            }
+            assert_eq!(owner, None);
+            assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
         }
     }
 

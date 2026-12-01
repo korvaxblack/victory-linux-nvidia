@@ -2841,6 +2841,145 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     there
 }
 
+/// Whether all of `[at, at + len)` is proven unmapped: no view of physical
+/// pages the runtime keeps touches it (`crate::inplace::shown_bytes`), nor a
+/// view it keeps in its books alone (`VICTORY_SOFT_VIEWS`), and every region
+/// Windows has there is free or only reserved. Any region it cannot tell, or
+/// a range broken into more regions than its own size in 64 KiB units (an
+/// unmapped view leaves a placeholder of 64 KiB at least) plus two, is not.
+/// [`mapped_bytes`] answers "none" when neither end is mapped, whatever lies
+/// between; a host copy let go on that loses what a mapped middle holds.
+/// `_reading`: the caller holds the mapping still until it has let go.
+/// Ported from Broadside-RT 61df6b30, with 01a8414a's bound (a fixed 64
+/// regions never proved a texture over 4 MB mapped a page at a time).
+pub(crate) fn wholly_unmapped(at: usize, len: usize, _reading: &crate::watch::Reading) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+    };
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    if at == 0 || len == 0 || crate::inplace::shown_bytes(at, len).is_some() {
+        return false;
+    }
+    if crate::watch::soft().is_some() && !crate::watch::soft_runs(at, len).is_empty() {
+        return false;
+    }
+    let mut cursor = at;
+    for _ in 0..len.div_ceil(64 << 10).saturating_add(2) {
+        if cursor >= end {
+            return true;
+        }
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(cursor as *const _, &mut info, size_of_val(&info)) };
+        let base = info.BaseAddress as usize;
+        let Some(next) = base.checked_add(info.RegionSize) else {
+            return false;
+        };
+        if n != size_of_val(&info)
+            || base > cursor
+            || next <= cursor
+            || !matches!(info.State, MEM_FREE | MEM_RESERVE)
+        {
+            return false;
+        }
+        cursor = next;
+    }
+    cursor >= end
+}
+
+/// A committed page between two reserved ones: not wholly unmapped, until it
+/// is decommitted (Broadside-RT 61df6b30).
+#[cfg(test)]
+#[test]
+fn a_committed_middle_page_is_not_wholly_unmapped() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree,
+    };
+    const PAGE: usize = 4096;
+    // SAFETY: a new private reservation for this test alone.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!base.is_null());
+    let middle = (base as usize + PAGE) as *mut std::ffi::c_void;
+    // SAFETY: the middle page of the reservation above.
+    assert_eq!(
+        unsafe { VirtualAlloc(middle, PAGE, MEM_COMMIT, PAGE_READWRITE) },
+        middle
+    );
+    {
+        let reading = crate::watch::title_memory_reading();
+        assert!(!wholly_unmapped(base as usize, 3 * PAGE, &reading));
+    }
+    // SAFETY: this test's committed page.
+    assert_ne!(unsafe { VirtualFree(middle, PAGE, MEM_DECOMMIT) }, 0);
+    {
+        let reading = crate::watch::title_memory_reading();
+        assert!(wholly_unmapped(base as usize, 3 * PAGE, &reading));
+    }
+    // SAFETY: this test's reservation, whole.
+    assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
+}
+
+/// A range of more than 64 placeholders, all unmapped (what an unmapped
+/// texture mapped a page at a time leaves), is wholly unmapped
+/// (Broadside-RT 01a8414a).
+#[cfg(test)]
+#[test]
+fn many_placeholders_side_by_side_are_wholly_unmapped() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+        VirtualAlloc2, VirtualFree,
+    };
+    const UNIT: usize = 64 << 10;
+    const UNITS: usize = 100;
+    // SAFETY: a new placeholder reservation for this test alone.
+    let base = unsafe {
+        VirtualAlloc2(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            UNITS * UNIT,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            std::ptr::null_mut(),
+            0,
+        )
+    } as usize;
+    assert_ne!(base, 0);
+    // Cut into one placeholder per unit, as views of a page each leave it.
+    for k in 0..UNITS - 1 {
+        // SAFETY: a unit of the placeholder above.
+        assert_ne!(
+            unsafe {
+                VirtualFree(
+                    (base + k * UNIT) as _,
+                    UNIT,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                )
+            },
+            0
+        );
+    }
+    {
+        let reading = crate::watch::title_memory_reading();
+        assert!(wholly_unmapped(base, UNITS * UNIT, &reading));
+        assert!(wholly_unmapped(
+            base + UNIT / 2,
+            UNITS * UNIT - UNIT,
+            &reading
+        ));
+    }
+    for k in 0..UNITS {
+        // SAFETY: each placeholder of this test's reservation.
+        assert_ne!(
+            unsafe { VirtualFree((base + k * UNIT) as _, 0, MEM_RELEASE) },
+            0
+        );
+    }
+}
+
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
