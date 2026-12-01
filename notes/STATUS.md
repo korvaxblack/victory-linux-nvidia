@@ -49,6 +49,13 @@ under Wine and what to change next: `CPU-WINE-REVIEW.md`. Every source fork swep
     The lead is what they read: texels nothing writes while the title's ray tracing is off (run `pairedmiss`).
     `REFLECTIONS-INPUTS-PLAN.md` plans both outcomes; its two runs without code are `pairedest` and
     `pairedalias0`.
+- **Session E on the RTX 5090** (2026-12-01, `PLAYTEST-2026-11-30-5090.md`):
+  - **Short-lived targets in memory of their own cleared the coloured strips and the boat's glitter**, for the first
+    time in any session, with fps in the noise and about 3 GB more of the card's memory. `play.sh` does it by default
+    now (`VICTORY_ALIAS_TARGETS=0`).
+  - **The BAR default holds** (`nobar` -12.5 %). The link is no longer full on average (1.1-1.7 GB/s of about 3.9).
+  - **The card is the limit:** busy 90-95 %. Its commands take 27.9 ms a frame, a quarter of that the layer's alias
+    copies. About 15 ms of its busy frame is in no timed command.
 - **The picture's two leads, read in code** (`PLAYTEST-2026-11-30-5090.md`):
   - **The coloured strips in strong light:** most likely the NaN scrub the launcher turns on. It zeroes an infinity
     a channel at a time, so an overflowed warm light turns green or blue. It also zeroes integers whose bits read as

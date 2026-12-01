@@ -2,6 +2,12 @@
 
 Read in code only. Nothing here touches `crates/victory-shader/src` or `shader_cache.rs` unless it says so.
 
+**Session E (2026-12-01):**
+- `pairedmiss` kept the red and green glitter on glass and glasses: outcome B.
+- `pairedalias0` (B1) cleared the strips and the boat's glitter for the first time.
+- `play.sh` gives short-lived targets memory of their own by default since (`VICTORY_ALIAS_TARGETS=0`).
+- Faces were not seen in either run, so the skin mosaic waits for session F's `ssrpaired` on the new default.
+
 ## What the code says happens now
 - **The reflections' order of work** (`ambient.rs:43-52`): rays the screen-space march resolves take the light seen on
   screen. The others go to the ray-tracing structures, find nothing, and `CS_RayMiss` gives each the sky's light.

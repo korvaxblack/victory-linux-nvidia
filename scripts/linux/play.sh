@@ -50,6 +50,9 @@
 #   VICTORY_WINDOWS_BAR_MB: 6144 by default on Linux (section 4): the title memory draws
 #                 read kept in card memory the processor writes through a resizable
 #                 BAR; 0 keeps it in the PC's memory, as before.
+#   VICTORY_ALIAS_TARGETS: 0 by default on Linux (section 4): short-lived render
+#                 targets and UAV textures each in memory of their own, not on pages
+#                 they share; 1 shares them, as before.
 #
 # Nothing here is title-specific: no paths, names or bytes of a game.
 set -euo pipefail
@@ -154,6 +157,14 @@ default __GL_SHADER_DISK_CACHE_SKIP_CLEANUP "1"
 #      first: without a resizable BAR, or where vkd3d-proton does not offer that memory,
 #      the log says "card memory the CPU maps supported=false" and windows stay in the
 #      PC's memory. Windows go there only while a fifth of the card's budget is free.
+#    - Short-lived render targets and UAV textures each in memory of their own
+#      (VICTORY_ALIAS_TARGETS=0), not on 64 KiB pages they share as on the console: the
+#      first run in any session without the coloured strips and the glitter on the boat
+#      (session E, with the paired reflection programs), fps within the noise, about
+#      3 GB more of the card's memory. Shared, a target made over pages another used
+#      reads that one's bytes until it is written; on NVIDIA's compressed targets that
+#      can be garbage. (Kemerd's fork made the sharing opt-in for the same reason: no
+#      discard when the pages change hands.)
 #    VICTORY_WINE_MAP maps each block of title pages it shows, 50,000 and more in the
 #    world: where the kernel's limit on a process's mappings is lower than 262,144
 #    (some distributions keep 65,530), the three stay off and the run says how to
@@ -162,6 +173,7 @@ default WINEFSYNC "1"
 default WINEESYNC "1"
 default WINENTSYNC "1"
 default VICTORY_WINDOWS_BAR_MB "6144"
+default VICTORY_ALIAS_TARGETS "0"
 MAX_MAPS="$(cat "${MAX_MAP_COUNT_FILE:-/proc/sys/vm/max_map_count}" 2>/dev/null || true)"
 case "$MAX_MAPS" in ''|*[!0-9]*) MAX_MAPS=0 ;; esac
 NOTE=""

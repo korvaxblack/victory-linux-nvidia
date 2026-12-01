@@ -544,9 +544,10 @@ class Playtest(unittest.TestCase):
         for name in ("fastsync", "gpuonly", "winemap", "writetrack"):
             self.assertNotIn(name, runs)
         self.assertEqual(runs["before"], ["VICTORY_GPU_ONLY=0", "VICTORY_WINE_MAP=0", "VICTORY_WRITE_TRACK=off",
-                                          "VICTORY_WINDOWS_BAR_MB=0", "WINEFSYNC=0", "WINEESYNC=0", "WINENTSYNC=0"])
+                                          "VICTORY_WINDOWS_BAR_MB=0", "VICTORY_ALIAS_TARGETS=1", "WINEFSYNC=0",
+                                          "WINEESYNC=0", "WINENTSYNC=0"])
         linux = frames.linux_defaults(os.path.join(here, "..", "linux", "play.sh"))
-        for switch in runs["before"][:4]:
+        for switch in runs["before"][:5]:
             key, value = switch.split("=", 1)
             self.assertIn(key, linux)
             self.assertNotEqual(linux[key], value)
@@ -558,6 +559,13 @@ class Playtest(unittest.TestCase):
         self.assertEqual(linux["VICTORY_WINDOWS_BAR_MB"], "6144")
         self.assertNotIn("windowsbar", runs)
         self.assertEqual(runs["nobar"], ["VICTORY_WINDOWS_BAR_MB=0"])
+        # Short-lived targets in memory of their own cleared the coloured strips in session E: play.sh's
+        # default since, its run gone, and one run that shares their pages again.
+        self.assertEqual(linux["VICTORY_ALIAS_TARGETS"], "0")
+        self.assertNotIn("pairedalias0", runs)
+        self.assertEqual(runs["alias1"], ["VICTORY_ALIAS_TARGETS=1"])
+        # The most the alias copies can cost: none made (the picture goes wrong on purpose); a runtime switch.
+        self.assertEqual(runs["aliascopy0"], ["VICTORY_ALIAS_COPY=0"])
         # VICTORY_BIG_DIRECT acts in release builds only (bigalloc.rs); the session's build is the diag one.
         self.assertNotIn("bigdirect", defaults_listed)
         # VICTORY_HEAP=mi acts only in a build with mimalloc linked in (heap.rs), and changes every
@@ -575,7 +583,8 @@ class Playtest(unittest.TestCase):
         self.assertNotIn("askgap512", runs)
         self.assertEqual(runs["writecheck"], ["VICTORY_UPCOPY_CHECK=1"])
         self.assertEqual(runs["base2"], [])
-        for name in ("writecheck", "base2", "before", "cardspans", "gputiming", "cardwindows", "nobar", "native1440"):
+        for name in ("writecheck", "base2", "before", "cardspans", "gputiming", "cardwindows", "nobar", "alias1",
+                     "aliascopy0", "native1440"):
             self.assertNotIn(name, defaults_listed)
         # The card's own time: its stamps (light), and every command timed (slow, so not timed itself).
         self.assertEqual(runs["cardspans"], ["VICTORY_CARD_SPANS=1"])
@@ -623,14 +632,13 @@ class Playtest(unittest.TestCase):
         # transient targets on pages of their own; both on ssrpaired's translations (runtime switches only).
         self.assertEqual(runs["pairedest"], runs["pairedmiss"] + ["VICTORY_AMBIENT_SPECULAR=1",
                                                                   "VICTORY_AMBIENT_SPECULAR_BOUND=1"])
-        self.assertEqual(runs["pairedalias0"], runs["ssrpaired"] + ["VICTORY_ALIAS_TARGETS=0"])
-        for name in ("pairedmiss", "pairedest", "pairedalias0"):
+        for name in ("pairedmiss", "pairedest"):
             self.assertNotIn(name, defaults_listed)
             self.assertNotIn(name, second_listed)
         with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "shader_cache.rs")) as f:
             keyed = re.search(r"const KEYED: \[&str; \d+\] = \[(.*?)\];", f.read(), re.S).group(1)
         for switch in ("VICTORY_RAYMISS_KEEP", "VICTORY_AMBIENT_SPECULAR", "VICTORY_AMBIENT_SPECULAR_BOUND",
-                       "VICTORY_ALIAS_TARGETS"):
+                       "VICTORY_ALIAS_TARGETS", "VICTORY_ALIAS_COPY"):
             self.assertNotIn(f'"{switch}"', keyed, "a runtime switch: no new translation")
         self.assertEqual(runs["samplemask0"], ["VICTORY_SAMPLE_MASK=0"])
         with tempfile.TemporaryDirectory() as d:
@@ -776,7 +784,7 @@ class PlaySh(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             head, report = head_and_report(d, 1048576)
         for line in ("# VICTORY_WINE_MAP=1", "# VICTORY_GPU_ONLY=1", "# VICTORY_WRITE_TRACK=scan", "# WINEFSYNC=1",
-                     "# VICTORY_WINDOWS_BAR_MB=6144"):
+                     "# VICTORY_WINDOWS_BAR_MB=6144", "# VICTORY_ALIAS_TARGETS=0"):
             self.assertIn(line + "\n", head)
         self.assertNotIn("# note:", head)
         # The report counts them as defaults, not as switches of the run's own.
@@ -788,6 +796,7 @@ class PlaySh(unittest.TestCase):
         self.assertIn("# WINEFSYNC=1\n", head)
         # Windows in card memory through the BAR need no mappings of the host's: on either way.
         self.assertIn("# VICTORY_WINDOWS_BAR_MB=6144\n", head)
+        self.assertIn("# VICTORY_ALIAS_TARGETS=0\n", head)
         self.assertIn("# note: vm.max_map_count is 65530: VICTORY_WINE_MAP", head)
         self.assertIn("note: vm.max_map_count is 65530: VICTORY_WINE_MAP, VICTORY_GPU_ONLY and VICTORY_WRITE_TRACK stay off", report)
         with tempfile.TemporaryDirectory() as d:
