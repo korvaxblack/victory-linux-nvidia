@@ -15,6 +15,15 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Whether `rel` (a path under the translator's `src`) is built for tests
+/// alone; the same rule as `victory-shader`'s own `build.rs`.
+fn test_only(rel: &Path) -> bool {
+    rel.iter().any(|part| {
+        let part = part.to_string_lossy();
+        part == "tests.rs" || part.ends_with("_tests.rs") || part.ends_with("_tests")
+    })
+}
+
 fn main() {
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");
@@ -28,7 +37,14 @@ fn main() {
     ];
     let source = crates.join("victory-shader/src");
     println!("cargo:rerun-if-changed={}", source.display());
-    files(&source, &mut all);
+    let mut translator = Vec::new();
+    files(&source, &mut translator);
+    // Not its test-only files (`*_tests.rs`, `tests.rs`, anything in a `*_tests`
+    // folder), each built for tests alone (Vice-Tay 99a66463, mandy aec6998a9):
+    // a pull request that only added a test made every player translate every
+    // shader again at the next start.
+    translator.retain(|p| !test_only(p.strip_prefix(&source).unwrap_or(p)));
+    all.extend(translator);
     all.sort();
     let mut hash = blake3::Hasher::new();
     for path in &all {
