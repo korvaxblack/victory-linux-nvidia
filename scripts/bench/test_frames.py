@@ -429,7 +429,9 @@ class Playtest(unittest.TestCase):
         self.assertEqual([s.split(" ", 1)[0] for s in sections], ["base", "meshlink", "refusing"])
         base, mesh, refusing = sections
         self.assertIn("VICTORY_ADVISOR_FIRST=0", base)
-        self.assertIn("VICTORY_MEMORY_MAP=0", base)
+        # The address-space walk is left out of play by play.sh since session H, so the report counts it
+        # as a default (playtest.sh still sets it for every run).
+        self.assertIn("switches beyond the defaults: VICTORY_ADVISOR_FIRST=0\n", base)
         self.assertNotIn("VICTORY_MESH_LINK", base)
         self.assertIn("VICTORY_MESH_LINK=1", mesh)
         self.assertNotIn("VICTORY_PIPELINE_PIECES", mesh)
@@ -546,7 +548,8 @@ class Playtest(unittest.TestCase):
         self.assertEqual(runs["before"], ["VICTORY_GPU_ONLY=0", "VICTORY_WINE_MAP=0", "VICTORY_WRITE_TRACK=off",
                                           "VICTORY_WINDOWS_BAR_MB=0", "VICTORY_ALIAS_TARGETS=1", "WINEFSYNC=0",
                                           "WINEESYNC=0", "WINENTSYNC=0", "VICTORY_ALIAS_CAST=0",
-                                          "VICTORY_ALIAS_DIRECT=0", "VICTORY_PAIRED_FOR=", "VICTORY_HEAP="])
+                                          "VICTORY_ALIAS_DIRECT=0", "VICTORY_PAIRED_FOR=", "VICTORY_HEAP=",
+                                          "VICTORY_FRAME_INTERVAL_US=33333"])
         linux = frames.linux_defaults(os.path.join(here, "..", "linux", "play.sh"))
         for switch in runs["before"][:4] + runs["before"][8:]:
             key, value = switch.split("=", 1)
@@ -557,7 +560,10 @@ class Playtest(unittest.TestCase):
         session_g = (("VICTORY_ALIAS_CAST", "1", "aliascast", "aliascast0", "0"),
                      ("VICTORY_ALIAS_DIRECT", "1", "aliasdirect", "aliasdirect0", "0"),
                      ("VICTORY_PAIRED_FOR", "71883e40620a567a,34992f2b65a789a5", "ssrpaired", "unpaired", ""),
-                     ("VICTORY_HEAP", "mi", "heapmi", "heapsys", ""))
+                     ("VICTORY_HEAP", "mi", "heapmi", "heapsys", ""),
+                     # No frame cap for every test from session H on (the owner's choice), as the Windows
+                     # launcher's --fps 1000 sets: cap30 puts the title's 30 back.
+                     ("VICTORY_FRAME_INTERVAL_US", "1000", "nocap", "cap30", "33333"))
         for key, value, gone, undo, off in session_g:
             self.assertEqual(linux[key], value, key)
             self.assertNotIn(gone, runs)
@@ -601,10 +607,11 @@ class Playtest(unittest.TestCase):
             "guardbatch": ["VICTORY_GUARD_BATCH=1"], "takeblocks": ["VICTORY_TAKE_BLOCKS=1"],
             "widenested": ["VICTORY_WIDE_NESTED=1"], "hashbackoff": ["VICTORY_TEXTURE_HASH_BACKOFF=1"],
             "rangememo": ["VICTORY_RANGE_MEMO=1"], "library0": ["VICTORY_LIBRARY=0"],
+            "digestaes": ["VICTORY_DIGEST_AES=1"],
             "cardall": ["VICTORY_CARD_ALL=1"], "waterlight0": ["VICTORY_WATER_LIGHT=0"],
             "hostfloat": ["VICTORY_HOST_FLOAT=1"], "floatshort": ["VICTORY_MINMAX_NONZERO=1", "VICTORY_MED3_CLAMP=1"],
             "shadowlit": ["VICTORY_SHADOW_RAYS_LIT=1"], "fenceglobal0": ["VICTORY_UAV_FENCE_GLOBAL=0"],
-            "twinbias": ["VICTORY_TWIN_BIAS=1"],
+            "twinbias": ["VICTORY_TWIN_BIAS=1"], "constonce": ["VICTORY_CONSTANTS_ONCE=1"],
         }
         for name, switches in batch.items():
             self.assertEqual(runs[name], switches, name)
@@ -625,6 +632,9 @@ class Playtest(unittest.TestCase):
         # The translator's switches among them are in the shader key: each run translates again.
         with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "shader_cache.rs")) as f:
             keyed = re.search(r"const KEYED: \[&str; \d+\] = \[(.*?)\];", f.read(), re.S).group(1)
+        # hostfloat's second start, on the translations its first start made: the one to judge it by.
+        self.assertEqual(runs["hostfloat2"], runs["hostfloat"])
+        self.assertNotIn("hostfloat2", defaults_listed)
         for name in ("hostfloat", "floatshort", "shadowlit", "fenceglobal0", "twinbias"):
             for switch in batch[name]:
                 self.assertIn(f'"{switch.split("=", 1)[0]}"', keyed, name)
@@ -851,7 +861,8 @@ class PlaySh(unittest.TestCase):
             head, report = head_and_report(d, 1048576)
         for line in ("# VICTORY_WINE_MAP=1", "# VICTORY_GPU_ONLY=1", "# VICTORY_WRITE_TRACK=scan", "# WINEFSYNC=1",
                      "# VICTORY_WINDOWS_BAR_MB=6144", "# VICTORY_ALIAS_CAST=1", "# VICTORY_ALIAS_DIRECT=1",
-                     "# VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5", "# VICTORY_HEAP=mi"):
+                     "# VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5", "# VICTORY_HEAP=mi",
+                     "# VICTORY_FRAME_INTERVAL_US=1000", "# VICTORY_MEMORY_MAP=0"):
             self.assertIn(line + "\n", head)
         # Whether short-lived targets share pages is the layer's, by the card it chose (alias_rt.rs).
         self.assertNotIn("# VICTORY_ALIAS_TARGETS=", head)

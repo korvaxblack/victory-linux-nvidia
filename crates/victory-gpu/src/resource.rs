@@ -2137,11 +2137,72 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             // line. The 72% setting is unchanged; this only reserves headroom
             // inside it.
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < line
+            let free_in_blocks = crate::pool::texture_room();
+            let kept = crate::shadow::card_room_kept() + targets_room_kept();
+            let credited = room_credited(used, free_in_blocks, kept, line);
+            // The card's memory in use as the system counts it, with what lies
+            // free in texture blocks (`VICTORY_ROOM_REAL`, on unless `0`): that
+            // free space is room only for a texture that fits a hole, so with
+            // the card within 256 MiB of its budget or over it, there is none.
+            if real_budget_blocks(credited, budget, used) {
+                let on = crate::toggled!("VICTORY_ROOM_REAL");
+                let n = ROOM_REAL.fetch_add(1, Relaxed) + 1;
+                if n == 1 || n.is_multiple_of(20_000) {
+                    tracing::info!(
+                        times = n,
+                        in_use_mb = used >> 20,
+                        budget_mb = budget >> 20,
+                        free_in_blocks_mb = free_in_blocks >> 20,
+                        refused = on,
+                        "room for textures by what lies free in texture blocks alone: the card's memory in use is at its budget (VICTORY_ROOM_REAL, on unless =0, says no room then)"
+                    );
+                }
+                return room_allowed(credited, budget, used, on);
+            }
+            credited
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// [`room`]'s answer by the card's memory before `VICTORY_ROOM_REAL`: what
+/// is in use, less what lies free in texture blocks, plus what is kept for
+/// buffers and targets still to come, under the line.
+#[cfg(any(windows, test))]
+fn room_credited(used: u64, free_in_blocks: u64, kept: u64, line: u64) -> bool {
+    used.saturating_sub(free_in_blocks) + kept < line
+}
+
+/// How near its budget the card's memory in use may come before
+/// `VICTORY_ROOM_REAL` says there is no room ([`room`]).
+///
+/// Ported from readmet3xt-lab/foxhound v0.8 (5126fa3a; trustno1-coder/VIctory-NVIDIA
+/// de2d4ba1 by Nosheboo; GPL-3.0-or-later; foxhound issues #27 and #29: device hangs and
+/// "out of VRAM" with the card at 99-100 % of its budget, the texture queue counting free
+/// space inside its blocks as room). Upstream review 2026-12-01: on a 16 GB RTX 5060 Ti the
+/// world entry stood at 94 % of the texture budget with 42 MB free in texture blocks
+/// (confirmations/025).
+#[cfg(any(windows, test))]
+const REAL_MARGIN: u64 = 256 << 20;
+
+/// Since the start: askings of [`room`] that found room by the free space in
+/// texture blocks alone, with the card's memory in use at its budget.
+#[cfg(windows)]
+static ROOM_REAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `credited` found room only by counting the free space in texture
+/// blocks while the card's memory in use is within [`REAL_MARGIN`] of `budget`
+/// (inclusive) or over it.
+#[cfg(any(windows, test))]
+fn real_budget_blocks(credited: bool, budget: u64, used: u64) -> bool {
+    credited && used >= budget.saturating_sub(REAL_MARGIN)
+}
+
+/// [`room`]'s answer where [`real_budget_blocks`] is asked: no room when the
+/// guard is on (`VICTORY_ROOM_REAL`), the answer before it when off.
+#[cfg(any(windows, test))]
+fn room_allowed(credited: bool, budget: u64, used: u64, guard_on: bool) -> bool {
+    credited && !(guard_on && real_budget_blocks(credited, budget, used))
 }
 
 /// `VICTORY_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512), the bounded
@@ -7360,5 +7421,73 @@ mod per_frame_review {
         assert_eq!(crate::texture::title_span(buffer, 0), None);
         assert_eq!(with_layout(null, |_| ()), None);
         assert_eq!(resource_release(buffer), 0);
+    }
+}
+
+/// `VICTORY_ROOM_REAL` (upstream review 2026-12-01): the room by the card's
+/// memory answers as before with the guard off, and with it on refuses only
+/// room found by free space in texture blocks with the card within 256 MiB of
+/// its budget or over it.
+#[cfg(test)]
+mod room_real_tests {
+    use super::{REAL_MARGIN, real_budget_blocks, room_allowed, room_credited};
+
+    /// [`super::room`]'s answer by the card's memory as it was.
+    fn old_room(used: u64, free_in_blocks: u64, kept: u64, line: u64) -> bool {
+        used.saturating_sub(free_in_blocks) + kept < line
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Off, every answer is the old one; on, it differs exactly where the
+    /// old answer found room with the card at its budget's last 256 MiB or over.
+    #[test]
+    fn the_guard_refuses_only_room_at_the_budget() {
+        const MIB: u64 = 1 << 20;
+        let mut state = 0x9e37_79b9_7f4a_7c15;
+        let mut refused = 0;
+        for i in 0..20_000 {
+            let mut pick = |most: u64| xorshift(&mut state) % most;
+            let budget = 4_096 * MIB + pick(28_000) * MIB;
+            // Around the margin's edge one time in four, anywhere up to past the budget otherwise.
+            let used = if i % 4 == 0 { (budget - REAL_MARGIN - 2 * MIB) + pick(4) * MIB } else { pick(budget + 2_048 * MIB) };
+            let (free, kept, line) = (pick(4_096 * MIB), pick(1_024 * MIB), pick(budget));
+            let old = old_room(used, free, kept, line);
+            let credited = room_credited(used, free, kept, line);
+            assert_eq!(credited, old);
+            let at_budget = used >= budget - REAL_MARGIN;
+            for on in [false, true] {
+                let answer = if real_budget_blocks(credited, budget, used) {
+                    room_allowed(credited, budget, used, on)
+                } else {
+                    credited
+                };
+                assert_eq!(answer, old && !(on && at_budget), "{used} {free} {kept} {line} {budget} {on}");
+                refused += usize::from(on && old && !answer);
+            }
+        }
+        assert!(refused > 100, "the guard was met: {refused}");
+    }
+
+    /// The cases of the port's source: the inclusive margin, over the budget,
+    /// no room already, and the ends of the range.
+    #[test]
+    fn real_budget_blocks_near_or_over_the_budget() {
+        const MIB: u64 = 1 << 20;
+        let budget = 11_013 * MIB;
+        let (just_under, at_margin) = (budget - REAL_MARGIN - 1, budget - REAL_MARGIN);
+        assert!(!real_budget_blocks(true, budget, just_under));
+        assert!(room_allowed(true, budget, just_under, true) && room_allowed(true, budget, just_under, false));
+        assert!(real_budget_blocks(true, budget, at_margin));
+        assert!(!room_allowed(true, budget, at_margin, true) && room_allowed(true, budget, at_margin, false));
+        assert!(!room_allowed(true, budget, 11_350 * MIB, true) && room_allowed(true, budget, 11_350 * MIB, false));
+        assert!(!real_budget_blocks(false, budget, 11_350 * MIB) && !room_allowed(false, budget, 11_350 * MIB, false));
+        assert!(real_budget_blocks(true, u64::MAX, u64::MAX - 1));
+        assert!(real_budget_blocks(true, 0, 0));
     }
 }
