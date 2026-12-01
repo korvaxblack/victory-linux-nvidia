@@ -42,11 +42,55 @@ const ST_PHYSICAL: usize = 2;
 const ST_OVERFLOW: usize = 3;
 const ST_FALLBACK: usize = 4;
 
-/// Whether physical-page transient RT aliasing is enabled (on by default;
-/// `VICTORY_ALIAS_TARGETS=0` disables).
+/// The own memory of the card the host device was made on, in bytes; 0 while
+/// unknown (a software adapter, or the system's default adapter after the
+/// chosen one failed). Told by the device's creation ([`note_card_memory`]),
+/// before any resource is made, so before [`on`] is first asked.
+static CARD_MEMORY: AtomicU64 = AtomicU64::new(0);
+
+/// Own memory above which a card gives short-lived targets memory of their
+/// own when `VICTORY_ALIAS_TARGETS` is unset: 20 GiB.
+///
+/// Memory of their own cleared the coloured strips, the glitter and the
+/// mosaic on faces (an RTX 5090 of 32 GB, sessions E and G) for about 3 GB
+/// more of the card's memory. On an RTX 5060 Ti of 16 GB those 3 GB put
+/// world entry over the texture budget, 12,143 MB against a line of 12,097:
+/// ~90 s frozen, where with the pages shared there was no freeze
+/// (confirmations/025).
+const OWN_MEMORY_ABOVE: u64 = 20 << 30;
+
+/// The host device was made on a card with `bytes` of memory of its own.
+pub(crate) fn note_card_memory(bytes: u64) {
+    CARD_MEMORY.store(bytes, Ordering::Relaxed);
+}
+
+/// Whether physical-page transient RT aliasing is enabled: `VICTORY_ALIAS_TARGETS`
+/// set, on unless `0`, as before; unset, by the card's memory ([`decide`]).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_TARGETS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_ALIAS_TARGETS");
+        let card = CARD_MEMORY.load(Ordering::Relaxed);
+        let on = decide(asked.as_deref(), card);
+        tracing::info!(
+            on,
+            asked = ?asked,
+            card_memory_mb = card >> 20,
+            "short-lived targets on pages they share (unset: on a card of 20 GB or less of its own; VICTORY_ALIAS_TARGETS=0 or 1 chooses)"
+        );
+        on
+    })
+}
+
+/// [`on`]'s answer for `VICTORY_ALIAS_TARGETS` holding `asked` on a card
+/// with `card` bytes of its own memory (0: unknown): set, on unless `0`;
+/// unset, on where the card has 20 GiB or less of its own, or is unknown
+/// (the pages shared, as the layer did before it knew the card).
+fn decide(asked: Option<&std::ffi::OsStr>, card: u64) -> bool {
+    match asked {
+        Some(value) => value != "0",
+        None => card == 0 || card <= OWN_MEMORY_ABOVE,
+    }
 }
 
 /// Physical local VRAM bytes currently held by aliased RT heap chunks.
@@ -486,5 +530,36 @@ mod tests {
         assert_eq!(coalesce_runs(&[5]), vec![(5, 1)]);
         assert_eq!(coalesce_runs(&[0, 1, 2, 10, 11, 3, 4]), vec![(0, 3), (10, 2), (3, 2)]);
         assert_eq!(coalesce_runs(&[7, 7, 8]), vec![(7, 1), (7, 2)]);
+    }
+
+    /// [`on`] before the card's memory counted, as it was: on unless the
+    /// switch is `0`.
+    fn old_on(asked: Option<&std::ffi::OsStr>) -> bool {
+        asked.is_none_or(|v| v != "0")
+    }
+
+    /// With the switch set, every card answers as before; unset, the card's
+    /// memory answers: shared pages up to 20 GiB of its own and when it is
+    /// unknown (as before), memory of their own above.
+    #[test]
+    fn the_switch_answers_as_before_and_unset_the_cards_memory_does() {
+        use std::ffi::OsStr;
+        const GIB: u64 = 1 << 30;
+        let cards = [0, 1, 8 * GIB, 16 * GIB, 20 * GIB, 20 * GIB + 1, 24 * GIB, 32 * GIB, u64::MAX];
+        for asked in ["0", "1", "", "2", "yes", "00", " 0"] {
+            for card in cards {
+                let asked = Some(OsStr::new(asked));
+                assert_eq!(decide(asked, card), old_on(asked), "{asked:?} on {card}");
+            }
+        }
+        for card in cards {
+            let shared = card == 0 || card <= 20 * GIB;
+            assert_eq!(decide(None, card), shared, "unset on {card}");
+        }
+        // The two cards measured: the RTX 5090 (32,607 MB of its own) keeps targets apart, the
+        // RTX 5060 Ti (16,311 MB) shares their pages, and an unknown card as before.
+        assert!(!decide(None, 32_607 << 20));
+        assert!(decide(None, 16_311 << 20));
+        assert_eq!(decide(None, 0), old_on(None));
     }
 }

@@ -5,9 +5,13 @@
   - `VICTORY_ALIAS_CAST=1` (+16.1 %);
   - `VICTORY_ALIAS_DIRECT=1` (+15.5 %);
   - the two reflection programs paired (+6.5 %);
-  - `VICTORY_HEAP=mi` (+4.9 %, within the noise);
-  - `VICTORY_CARD_ALL=1` (+1.1 %, within the noise; RAM peak -4.8 GB).
-- **Off:** `takeblocks`, `waterlight0`, `alias1`. `native1440` is a choice for play.
+  - `VICTORY_HEAP=mi` (+4.9 %, within the noise).
+- **Left off:**
+  - `cardall`: +1.1 %, within the noise, and card memory a 16 GB card lacks;
+  - `takeblocks`, `waterlight0`, `alias1`.
+  `native1440` is a choice for play.
+- **Short-lived targets:** the layer decides by the card's memory, not `play.sh`. They get memory of their own above
+  20 GB and share pages on smaller cards (`confirmations/025`: a ~90 s world-entry freeze on a 16 GB card).
 - **The card is no longer the limit on the RTX 5090.** With the alias copies gone, the GPU wait is 0.1-0.4 ms and
   preparing is ~26 ms. What comes next is processor work, first.
 - **The title's 30 fps cap is live on Linux:** its title screen holds 30.0 fps. It must be lifted before play passes 30.

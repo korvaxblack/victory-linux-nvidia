@@ -14,7 +14,7 @@
 #             resizable BAR and short-lived targets in memory of their own are
 #             play.sh's defaults since; since session G also the alias views read
 #             in place, alias copies in one step, the two reflection programs
-#             paired, mimalloc and every title buffer on the card)
+#             paired and mimalloc)
 #   writecheck every copy sent up checked: for the picture and the report's up-copy
 #             check lines, not timed
 #   cardwindows, native1440: whether the card waits for the bus or is held back by
@@ -29,7 +29,7 @@
 #   aliascopy0 no alias copies: the most making them unneeded can give; the
 #             picture goes wrong on purpose (stale sky and probe light)
 #   ownstamps, lazytwins, awaited0, refusedkeep, guardbatch, takeblocks,
-#   widenested, hashbackoff, rangememo, library0, waterlight0, hostfloat,
+#   widenested, hashbackoff, rangememo, library0, cardall, waterlight0, hostfloat,
 #   floatshort, shadowlit, fenceglobal0, twinbias:
 #             the fork batch of 2026-12-01
 #             (notes/FORK-SWEEP-2026-12-01.md), one switch each
@@ -43,12 +43,14 @@
 #             translated again
 #   pairedest the reflection estimate in place of the sky's light, with the ray-miss
 #             program run, on the paired default (notes/REFLECTIONS-INPUTS-PLAN.md A1)
-#   aliascast0, aliasdirect0, heapsys, cardall0: play.sh's defaults of session G
+#   aliascast0, aliasdirect0, heapsys: play.sh's defaults of session G
 #             turned off one at a time: what each buys on this PC
 #   pageslots DirectStorage writes make the texture slots under them due again:
 #             stand-in assets and textures that stay stale (the picture)
-#   alias1    short-lived targets sharing pages again: what play.sh's default of
-#             memory of their own buys in the picture, and its card memory
+#   alias1    short-lived targets sharing pages, the layer's default on a card of
+#             20 GB or less: what memory of their own buys on a larger one
+#   alias0    memory of their own on a card of 20 GB or less: the picture, against
+#             the card memory it takes at world entry
 #   bigdirect only in a session of its own on a release build, baseline and all:
 #             VICTORY_EXE=<release victory.exe> scripts/linux/playtest.sh bigdirect
 #             (the diag build's allocator keeps no big blocks: there it is the
@@ -102,10 +104,11 @@ scrubinf|VICTORY_NAN_SCRUB_INF=1|no|an infinity held at 65504 with its sign, not
 raymisskeep|VICTORY_RAYMISS_KEEP=1|no|the reflections ray-miss program run (left out by default): coloured sparkles on glossy or backlit surfaces turning into white grain mean texels the left-out miss never writes
 wide71883|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,34992f2b65a789a5,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631 VICTORY_PAIRED_FOR=|no|one of the two refused reflection programs, 71883e40 (the opaque temporal resolve), given the wave-wide form again (the other eleven of the translator list stay without it): what it breaks (11-30: glowing green and red eyes); shaders translated again; VICTORY_PAIRED_FOR empty, as play.sh pairs the two since session G
 wide34992|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,71883e40620a567a,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631 VICTORY_PAIRED_FOR=|no|one of the two refused reflection programs, 34992f2b, given the wave-wide form again (the other eleven of the translator list stay without it): what it breaks (11-30: red and green strips on glass); shaders translated again; VICTORY_PAIRED_FOR empty, as play.sh pairs the two since session G
-before|VICTORY_GPU_ONLY=0 VICTORY_WINE_MAP=0 VICTORY_WRITE_TRACK=off VICTORY_WINDOWS_BAR_MB=0 VICTORY_ALIAS_TARGETS=1 WINEFSYNC=0 WINEESYNC=0 WINENTSYNC=0 VICTORY_ALIAS_CAST=0 VICTORY_ALIAS_DIRECT=0 VICTORY_PAIRED_FOR= VICTORY_HEAP= VICTORY_CARD_ALL=0|no|the Linux defaults before 2026-12-01 (no fast waits, no host mmap, guards in place of the kernel noting writes, windows in the PC memory, short-lived targets sharing pages; and none of session G: alias copies through a buffer, the reflection programs in their own form, the system heap, small buffers in the PC memory): what the defaults buy on this PC; on one whose processor is its limit, the most; the two reflection programs are translated again
+before|VICTORY_GPU_ONLY=0 VICTORY_WINE_MAP=0 VICTORY_WRITE_TRACK=off VICTORY_WINDOWS_BAR_MB=0 VICTORY_ALIAS_TARGETS=1 WINEFSYNC=0 WINEESYNC=0 WINENTSYNC=0 VICTORY_ALIAS_CAST=0 VICTORY_ALIAS_DIRECT=0 VICTORY_PAIRED_FOR= VICTORY_HEAP=|no|the Linux defaults before 2026-12-01 (no fast waits, no host mmap, guards in place of the kernel noting writes, windows in the PC memory, short-lived targets sharing pages; and none of session G: alias copies through a buffer, the reflection programs in their own form, the system heap): what the defaults buy on this PC; on one whose processor is its limit, the most; the two reflection programs are translated again
 cardwindows|VICTORY_CARD_WINDOWS_MB=4096|no|up to 4 GB of the title memory its draws read (windows) copied to the card, not 1 GB, where they are not in card memory through the resizable BAR already (the play.sh default; on a PC without one, all of them): on a narrow link (an eGPU, 4 lanes) whether the card waits for the bus; the report card idle and fps
 nobar|VICTORY_WINDOWS_BAR_MB=0|no|windows back in the PC memory, as before 2026-12-01 (play.sh keeps them in card memory the processor writes through a resizable BAR, where the card offers it): what that default buys on this PC, and the RAM it saves (frames.py windows on the framelog: ram_resident_mb)
-alias1|VICTORY_ALIAS_TARGETS=1|no|short-lived render targets and UAV textures sharing 64 KiB pages again, as before 2026-12-01 (play.sh gives each memory of its own): do the coloured strips and the glitter on the boat come back; the card memory it saves (frames.py windows: vram_used_mb)
+alias1|VICTORY_ALIAS_TARGETS=1|no|short-lived render targets and UAV textures sharing 64 KiB pages, as the layer does by default on a card of 20 GB or less (on a larger one it gives each memory of its own): do the coloured strips and the glitter on the boat come back; the card memory it saves (frames.py windows: vram_used_mb)
+alias0|VICTORY_ALIAS_TARGETS=0|no|short-lived targets each in memory of their own on a card of 20 GB or less, where the layer shares their pages by default: the strips, glitter and face mosaic gone, against a world-entry freeze when the 3 GB more puts the textures over their budget (confirmations/025): the first minutes in the world and the report texture queue lines
 native1440|VICTORY_NATIVE_1440P=1|no|the picture made at 2560x1440, not 3840x2160 (less than half the pixels): whether the card is held back by pixels; fps and card idle
 unpaired|VICTORY_PAIRED_FOR=|no|the two reflection programs in their own form again, as before session G (the play.sh default pairs them: 6.5 percent more fps there, no glowing eyes, no mosaic on faces, no glitter on glass): the picture at glass, glasses, faces and eyes; the two are translated again
 pairedest|VICTORY_RAYMISS_KEEP=1 VICTORY_AMBIENT_SPECULAR=1 VICTORY_AMBIENT_SPECULAR_BOUND=1|no|the reflection estimate written over the miss program sky light, with the miss program run, on the paired default (notes/REFLECTIONS-INPUTS-PLAN.md A1): reflections back with no sky glare and no white grain, and no green or purple vehicles; runtime switches only
@@ -123,7 +126,7 @@ widenested|VICTORY_WIDE_NESTED=1|no|a refresh job does its own nested copies in 
 hashbackoff|VICTORY_TEXTURE_HASH_BACKOFF=1|no|quiet guarded textures hashed one turn in 16 (mandy b8bd37111; frame -0.8 to -1.7 ms there): preparing, and textures that change late
 rangememo|VICTORY_RANGE_MEMO=1|no|ranges already compared are not read again (upstream 8ab3c034, 7ada6b27; about 60 MB a frame there): copy and preparing in the report
 library0|VICTORY_LIBRARY=0|no|no host pipeline library: pipelines come from vkd3d-proton and the driver disk cache only (Vice-Tay d9d53e70: under Wine on NVIDIA the library pipelines were compiled again at every launch): the first minute fps and stalls; run it twice in a row
-cardall0|VICTORY_CARD_ALL=0|no|only title buffers of 64 KiB and up given a copy on the card, as before session G (the play.sh default gives every one: 1.1 percent more fps there, within what two baselines differ by, the PC memory at its peak 29.2 GB not 34.0): fps and the RAM peak (frames.py windows: ram_resident_mb)
+cardall|VICTORY_CARD_ALL=1|no|every title buffer given a copy on the card, not only those of 64 KiB and up (in upstream 11-30 benchmark set; session G: 1.1 percent more fps, within the noise, left off for the card memory a 16 GB card lacks): fps, card memory
 pageslots|VICTORY_PAGE_WRITES=1|no|a DirectStorage write also makes the placed textures picked by index under it due again, not only the guarded blocks (watch.rs page_writes, bits 1 and 2; by default a texture slot is checked again only 4, 12, 40, 120 and 400 frames after its upload): grey stand-in assets, missing walls, a cutscene outfit that comes and goes; the report texture queue lines, since bit 2 once flooded the queue
 waterlight0|VICTORY_WATER_LIGHT=0|no|the water two tiled light programs left out (upstream default on 32-lane cards since 11-29): fps at the boat, and how much darker the water looks
 hostfloat|VICTORY_HOST_FLOAT=1|no|max, min, med3 and the legacy multiply written as plain host operations on NVIDIA (foxhound 9b11fac5; heavy lighting programs 4.1 to 0.2 ms in 2 of 4 replays there, a night city drive): fps, the heaviest programs in a gputiming dump; shaders translated again, so its first minutes are slow

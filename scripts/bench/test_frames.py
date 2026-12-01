@@ -546,10 +546,9 @@ class Playtest(unittest.TestCase):
         self.assertEqual(runs["before"], ["VICTORY_GPU_ONLY=0", "VICTORY_WINE_MAP=0", "VICTORY_WRITE_TRACK=off",
                                           "VICTORY_WINDOWS_BAR_MB=0", "VICTORY_ALIAS_TARGETS=1", "WINEFSYNC=0",
                                           "WINEESYNC=0", "WINENTSYNC=0", "VICTORY_ALIAS_CAST=0",
-                                          "VICTORY_ALIAS_DIRECT=0", "VICTORY_PAIRED_FOR=", "VICTORY_HEAP=",
-                                          "VICTORY_CARD_ALL=0"])
+                                          "VICTORY_ALIAS_DIRECT=0", "VICTORY_PAIRED_FOR=", "VICTORY_HEAP="])
         linux = frames.linux_defaults(os.path.join(here, "..", "linux", "play.sh"))
-        for switch in runs["before"][:5] + runs["before"][8:]:
+        for switch in runs["before"][:4] + runs["before"][8:]:
             key, value = switch.split("=", 1)
             self.assertIn(key, linux)
             self.assertNotEqual(linux[key], value)
@@ -558,8 +557,7 @@ class Playtest(unittest.TestCase):
         session_g = (("VICTORY_ALIAS_CAST", "1", "aliascast", "aliascast0", "0"),
                      ("VICTORY_ALIAS_DIRECT", "1", "aliasdirect", "aliasdirect0", "0"),
                      ("VICTORY_PAIRED_FOR", "71883e40620a567a,34992f2b65a789a5", "ssrpaired", "unpaired", ""),
-                     ("VICTORY_HEAP", "mi", "heapmi", "heapsys", ""),
-                     ("VICTORY_CARD_ALL", "1", "cardall", "cardall0", "0"))
+                     ("VICTORY_HEAP", "mi", "heapmi", "heapsys", ""))
         for key, value, gone, undo, off in session_g:
             self.assertEqual(linux[key], value, key)
             self.assertNotIn(gone, runs)
@@ -582,11 +580,18 @@ class Playtest(unittest.TestCase):
         self.assertEqual(linux["VICTORY_WINDOWS_BAR_MB"], "6144")
         self.assertNotIn("windowsbar", runs)
         self.assertEqual(runs["nobar"], ["VICTORY_WINDOWS_BAR_MB=0"])
-        # Short-lived targets in memory of their own cleared the coloured strips in session E: play.sh's
-        # default since, its run gone, and one run that shares their pages again.
-        self.assertEqual(linux["VICTORY_ALIAS_TARGETS"], "0")
+        # Short-lived targets in memory of their own cleared the coloured strips in session E, and took a
+        # 16 GB card's world entry over its texture budget (confirmations/025): the layer decides by the card's
+        # memory, play.sh sets nothing, and one run each way chooses (the before run shares them, as before).
+        self.assertNotIn("VICTORY_ALIAS_TARGETS", linux)
+        with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "alias_rt.rs")) as f:
+            alias_rt = f.read()
+        self.assertIn("const OWN_MEMORY_ABOVE: u64 = 20 << 30;", alias_rt)
+        self.assertIn("None => card == 0 || card <= OWN_MEMORY_ABOVE,", alias_rt)
         self.assertNotIn("pairedalias0", runs)
         self.assertEqual(runs["alias1"], ["VICTORY_ALIAS_TARGETS=1"])
+        self.assertEqual(runs["alias0"], ["VICTORY_ALIAS_TARGETS=0"])
+        self.assertIn("VICTORY_ALIAS_TARGETS=1", runs["before"])
         # The most the alias copies can cost: none made (the picture goes wrong on purpose); a runtime switch.
         self.assertEqual(runs["aliascopy0"], ["VICTORY_ALIAS_COPY=0"])
         # The fork batch of 2026-12-01: one switch each, none in the default or second lists.
@@ -596,7 +601,7 @@ class Playtest(unittest.TestCase):
             "guardbatch": ["VICTORY_GUARD_BATCH=1"], "takeblocks": ["VICTORY_TAKE_BLOCKS=1"],
             "widenested": ["VICTORY_WIDE_NESTED=1"], "hashbackoff": ["VICTORY_TEXTURE_HASH_BACKOFF=1"],
             "rangememo": ["VICTORY_RANGE_MEMO=1"], "library0": ["VICTORY_LIBRARY=0"],
-            "waterlight0": ["VICTORY_WATER_LIGHT=0"],
+            "cardall": ["VICTORY_CARD_ALL=1"], "waterlight0": ["VICTORY_WATER_LIGHT=0"],
             "hostfloat": ["VICTORY_HOST_FLOAT=1"], "floatshort": ["VICTORY_MINMAX_NONZERO=1", "VICTORY_MED3_CLAMP=1"],
             "shadowlit": ["VICTORY_SHADOW_RAYS_LIT=1"], "fenceglobal0": ["VICTORY_UAV_FENCE_GLOBAL=0"],
             "twinbias": ["VICTORY_TWIN_BIAS=1"],
@@ -845,8 +850,11 @@ class PlaySh(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             head, report = head_and_report(d, 1048576)
         for line in ("# VICTORY_WINE_MAP=1", "# VICTORY_GPU_ONLY=1", "# VICTORY_WRITE_TRACK=scan", "# WINEFSYNC=1",
-                     "# VICTORY_WINDOWS_BAR_MB=6144", "# VICTORY_ALIAS_TARGETS=0"):
+                     "# VICTORY_WINDOWS_BAR_MB=6144", "# VICTORY_ALIAS_CAST=1", "# VICTORY_ALIAS_DIRECT=1",
+                     "# VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5", "# VICTORY_HEAP=mi"):
             self.assertIn(line + "\n", head)
+        # Whether short-lived targets share pages is the layer's, by the card it chose (alias_rt.rs).
+        self.assertNotIn("# VICTORY_ALIAS_TARGETS=", head)
         self.assertNotIn("# note:", head)
         # The report counts them as defaults, not as switches of the run's own.
         self.assertIn("switches beyond the defaults: none\n", report)
@@ -857,7 +865,8 @@ class PlaySh(unittest.TestCase):
         self.assertIn("# WINEFSYNC=1\n", head)
         # Windows in card memory through the BAR need no mappings of the host's: on either way.
         self.assertIn("# VICTORY_WINDOWS_BAR_MB=6144\n", head)
-        self.assertIn("# VICTORY_ALIAS_TARGETS=0\n", head)
+        self.assertNotIn("# VICTORY_ALIAS_TARGETS=", head)
+        self.assertIn("# VICTORY_ALIAS_CAST=1\n", head)
         self.assertIn("# note: vm.max_map_count is 65530: VICTORY_WINE_MAP", head)
         self.assertIn("note: vm.max_map_count is 65530: VICTORY_WINE_MAP, VICTORY_GPU_ONLY and VICTORY_WRITE_TRACK stay off", report)
         with tempfile.TemporaryDirectory() as d:
