@@ -491,11 +491,44 @@ const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
+/// Whether a host pipeline library is kept (`VICTORY_LIBRARY=0`: none, every
+/// pipeline comes from the driver and its own disk cache; `1` or unset:
+/// kept, as before).
+///
+/// Vice-Tay d9d53e70 keeps none by default under Wine on an NVIDIA card:
+/// there pipelines made through vkd3d-proton's library missed the driver's
+/// disk cache and were compiled again at every launch (0.4 to 5 fps for the
+/// first 45 s, freezes in new areas, the compiler taking 75 % of the CPU),
+/// while the same pipelines made without it came back from that cache (25.3 s
+/// of compiles, then 0.7 s). Here the default stays until a playtest run
+/// measures it. Without a library the early list is not written either: the
+/// next run starts the pipelines the last run with one listed.
+fn keeps_library(switch: Option<&str>) -> bool {
+    switch.map(str::trim) != Some("0")
+}
+
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
         .get_or_init(|| {
-            let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
+            let host = crate::host::host()?;
+            let switch = std::env::var("VICTORY_LIBRARY").ok();
+            let wine = super::on_wine();
+            let nvidia = wine && crate::indirect::vendor(&host.device) == Some(0x10DE);
+            if !keeps_library(switch.as_deref()) {
+                tracing::info!(
+                    wine,
+                    nvidia,
+                    "no host pipeline library (VICTORY_LIBRARY=0): pipelines come from the driver and its disk cache"
+                );
+                return None;
+            }
+            if nvidia {
+                tracing::info!(
+                    "host pipeline library kept under Wine on an NVIDIA card (VICTORY_LIBRARY=0: none, the driver's disk cache instead)"
+                );
+            }
+            let device = host.device.cast::<ID3D12Device1>().ok()?;
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
             let library = open(&device, blob);
             if library.is_none() {
@@ -1228,6 +1261,18 @@ mod tests {
         let library = unsafe { create(&device, &[]) }.expect("an empty library");
         // SAFETY: a plain query on a live library.
         assert!(unsafe { library.GetSerializedSize() } > 0);
+    }
+
+    /// `VICTORY_LIBRARY=0` keeps no library; anything else, or nothing,
+    /// keeps it, as before (Vice-Tay d9d53e70 keeps none under Wine on
+    /// NVIDIA by default; here the default stays).
+    #[test]
+    fn the_library_is_kept_unless_switched_off() {
+        assert!(keeps_library(None));
+        assert!(keeps_library(Some("1")));
+        assert!(keeps_library(Some("")), "empty is unset");
+        assert!(!keeps_library(Some("0")));
+        assert!(!keeps_library(Some(" 0 ")));
     }
 
     #[test]
