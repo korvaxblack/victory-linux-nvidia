@@ -149,6 +149,23 @@ pub(crate) struct Section {
     pub reads: HashMap<Value, Shape>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`sections_past_on`], for its thread only.
+    static TEST_SECTIONS_PAST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether [`sections`] looks past a saveexec of every lane whose restore is not in the block
+/// (on; `VICTORY_WAVE_SECTIONS_PAST=0`: the scan stops there, as before).
+fn sections_past_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SECTIONS_PAST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_SECTIONS_PAST").is_none_or(|v| v != "0"))
+}
+
 /// Every whole-wave section of `block`, by start index.
 pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
     let insts = &p.blocks[block].insts;
@@ -181,8 +198,16 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
             insts[j].write(Reg::S(EXEC)).is_some()
                 && insts[j].read(Reg::S(saved_code(inst))) == Some(saved)
         });
+        // A saveexec whose restore is not in the block (it lies in a later one) is no section;
+        // the sections after it in the block are still looked for (mandy 709a6bbb1, after
+        // Vice-Tay 17e3e2c: the scan stopped there, and the reductions of every later section
+        // were translated the general way). `VICTORY_WAVE_SECTIONS_PAST=0`: it stops, as before.
         let Some(end) = end else {
-            break;
+            if !sections_past_on() {
+                break;
+            }
+            i += 1;
+            continue;
         };
         let (vec, uni) = simulate(&insts[i + 1..end], wave, saved);
         let mut reads = HashMap::new();
@@ -1335,6 +1360,45 @@ mod tests {
         assert_eq!(found, Some(whole));
         // Lane 0 has the first half's alone: still a lane read.
         assert_eq!(read(0).0, None);
+    }
+
+    /// A saveexec of every lane whose restore is not in the block (it lies in a later one) is
+    /// no section, and the sections after it in the block are still found: the scan used to
+    /// stop at the first unmatched one. (mandy 709a6bbb1, after Vice-Tay 17e3e2c; with
+    /// `VICTORY_WAVE_SECTIONS_PAST=0` it stops, as before.)
+    #[test]
+    fn an_unmatched_saveexec_leaves_the_later_sections_of_its_block() {
+        let total = |w: &[u32], start: usize| {
+            let p = build(w, true);
+            let insts = &p.blocks[0].insts;
+            let saved = insts[start].write(Reg::S(4)).unwrap();
+            let v7 = p
+                .inputs
+                .iter()
+                .find_map(|&(r, v)| (r == Reg::V(7)).then_some(v))
+                .unwrap();
+            // ..., v_readlane_b32 s7, v1, 0; s_mov_b64 exec, s[4:5]; s_endpgm
+            let s7 = insts[insts.len() - 3].write(Reg::S(7)).unwrap();
+            let secs = sections(&p, 0);
+            assert!(
+                start == 0 || !secs.contains_key(&0),
+                "the unmatched saveexec is no section"
+            );
+            let shape = secs
+                .get(&start)
+                .and_then(|sec| sec.shapes.get(&s7).copied());
+            (shape, Shape::Active(Op::Or, v7, saved, 0))
+        };
+        let (alone, want) = total(&WAVE_OR_V7_TO_S7, 0);
+        assert_eq!(alone, Some(want));
+        // s_or_saveexec_b64 s[2:3], -1, restored nowhere in the block
+        let mut w = vec![sop1(2, 0x25, 193)];
+        w.extend(WAVE_OR_V7_TO_S7);
+        let (after, want) = total(&w, 1);
+        assert_eq!(after, Some(want), "the section after an unmatched saveexec");
+        TEST_SECTIONS_PAST.set(Some(false));
+        assert_eq!(total(&w, 1).0, None, "as before");
+        TEST_SECTIONS_PAST.set(None);
     }
 
     /// `WaveActiveSum` of 16-bit floats, as compiled in
