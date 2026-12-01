@@ -2592,7 +2592,7 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
     map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
 }
 
@@ -3654,7 +3654,7 @@ impl Drop for HostTexture {
 /// (never released), for the memory line.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+    PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
 
 /// Moves the host texture to `wanted` (a host texture state); the host
@@ -4381,9 +4381,66 @@ pub(crate) extern "system" fn create_at_address(
 /// The resource is kept for the run (views and lists name its address);
 /// its host texture is let go when nothing names it any more
 /// ([`let_go_idle`]) and made again on the next use.
+///
+/// Asked for every placed view a draw reads, tens of thousands of times a
+/// frame from the recording threads, and never iterated (only looked up,
+/// added to and counted): a hash table under a read-write lock, where a
+/// tree of 18,600 and more 64-byte keys under one mutex was (per-frame
+/// review 2026-12-01). The lookup takes the read lock; making one takes the
+/// write lock and looks again, so two threads that miss at once still make
+/// one resource, as under the one lock.
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static PLACED_TEXTURES: std::sync::RwLock<Placed> =
+    std::sync::RwLock::new(Placed::with_hasher(std::hash::BuildHasherDefault::new()));
+
+/// See [`PLACED_TEXTURES`].
+#[cfg(windows)]
+type Placed =
+    std::collections::HashMap<(u64, [u32; 14]), usize, std::hash::BuildHasherDefault<WordHash>>;
+
+/// A hash for keys made of words, such as [`PLACED_TEXTURES`]' address and
+/// fourteen-word description: eight bytes a round. `crate::host::AddressHash`
+/// takes the bytes [`std::hash::Hasher::write`] is given one at a time, and
+/// an array of `u32` is hashed through `write` as its bytes: 56 rounds for
+/// the description alone, where this takes seven. Each round is a bijection
+/// of the state for a given word, so keys of one shape that differ in any
+/// word never hash alike. Per-frame review 2026-12-01.
+#[cfg(windows)]
+#[derive(Default)]
+struct WordHash(u64);
+
+#[cfg(windows)]
+impl std::hash::Hasher for WordHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut words = bytes.chunks_exact(8);
+        for word in &mut words {
+            let mut w = [0; 8];
+            w.copy_from_slice(word);
+            self.write_u64(u64::from_le_bytes(w));
+        }
+        let rest = words.remainder();
+        if !rest.is_empty() {
+            let mut w = [0; 8];
+            w[..rest.len()].copy_from_slice(rest);
+            // The length in the top byte: a short last word is not taken
+            // for the same word with zeros after it.
+            self.write_u64(u64::from_le_bytes(w) ^ ((rest.len() as u64) << 56));
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        let h = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ (h >> 32);
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
@@ -4468,7 +4525,7 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
     let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
     Some(*found as This)
 }
@@ -4501,7 +4558,6 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`). Diagnostics builds only: without
     // that feature this whole block -- its mutex, its set, and its O(seen
@@ -4522,6 +4578,20 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
+    // (That count was taken under the table's lock before; it reads and
+    // writes only `PLACED_RAW`, under that set's own lock, so it comes out
+    // the same.)
+    let found = PLACED_TEXTURES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(address, *desc))
+        .copied();
+    if let Some(r) = found {
+        return Some(r as This);
+    }
+    // Made under the write lock, looked for again first: another thread
+    // may have made it since the read lock was let go.
+    let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
     if let Some(&r) = map.get(&(address, *desc)) {
         return Some(r as This);
     }
@@ -6720,5 +6790,227 @@ mod framelog_vram_tests {
         let terms = [16_000, 9_000, 700, 1_200, 2_048, 11_520, 11_000, 6_000];
         assert_eq!(framelog_vram_terms(Some(terms)), [700, 1_200, 2_048, 6_000]);
         assert_eq!(framelog_vram_terms(None), [0; 4]);
+    }
+}
+
+/// Tests of the per-frame review 2026-12-01's changes: each against the
+/// code it replaced, kept here as it was.
+#[cfg(all(test, windows))]
+mod per_frame_review {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// A seeded xorshift, for the random cases.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// [`PLACED_TEXTURES`] before the review: a tree under a mutex.
+    type OldPlaced = BTreeMap<(u64, [u32; 14]), usize>;
+
+    /// `texture_at`'s use of the table before the review (the lookup, and
+    /// the insertion of what it made), with `made` for the resource.
+    fn old_texture_at(
+        map: &mut OldPlaced,
+        address: u64,
+        desc: &[u32; 14],
+        made: usize,
+    ) -> (usize, bool) {
+        if let Some(&r) = map.get(&(address, *desc)) {
+            return (r, false);
+        }
+        map.insert((address, *desc), made);
+        (made, true)
+    }
+
+    /// The same on the table as it is now, by the read-then-write steps
+    /// `texture_at` takes.
+    fn new_texture_at(
+        map: &std::sync::RwLock<Placed>,
+        address: u64,
+        desc: &[u32; 14],
+        made: usize,
+    ) -> (usize, bool) {
+        let found = map
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(address, *desc))
+            .copied();
+        if let Some(r) = found {
+            return (r, false);
+        }
+        let mut map = map.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&r) = map.get(&(address, *desc)) {
+            return (r, false);
+        }
+        map.insert((address, *desc), made);
+        (made, true)
+    }
+
+    /// `placed_known`'s and `texture_at_made`'s lookup, as before the review.
+    fn old_placed_known(map: &OldPlaced, address: u64, desc: &[u32; 14]) -> Option<usize> {
+        let mut key = *desc;
+        key[1] = 0;
+        key[13] = 0;
+        map.get(&(address, key))
+            .or_else(|| map.get(&(address, *desc)))
+            .copied()
+    }
+
+    /// The same lookup on the table as it is now.
+    fn new_placed_known(
+        map: &std::sync::RwLock<Placed>,
+        address: u64,
+        desc: &[u32; 14],
+    ) -> Option<usize> {
+        let mut key = *desc;
+        key[1] = 0;
+        key[13] = 0;
+        let map = map.read().unwrap_or_else(|e| e.into_inner());
+        map.get(&(address, key))
+            .or_else(|| map.get(&(address, *desc)))
+            .copied()
+    }
+
+    /// The placed textures' table answers every lookup, insertion and count
+    /// as the tree did, step by step, over random sequences whose keys
+    /// share addresses and differ from each other in single words.
+    #[test]
+    fn the_placed_table_answers_as_the_tree_did() {
+        for seed in 1..=8u64 {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
+            let addresses: Vec<u64> = (0..6)
+                .map(|i| 0x2_0000_0000 + (i << 16) + if i == 5 { 0x40 } else { 0 })
+                .collect();
+            let mut descs: Vec<[u32; 14]> = Vec::new();
+            for _ in 0..12 {
+                let mut d = [0u32; 14];
+                for w in &mut d {
+                    *w = rng.next() as u32;
+                }
+                descs.push(d);
+                // The same with one word other, and with the filler blank.
+                let mut other = d;
+                other[rng.below(14) as usize] ^= 1 << rng.below(32);
+                descs.push(other);
+                let mut blank = d;
+                blank[1] = 0;
+                blank[13] = 0;
+                descs.push(blank);
+            }
+            let mut old = OldPlaced::new();
+            let new = std::sync::RwLock::new(Placed::default());
+            for step in 0..4000usize {
+                let address = addresses[rng.below(addresses.len() as u64) as usize];
+                let desc = descs[rng.below(descs.len() as u64) as usize];
+                match rng.below(3) {
+                    0 => assert_eq!(
+                        new_texture_at(&new, address, &desc, step + 1),
+                        old_texture_at(&mut old, address, &desc, step + 1),
+                        "seed {seed} step {step}"
+                    ),
+                    1 => assert_eq!(
+                        new_placed_known(&new, address, &desc),
+                        old_placed_known(&old, address, &desc)
+                    ),
+                    _ => assert_eq!(
+                        new.read().unwrap().get(&(address, desc)),
+                        old.get(&(address, desc))
+                    ),
+                }
+                assert_eq!(new.read().unwrap().len(), old.len());
+            }
+            let all: OldPlaced = new.read().unwrap().iter().map(|(k, v)| (*k, *v)).collect();
+            assert_eq!(all, old, "seed {seed}");
+        }
+    }
+
+    /// The hash takes a key of an address and a description in nine rounds
+    /// (the address, the array's length, seven pairs of words), and keys
+    /// that differ in one word never hash alike.
+    #[test]
+    fn the_word_hash_takes_a_word_pair_a_round() {
+        use std::hash::{BuildHasher, Hasher};
+        let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+        let build = std::hash::BuildHasherDefault::<WordHash>::default();
+        for _ in 0..2000 {
+            let address = rng.next();
+            let mut desc = [0u32; 14];
+            for w in &mut desc {
+                *w = rng.next() as u32;
+            }
+            let mut by_hand = WordHash::default();
+            by_hand.write_u64(address);
+            by_hand.write_u64(14);
+            for pair in desc.chunks_exact(2) {
+                by_hand.write_u64(u64::from(pair[0]) | (u64::from(pair[1]) << 32));
+            }
+            let hash = build.hash_one((address, desc));
+            assert_eq!(hash, by_hand.finish());
+            let mut other = desc;
+            other[rng.below(14) as usize] ^= 1 << rng.below(32);
+            assert_ne!(build.hash_one((address, other)), hash);
+            assert_ne!(build.hash_one((address ^ (1 << rng.below(64)), desc)), hash);
+        }
+    }
+
+    /// Threads that ask for the same placed textures at once get one
+    /// resource each, the same for all of them, as under the one lock; the
+    /// lookups that never make one find it.
+    #[test]
+    fn placed_textures_asked_at_once_are_made_once() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        const TEXTURES: usize = 8;
+        // 64x64 R8G8B8A8, one level.
+        let desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let bytes = placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays (the textures are kept for the run).
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                bytes * TEXTURES,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as u64;
+        assert_ne!(base, 0);
+        let at = |i: usize| base + (i * bytes) as u64;
+        let seen: Vec<Vec<usize>> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8)
+                .map(|t| {
+                    s.spawn(move || {
+                        let mut got = vec![0; TEXTURES];
+                        for k in 0..TEXTURES {
+                            let i = (k + t) % TEXTURES;
+                            got[i] = texture_at(at(i), &desc).unwrap() as usize;
+                        }
+                        got
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for i in 0..TEXTURES {
+            let made = seen[0][i];
+            assert!(seen.iter().all(|got| got[i] == made), "texture {i}");
+            assert_eq!(placed_known(at(i), &desc), Some(made as This));
+            assert_eq!(texture_at(at(i), &desc), Some(made as This));
+        }
+        let distinct: std::collections::BTreeSet<usize> = seen[0].iter().copied().collect();
+        assert_eq!(distinct.len(), TEXTURES);
     }
 }
