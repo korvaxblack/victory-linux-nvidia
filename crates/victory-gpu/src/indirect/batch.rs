@@ -208,6 +208,17 @@ pub(crate) struct Table {
     known: std::collections::HashMap<(u32, u32, u32), u32>,
 }
 
+thread_local! {
+    /// The lists of the table dropped last on this thread, emptied, for the
+    /// next ([`Table::new`]): a pass is opened up to a thousand times a
+    /// frame, and each table grew its two lists anew (per-frame review
+    /// 2026-12-01).
+    static SPARE: std::cell::Cell<Option<Lists>> = const { std::cell::Cell::new(None) };
+}
+
+/// A table's `times` and `known`.
+type Lists = (Vec<u32>, std::collections::HashMap<(u32, u32, u32), u32>);
+
 impl Table {
     /// A table at `at`, with no job yet.
     ///
@@ -218,7 +229,19 @@ impl Table {
     pub(crate) unsafe fn new(at: *mut u8, base: u32, sources: [u64; SOURCES]) -> Table {
         // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
-        Table { at: at as usize, base, sources, ..Table::default() }
+        // (Empty either way: [`SPARE`] holds them emptied.)
+        let (times, known) = SPARE
+            .try_with(std::cell::Cell::take)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Table {
+            at: at as usize,
+            base,
+            sources,
+            times,
+            known,
+        }
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -256,6 +279,20 @@ impl Table {
             table.write_volatile(i + 1);
         }
         Some(place(i))
+    }
+}
+
+impl Drop for Table {
+    /// Leaves its lists, emptied, for the next table of the thread
+    /// ([`SPARE`]).
+    fn drop(&mut self) {
+        let (mut times, mut known) = (
+            std::mem::take(&mut self.times),
+            std::mem::take(&mut self.known),
+        );
+        times.clear();
+        known.clear();
+        let _ = SPARE.try_with(|spare| spare.set(Some((times, known))));
     }
 }
 
@@ -306,5 +343,92 @@ pub(super) fn record(
             Some(l7) => super::wait(l7, super::COMPUTE, super::READ),
             None => l.ResourceBarrier(&[after]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// [`Table::new`] before the per-frame review of 2026-12-01: new lists
+    /// (`..Table::default()` spelled out, as a type with `Drop` takes no
+    /// such update).
+    ///
+    /// # Safety
+    /// As [`Table::new`].
+    unsafe fn old_new(at: *mut u8, base: u32, sources: [u64; SOURCES]) -> Table {
+        // SAFETY: the caller's.
+        unsafe { at.cast::<u32>().write_volatile(0) };
+        Table { at: at as usize, base, sources, times: Vec::new(), known: Default::default() }
+    }
+
+    /// Tables made one after another on one thread, each on the lists the
+    /// one before left ([`SPARE`]), and new ones as before, given the same
+    /// seeded records (known and not, readable and not, to the table's
+    /// end): the same places, and the same table in memory, every time.
+    #[test]
+    fn a_table_on_spare_lists_places_as_a_new_one() {
+        let mut seed = 0x7AB1_E5EE_D000_0001;
+        let mut old_memory = vec![0u32; TABLE as usize / 4 + 1];
+        let mut new_memory = old_memory.clone();
+        let mut reused = 0;
+        for round in 0..60 {
+            let fill = xorshift(&mut seed) as u32;
+            old_memory.fill(fill);
+            new_memory.fill(fill);
+            let sources = [
+                1 + xorshift(&mut seed) % 3,
+                4,
+                0,
+                5 + xorshift(&mut seed) % 2,
+            ];
+            let base = (xorshift(&mut seed) % 64) as u32 * 256;
+            if round > 0 {
+                let spare = SPARE.take();
+                assert!(
+                    spare
+                        .as_ref()
+                        .is_some_and(|(times, known)| times.is_empty() && known.is_empty())
+                );
+                reused += usize::from(
+                    spare
+                        .as_ref()
+                        .is_some_and(|(times, _)| times.capacity() > 0),
+                );
+                SPARE.set(spare);
+            }
+            // SAFETY: the vectors hold the tables and outlive their use.
+            let (mut old, mut new) = unsafe {
+                (
+                    old_new(old_memory.as_mut_ptr().cast(), base, sources),
+                    Table::new(new_memory.as_mut_ptr().cast(), base, sources),
+                )
+            };
+            for _ in 0..xorshift(&mut seed) % 700 {
+                let r = xorshift(&mut seed);
+                let id = [1, 2, 3, 4, 5, 6, 7, 0][(r % 8) as usize];
+                let offset = match (r >> 8) % 16 {
+                    0 => (r >> 16) % 64 * 4 + 2,
+                    1 => u64::from(u32::MAX) & !3,
+                    2 => 1 << 32,
+                    _ => (r >> 16) % 48 * 4,
+                };
+                let kind = [0, 1, 2, 10, 3][((r >> 40) % 5) as usize];
+                assert_eq!(old.place(id, offset, kind), new.place(id, offset, kind));
+            }
+            assert_eq!(old_memory, new_memory);
+            drop(old);
+            drop(new);
+        }
+        assert!(reused > 30, "the lists were taken again");
     }
 }
