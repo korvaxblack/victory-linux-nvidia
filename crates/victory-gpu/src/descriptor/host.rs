@@ -723,15 +723,25 @@ pub(crate) fn read_all(start: u64) {
 /// three read by the same frame's draws, run 188). What is there of a
 /// texture ends where the next one starts.
 /// No host heap is needed, so it is tested without one.
+///
+/// The maps by slot hash a slot number in one step of
+/// [`crate::host::AddressHash`] instead of SipHash's rounds: a few lookups
+/// for every placed texture view the title writes, thousands a frame
+/// (per-frame review 2026-12-01). Neither is gone through in order. The
+/// hasher is a parameter only so that the tests run this code with the one
+/// it had.
+pub(crate) type Spans = SpansWith<std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+/// [`Spans`], with the hasher `S` for the maps by slot.
 #[derive(Default)]
-pub(crate) struct Spans {
+pub(crate) struct SpansWith<S> {
     /// When a newer view makes an older one stale.
     rule: Rule,
     by_start: std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>)>,
-    by_slot: std::collections::HashMap<u32, u64>,
+    by_slot: std::collections::HashMap<u32, u64, S>,
     /// The level each slot's view starts at, and where what it is read from
     /// ends ([`Spans::shows`]).
-    first: std::collections::HashMap<u32, (u32, u64)>,
+    first: std::collections::HashMap<u32, (u32, u64), S>,
     /// The bytes a placed texture takes, by resource description: worked
     /// out once for each (a title writes the views of a few thousand
     /// descriptions, thousands of times a frame).
@@ -777,7 +787,7 @@ fn heads_meet(a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
     high < low.saturating_add(HEAD.min(low_end.saturating_sub(low)))
 }
 
-impl Spans {
+impl<S: std::hash::BuildHasher> SpansWith<S> {
     /// The bytes of title memory a placed texture with the resource
     /// description `desc` takes (`crate::resource::placed_bytes`).
     fn bytes(&mut self, desc: &[u32; 14]) -> Option<u64> {
@@ -4148,6 +4158,7 @@ impl HostHeap {
         if self.sampler {
             return None;
         }
+        let key = listed_key(words);
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
@@ -4164,8 +4175,8 @@ impl HostHeap {
             // this recording made it (another texture at its memory, or a
             // draw that writes the source: [`view_cast_serial`]): made
             // again in its place, or no more listed if it cannot be.
-            let stale_at = views.cast_serials.get(&words).and_then(|&was| {
-                let made = views.made.get(&words)?;
+            let stale_at = views.cast_serials.get(&key).and_then(|&was| {
+                let made = views.made.get(&key)?;
                 (view_cast_serial(&made.view) != Some(was)).then(|| (made.at, made.view.clone()))
             });
             if let Some((at, view)) = stale_at {
@@ -4174,21 +4185,21 @@ impl HostHeap {
                 let Some(kept) = kept else {
                     // (Its place stays its own: asked again, made again.)
                     null_for(&view, views.slot(at));
-                    if let Some(made) = views.made.get_mut(&words) {
+                    if let Some(made) = views.made.get_mut(&key) {
                         made.kept = None;
                         made.twin = false;
                         made.listed.ready = (0, 0, false);
                     }
-                    views.cast_serials.insert(words, u64::MAX);
+                    views.cast_serials.insert(key, u64::MAX);
                     return None;
                 };
-                if let Some(made) = views.made.get_mut(&words) {
+                if let Some(made) = views.made.get_mut(&key) {
                     made.kept = kept;
                     made.listed.ready = (0, 0, false);
                 }
                 match cast_serial {
-                    Some(serial) => views.cast_serials.insert(words, serial),
-                    None => views.cast_serials.remove(&words),
+                    Some(serial) => views.cast_serials.insert(key, serial),
+                    None => views.cast_serials.remove(&key),
                 };
             }
             let emit = |made: &ListView, views: &ListViews| -> Listed {
@@ -4205,7 +4216,7 @@ impl HostHeap {
                 self.keep_ref(index, made.kept.as_ref());
                 made.listed
             };
-            if let Some(made) = views.made.get(&words) {
+            if let Some(made) = views.made.get(&key) {
                 return Some(emit(made, views));
             }
             let view = super::view_at(words[1], words[2])?;
@@ -4221,7 +4232,7 @@ impl HostHeap {
             let stride_word = with_twin_bias(view_stride_word(&view), take_twin_bias());
             let kept = kept?;
             if let Some(serial) = cast_serial {
-                views.cast_serials.insert(words, serial);
+                views.cast_serials.insert(key, serial);
             }
             let listed = Listed {
                 kind: crate::draw::view_kind(&view),
@@ -4231,7 +4242,7 @@ impl HostHeap {
             };
             let entry = ListView { view, at, twin, stride_word, kept, listed };
             let result = emit(&entry, views);
-            views.made.insert(words, entry);
+            views.made.insert(key, entry);
             Some(result)
         })
     }
@@ -9000,14 +9011,22 @@ struct ListViews {
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// By [`listed_key`].
+    made: FastMap<u64, ListView>,
     /// Of those, R9G9B9E5 views read in place: the serial of the host copy
     /// each was made on ([`view_cast_serial`]).
-    cast_serials: std::collections::HashMap<
-        [u32; 3],
-        u64,
-        std::hash::BuildHasherDefault<crate::host::AddressHash>,
-    >,
+    cast_serials: FastMap<u64, u64>,
+}
+
+/// The key in [`ListViews`] of the record `words`: its view's number and
+/// generation. Every record a list's tables hold is a view's
+/// (`crate::descriptor::record_at`), so its first word is the same tag
+/// for all; keyed by all three words, each key was thirteen steps of
+/// [`crate::host::AddressHash`], a byte at a time, where these two are
+/// one (per-frame review 2026-12-01).
+fn listed_key(words: [u32; 3]) -> u64 {
+    debug_assert_eq!(words[0], VIEW_TAG);
+    u64::from(words[1]) | u64::from(words[2]) << 32
 }
 
 impl ListViews {
@@ -9053,7 +9072,7 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
+        views.made.get(&listed_key(words)).map(|m| m.view.clone())
     })
 }
 
@@ -9061,7 +9080,7 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
         if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&words)
+            && let Some(made) = views.made.get_mut(&listed_key(words))
         {
             made.listed = listed;
         }
@@ -9072,6 +9091,207 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+#[cfg(test)]
+mod spans_hasher_tests {
+    use super::*;
+
+    /// [`Spans`] before the per-frame review of 2026-12-01: the same code,
+    /// its maps by slot on std's hasher.
+    type OldSpans = SpansWith<std::collections::hash_map::RandomState>;
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// What one holds, in an order of its own.
+    fn held<S: std::hash::BuildHasher>(
+        spans: &SpansWith<S>,
+    ) -> (
+        Vec<(u64, (u64, Vec<u32>))>,
+        std::collections::BTreeMap<u32, u64>,
+        std::collections::BTreeMap<u32, (u32, u64)>,
+    ) {
+        (
+            spans
+                .by_start
+                .iter()
+                .map(|(&at, (end, slots))| (at, (*end, slots.iter().copied().collect())))
+                .collect(),
+            spans.by_slot.iter().map(|(&k, &v)| (k, v)).collect(),
+            spans.first.iter().map(|(&k, &v)| (k, v)).collect(),
+        )
+    }
+
+    /// Model test: the same seeded views written and made (newer and not),
+    /// levels shown, slots forgotten and asked about, under each rule, on
+    /// the spans as before and on [`Spans`]: every answer, and all they
+    /// hold, the same after every step.
+    #[test]
+    fn spans_answer_as_on_the_old_hasher() {
+        let mut seed = 0x5BA4_5000_0000_0001;
+        for rule in [Rule::Start, Rule::Overlap, Rule::Never] {
+            let mut old = OldSpans {
+                rule,
+                ..Default::default()
+            };
+            let mut new = Spans {
+                rule,
+                ..Default::default()
+            };
+            let (mut stale, mut most) = (0, 0);
+            for _ in 0..6000 {
+                let r = xorshift(&mut seed);
+                let index = ((r >> 8) % 48) as u32;
+                // Starts a few blocks apart, at times within a head, or 0.
+                let start = match (r >> 16) % 8 {
+                    0 => 0,
+                    1 => (r >> 24) % 64 * 0x1000 + 0x100,
+                    _ => (r >> 24) % 64 * 0x1000,
+                };
+                let len = [0, 0x100, 0x1000, 0x2000, 0x2c000][((r >> 32) % 5) as usize];
+                let end = start + len;
+                match r % 10 {
+                    0..=3 => {
+                        let newer = (r >> 40).is_multiple_of(2);
+                        let made_stale = old.note(index, start, end, newer);
+                        stale += made_stale.len();
+                        assert_eq!(made_stale, new.note(index, start, end, newer));
+                    }
+                    4 => {
+                        let first = ((r >> 40) % 4) as u32;
+                        old.shows(index, first, end);
+                        new.shows(index, first, end);
+                    }
+                    5 => {
+                        old.forget(index);
+                        new.forget(index);
+                    }
+                    6 => {
+                        assert_eq!(old.reaches(index, start), new.reaches(index, start));
+                        assert_eq!(old.first_viewed(start), new.first_viewed(start));
+                    }
+                    7 => {
+                        assert_eq!(old.slots_in(start, end), new.slots_in(start, end));
+                        assert_eq!(old.overlapping(start, end), new.overlapping(start, end));
+                    }
+                    8 => {
+                        assert_eq!(old.slots_holding(start, end), new.slots_holding(start, end));
+                        // (Asked of a span past its head, as its callers do.)
+                        if len >= HEAD {
+                            assert_eq!(old.next_start(start, end), new.next_start(start, end));
+                        }
+                    }
+                    _ => assert_eq!(old.slots_at(start), new.slots_at(start)),
+                }
+                assert_eq!(held(&old), held(&new));
+                most = most.max(new.by_slot.len());
+            }
+            // (The runs reach views made stale and many slots held.)
+            assert!(
+                rule == Rule::Never || stale > 100,
+                "{rule:?}: {stale} made stale"
+            );
+            assert!(most > 16, "{rule:?}: {most} slots held at most");
+        }
+    }
+}
+
+#[cfg(test)]
+mod listed_key_tests {
+    use super::*;
+
+    /// The maps of [`ListViews`] before the per-frame review of 2026-12-01:
+    /// keyed by the record's three words.
+    type OldMap<V> = std::collections::HashMap<
+        [u32; 3],
+        V,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >;
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[test]
+    fn records_that_differ_have_keys_that_differ() {
+        let edges = [0, 1, 2, 0x7fff_ffff, 0x8000_0000, u32::MAX - 1, u32::MAX];
+        let mut keys = std::collections::HashSet::new();
+        for i in edges {
+            for generation in edges {
+                assert_eq!(listed_key([VIEW_TAG, i, generation]) as u32, i);
+                assert_eq!(
+                    (listed_key([VIEW_TAG, i, generation]) >> 32) as u32,
+                    generation
+                );
+                assert!(keys.insert(listed_key([VIEW_TAG, i, generation])));
+            }
+        }
+    }
+
+    /// The same seeded operations on a map keyed as before (the record's
+    /// words) and on one keyed by [`listed_key`]: every result, and the
+    /// length, the same after every step, and the same records held at
+    /// the end of each round.
+    #[test]
+    fn keyed_by_view_and_generation_as_by_the_words() {
+        let mut seed = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..4 {
+            let mut old: OldMap<u64> = Default::default();
+            let mut new: FastMap<u64, u64> = Default::default();
+            for step in 0..5000u32 {
+                let r = xorshift(&mut seed);
+                // A few views and generations, met again and again, and
+                // at times the ends of the range.
+                let i = match r % 8 {
+                    0 => u32::MAX - (r >> 8) as u32 % 3,
+                    1 => 0,
+                    _ => (r >> 8) as u32 % 64,
+                };
+                let generation = match (r >> 20) % 8 {
+                    0 => u32::MAX,
+                    1 => 0,
+                    _ => (r >> 24) as u32 % 4,
+                };
+                let words = [VIEW_TAG, i, generation];
+                let key = listed_key(words);
+                let value = r >> 32;
+                match (r >> 40) % 8 {
+                    0 | 1 => assert_eq!(old.get(&words), new.get(&key)),
+                    2 | 3 => assert_eq!(old.insert(words, value), new.insert(key, value)),
+                    4 => assert_eq!(old.remove(&words), new.remove(&key)),
+                    5 => {
+                        let (a, b) = (old.get_mut(&words), new.get_mut(&key));
+                        assert_eq!(a.as_deref(), b.as_deref());
+                        if let (Some(a), Some(b)) = (a, b) {
+                            *a = a.wrapping_add(value);
+                            *b = b.wrapping_add(value);
+                        }
+                    }
+                    6 if step % 1500 == 1499 => {
+                        old.clear();
+                        new.clear();
+                    }
+                    _ => assert_eq!(old.contains_key(&words), new.contains_key(&key)),
+                }
+                assert_eq!(old.len(), new.len());
+            }
+            for (words, value) in &old {
+                assert_eq!(new.get(&listed_key(*words)), Some(value));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

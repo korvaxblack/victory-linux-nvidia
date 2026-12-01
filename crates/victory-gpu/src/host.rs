@@ -588,7 +588,94 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    gather(&RETIRING, &RETIRED, (started, Retired::Resource(object)));
+}
+
+/// Puts `entry` with what this thread gathers for `queue` ([`Gathered`]),
+/// or straight into `queue` once the thread's gathering is gone (the
+/// thread is ending).
+fn gather<T: 'static>(
+    gathering: &'static std::thread::LocalKey<std::cell::RefCell<Gathered<T>>>,
+    queue: &'static Mutex<std::collections::VecDeque<(u64, T)>>,
+    entry: (u64, T),
+) {
+    let mut entry = Some(entry);
+    let _ = gathering.try_with(|gathered| {
+        if let Some(entry) = entry.take() {
+            gathered.borrow_mut().push(entry);
+        }
+    });
+    if let Some(entry) = entry {
+        queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(entry);
+    }
+}
+
+/// The most [`retire_resource`] entries a thread gathers before it moves
+/// them into [`RETIRED`].
+const RETIRING_MOST: usize = 64;
+
+/// Entries for a queue shared by every thread ([`RETIRED`]), gathered by
+/// one thread and moved there in order under one lock: when
+/// [`RETIRING_MOST`] are gathered, when the thread asks
+/// ([`flush_retired`]), and when the thread ends.
+struct Gathered<T: 'static> {
+    queue: &'static Mutex<std::collections::VecDeque<(u64, T)>>,
+    entries: Vec<(u64, T)>,
+}
+
+impl<T: 'static> Gathered<T> {
+    const fn new(queue: &'static Mutex<std::collections::VecDeque<(u64, T)>>) -> Self {
+        Gathered {
+            queue,
+            entries: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, entry: (u64, T)) {
+        self.entries.push(entry);
+        if self.entries.len() >= RETIRING_MOST {
+            self.hand_over();
+        }
+    }
+
+    /// Moves what is gathered to the end of the queue, in order.
+    fn hand_over(&mut self) {
+        if !self.entries.is_empty() {
+            self.queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(self.entries.drain(..));
+        }
+    }
+}
+
+impl<T: 'static> Drop for Gathered<T> {
+    fn drop(&mut self) {
+        self.hand_over();
+    }
+}
+
+thread_local! {
+    /// This thread's [`retire_resource`] entries not yet in [`RETIRED`].
+    /// A descriptor slot made for a draw replaces another resource almost
+    /// every time, some 100,000 a frame, and each was a lock of the queue
+    /// every recording thread shares (per-frame review 2026-12-01). An
+    /// entry keeps its submission number: moved later, it is dropped later
+    /// than it could be, never sooner ([`bury`]), as one of a thread that
+    /// another overtook already is. Moved at the end of a draw's tables
+    /// (`crate::draw::State::tables`), at the title's `Close` of a list,
+    /// by the thread that buries, and when the thread ends.
+    static RETIRING: std::cell::RefCell<Gathered<Retired>> =
+        const { std::cell::RefCell::new(Gathered::new(&RETIRED)) };
+}
+
+/// Moves this thread's gathered [`retire_resource`] entries into
+/// [`RETIRED`] ([`RETIRING`]).
+pub(crate) fn flush_retired() {
+    let _ = RETIRING.try_with(|gathered| gathered.borrow_mut().hand_over());
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -607,8 +694,10 @@ fn bury_lag() -> u64 {
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
+/// those is dropped a little later than it could be. What this thread
+/// gathered goes in first ([`RETIRING`]).
 fn bury(finished: u64) {
+    flush_retired();
     let finished = finished.saturating_sub(bury_lag());
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -624,6 +713,143 @@ fn bury(finished: u64) {
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+mod retiring_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    type Queue = Mutex<VecDeque<(u64, u64)>>;
+
+    /// How `retire_resource` queued an entry before the per-frame review of
+    /// 2026-12-01 (its last line, with the queue named): straight in.
+    fn old_retire_resource_queueing(queue: &Queue, entry: (u64, u64)) {
+        queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(entry);
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// The entries of `thread` (tagged `thread << 32 | n`) in `queue`, in
+    /// the queue's order.
+    fn of_thread(queue: &Queue, thread: u64) -> Vec<(u64, u64)> {
+        queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.1 >> 32 == thread)
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn gathering_hands_over_at_the_most_on_asking_and_at_the_end() {
+        static OLD: Queue = Mutex::new(VecDeque::new());
+        static NEW: Queue = Mutex::new(VecDeque::new());
+        thread_local! {
+            static GATHERING: RefCell<Gathered<u64>> =
+                const { RefCell::new(Gathered::new(&NEW)) };
+        }
+        std::thread::spawn(|| {
+            let gathered = || GATHERING.with(|g| g.borrow().entries.len());
+            // Nothing gathered: asking moves nothing.
+            GATHERING.with(|g| g.borrow_mut().hand_over());
+            assert!(NEW.lock().unwrap().is_empty());
+            for n in 0..RETIRING_MOST as u64 - 1 {
+                old_retire_resource_queueing(&OLD, (n, n));
+                gather(&GATHERING, &NEW, (n, n));
+            }
+            assert!(NEW.lock().unwrap().is_empty());
+            assert_eq!(gathered(), RETIRING_MOST - 1);
+            // The 64th moves all of them, in order.
+            let n = RETIRING_MOST as u64 - 1;
+            old_retire_resource_queueing(&OLD, (n, n));
+            gather(&GATHERING, &NEW, (n, n));
+            assert_eq!(gathered(), 0);
+            assert_eq!(*NEW.lock().unwrap(), *OLD.lock().unwrap());
+            // Asked: what is gathered goes.
+            for n in 64..70 {
+                old_retire_resource_queueing(&OLD, (n / 2, n));
+                gather(&GATHERING, &NEW, (n / 2, n));
+            }
+            assert_eq!(gathered(), 6);
+            GATHERING.with(|g| g.borrow_mut().hand_over());
+            assert_eq!(*NEW.lock().unwrap(), *OLD.lock().unwrap());
+            // Left gathered: the thread's end moves them.
+            for n in 70..75 {
+                old_retire_resource_queueing(&OLD, (1, n));
+                gather(&GATHERING, &NEW, (1, n));
+            }
+            assert_eq!(NEW.lock().unwrap().len(), 70);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(*NEW.lock().unwrap(), *OLD.lock().unwrap());
+    }
+
+    /// Threads retiring side by side at random: each thread's entries reach
+    /// the queue with their numbers and in their order as they did
+    /// straight; between hand-overs the queue holds a beginning of them,
+    /// and fewer than [`RETIRING_MOST`] wait.
+    #[test]
+    fn gathered_entries_reach_the_queue_as_they_did_straight() {
+        static OLD: Queue = Mutex::new(VecDeque::new());
+        static NEW: Queue = Mutex::new(VecDeque::new());
+        thread_local! {
+            static GATHERING: RefCell<Gathered<u64>> =
+                const { RefCell::new(Gathered::new(&NEW)) };
+        }
+        let threads: Vec<_> = (1..=4u64)
+            .map(|thread| {
+                std::thread::spawn(move || {
+                    let mut seed = 0x9E37_79B9_7F4A_7C15 ^ (thread * 0x1234_5678_9ABC);
+                    let mut stamp = 0u64;
+                    for n in 0..1500u64 {
+                        let r = xorshift(&mut seed);
+                        let asked = r.is_multiple_of(23);
+                        if asked {
+                            GATHERING.with(|g| g.borrow_mut().hand_over());
+                        } else {
+                            // Numbers mostly rising, at times an older one
+                            // (threads that overtake each other).
+                            stamp += (r >> 8) % 3;
+                            let at = stamp.saturating_sub((r >> 16) % 2);
+                            old_retire_resource_queueing(&OLD, (at, thread << 32 | n));
+                            gather(&GATHERING, &NEW, (at, thread << 32 | n));
+                        }
+                        let gathered = GATHERING.with(|g| g.borrow().entries.len());
+                        assert!(gathered < RETIRING_MOST);
+                        if asked || n.is_multiple_of(50) {
+                            let (new, old) = (of_thread(&NEW, thread), of_thread(&OLD, thread));
+                            assert_eq!(new.len() + gathered, old.len());
+                            assert_eq!(new[..], old[..new.len()]);
+                            if asked {
+                                assert_eq!(new, old);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(NEW.lock().unwrap().len(), OLD.lock().unwrap().len());
+        for thread in 1..=4 {
+            assert_eq!(of_thread(&NEW, thread), of_thread(&OLD, thread));
+        }
+    }
+}
 
 /// What the layer did to the host's objects lately, newest last (sweeps
 /// that let host copies go, pipeline library calls, saves and trims): said
@@ -1434,8 +1660,10 @@ pub(crate) struct HostList {
     /// back when the list is reset (every submission of it has run).
     /// With it, when its allocator was made ([`allocator_trim`]).
     prelude: Mutex<Option<(Prelude, u64)>>,
-    /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// The pipelines the list binds, for reports of slow submissions: their
+    /// names, shared with the pipelines (per-frame review 2026-12-01: a copy
+    /// of each made per list before), which order and print as the text.
+    pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<std::sync::Arc<str>>>>,
     /// What its indirect executions ran, for the report of a removed device.
     #[cfg(feature = "diagnostics")]
     indirects: indirects::Shared,
@@ -1642,9 +1870,18 @@ const STAMPS: u32 = 4096;
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
+/// [`HostList::states`]: by host copy (its `Arc` pointer), the states the
+/// list starts and ends it in, and the copy. With the hash for addresses of
+/// ours, where std's SipHash was (per-frame review 2026-12-01): asked for
+/// every texture transition a list records. Its order reaches the prelude's
+/// barriers (`HostList::prelude`) and `two_queues::probe`; neither depends
+/// on it (one barrier per copy, in one call, from that entry alone; the
+/// probe sorts what it collects and ORs the rest), and std's order was
+/// random per process anyway.
 type States = std::collections::HashMap<
     usize,
     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
+    std::hash::BuildHasherDefault<AddressHash>,
 >;
 
 /// What a list does with a depth texture that has a colour twin
@@ -2084,7 +2321,7 @@ static LIST_NOTES: Mutex<
         u32,
         (
             std::sync::Weak<Mutex<Vec<Note>>>,
-            std::sync::Weak<Mutex<std::collections::BTreeSet<String>>>,
+            std::sync::Weak<Mutex<std::collections::BTreeSet<std::sync::Arc<str>>>>,
             std::sync::Weak<Mutex<indirects::Indirects>>,
         ),
     >,
@@ -2097,6 +2334,102 @@ fn list_number(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("victory host list ")?;
     let digits = rest.split(' ').next()?;
     (rest.len() == digits.len() || rest[digits.len()..].starts_with(" (")).then(|| digits.parse().ok()).flatten()
+}
+
+/// Notes `name` in a list's pipelines ([`HostList::used_pipeline`]), the
+/// first time: the pipeline's own name, shared (per-frame review 2026-12-01:
+/// a copy of the text before, some 2,000-3,000 a frame, one per pipeline a
+/// list binds). A shared name orders, compares and prints as its text.
+fn note_pipeline(pipelines: &mut std::collections::BTreeSet<std::sync::Arc<str>>, name: &std::sync::Arc<str>) {
+    if !pipelines.contains(&**name) {
+        pipelines.insert(name.clone());
+    }
+}
+
+/// The pipelines of lists, each once, in order: for the reports of slow
+/// submissions.
+fn pipelines_of<'a>(
+    lists: impl Iterator<Item = &'a Mutex<std::collections::BTreeSet<std::sync::Arc<str>>>>,
+) -> std::collections::BTreeSet<std::sync::Arc<str>> {
+    lists.flat_map(|p| p.lock().unwrap_or_else(|e| e.into_inner()).clone()).collect()
+}
+
+/// Tests of the per-frame review 2026-12-01's shared pipeline names.
+#[cfg(test)]
+mod pipeline_names_review {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    /// `HostList::used_pipeline` before the review, on its set.
+    fn old_used_pipeline(pipelines: &mut BTreeSet<String>, name: &str) {
+        if !pipelines.contains(name) {
+            pipelines.insert(name.to_owned());
+        }
+    }
+
+    /// The reports' union of the lists' pipelines before the review.
+    fn old_pipelines_of(lists: &[Mutex<BTreeSet<String>>]) -> BTreeSet<String> {
+        lists.iter().flat_map(|l| l.lock().unwrap_or_else(|e| e.into_inner()).clone()).collect()
+    }
+
+    /// Random binds of random names (as pipelines are named, and with
+    /// quotes, backslashes, control and wide characters, names that are
+    /// prefixes of others, the empty one) into a few lists, the same on
+    /// sets of copies and of shared names; after every bind each list's set
+    /// holds the same names in the same order, and every report's text is
+    /// the same: the device-removed report's (`{:?}` of one list's), the
+    /// slow submission's (`{:?}` of the union) and the card-wait line's
+    /// (its first 1,200 characters). Lists are emptied now and then, as a
+    /// reset does.
+    #[test]
+    fn the_reports_name_the_same_pipelines_in_the_same_words() {
+        let mut state = 0xA076_1D64_78BD_642F_u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let pieces = ["vertex ", "pixel ", "mesh ", "compute ", "-mask", "\"", "\\", "\n", "\u{0}", "é", "日本", " ", "a", ""];
+        let names: Vec<Arc<str>> = (0..200)
+            .map(|i| {
+                let mut name = match i % 3 {
+                    0 => format!("[vertex {:016x}, pixel {:016x}]", next(u64::MAX), next(u64::MAX)),
+                    1 => format!("[compute {:016x}]", next(u64::MAX)),
+                    _ => String::new(),
+                };
+                for _ in 0..next(4) {
+                    name.push_str(pieces[next(pieces.len() as u64) as usize]);
+                }
+                Arc::from(name)
+            })
+            .collect();
+        let lists = 6;
+        let old: Vec<Mutex<BTreeSet<String>>> = (0..lists).map(|_| Mutex::default()).collect();
+        let new: Vec<Mutex<BTreeSet<Arc<str>>>> = (0..lists).map(|_| Mutex::default()).collect();
+        for step in 0..5000 {
+            let list = next(lists as u64) as usize;
+            if next(200) == 0 {
+                old[list].lock().unwrap().clear();
+                new[list].lock().unwrap().clear();
+            } else {
+                let name = &names[next(names.len() as u64) as usize];
+                old_used_pipeline(&mut old[list].lock().unwrap(), name);
+                note_pipeline(&mut new[list].lock().unwrap(), name);
+            }
+            let (was, now) = (old[list].lock().unwrap(), new[list].lock().unwrap());
+            assert!(was.iter().map(String::as_str).eq(now.iter().map(|n| &**n)), "step {step}");
+            assert_eq!(format!(", its pipelines {was:?}"), format!(", its pipelines {now:?}"), "step {step}");
+            drop((was, now));
+            if step % 50 == 0 {
+                let (was, now) = (old_pipelines_of(&old), pipelines_of(new.iter()));
+                let (was, now) = (format!("{lists} lists, pipelines {was:?}"), format!("{lists} lists, pipelines {now:?}"));
+                assert_eq!(was, now, "step {step}");
+                assert_eq!(was.chars().take(1200).collect::<String>(), now.chars().take(1200).collect::<String>());
+            }
+        }
+    }
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -2930,8 +3263,12 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
-    /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    /// Textures whose contents the list brings up to date
+    /// ([`HostList::first_use`], [`HostList::used`]): asked for every
+    /// texture a draw reads, and never iterated, so with the hash for
+    /// addresses as the sets above, where std's SipHash was (per-frame
+    /// review 2026-12-01).
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -2978,14 +3315,396 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
     }
-}
 
-impl Drop for Deferred {
-    fn drop(&mut self) {
+    /// What dropping it gives back (`Drop for Deferred`): the chunks of
+    /// upload memory to their pools, and its upload buffers' count and
+    /// bytes out of [`ALIVE`].
+    fn give_back(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_uploads(std::mem::take(&mut self.pooled));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+    }
+
+    /// Empties it for a list's next recording ([`HostList::reset`]), as a
+    /// new one in its place did, keeping the room its collections have.
+    /// Replacing it every reset of every list let go of the memory of its
+    /// twelve lists and five tables, which the next recording made anew
+    /// (per-frame review 2026-12-01).
+    ///
+    /// The same happens, in the same order: what `Drop for Deferred` does
+    /// ([`Deferred::give_back`]), then each field emptied in the order of
+    /// its declaration, which is the order a drop drops them in (a list's
+    /// elements first to last, as its drop does). What is left equals
+    /// `Deferred::default()`, which has no effects to make (no field has a
+    /// hash state of its own to seed). Its own drop later gives back
+    /// nothing, as a new one's did.
+    fn clear(&mut self) {
+        self.give_back();
+        // Every field by name: one added later must be added here.
+        let Self {
+            copies,
+            uploads,
+            pooled,
+            plane_uploads,
+            prelude_uploads,
+            detiles,
+            upload_bytes,
+            kept,
+            bound,
+            refreshed,
+            gpu_written,
+            filled,
+            textures,
+            writes,
+            backs,
+            back_wanted,
+            texture_backs,
+            budget_zeroed,
+            indirect_readable,
+            placed_written,
+            placed_cbv,
+        } = self;
+        copies.clear();
+        uploads.clear();
+        pooled.clear();
+        plane_uploads.clear();
+        prelude_uploads.clear();
+        detiles.clear();
+        *upload_bytes = 0;
+        kept.clear();
+        bound.clear();
+        refreshed.clear();
+        gpu_written.clear();
+        filled.clear();
+        textures.clear();
+        writes.clear();
+        backs.clear();
+        back_wanted.clear();
+        texture_backs.clear();
+        *budget_zeroed = false;
+        *indirect_readable = 0;
+        placed_written.clear();
+        *placed_cbv = None;
+    }
+}
+
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        self.give_back();
+    }
+}
+
+/// Tests of the per-frame review 2026-12-01's changes to a list's tables
+/// ([`States`], [`Deferred`]): each against the code it replaced.
+#[cfg(test)]
+mod deferred_review {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+
+    /// A seeded xorshift, for the random cases.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// A host copy as `HostList::prelude` reads it from the list's states.
+    struct HostCopy {
+        id: usize,
+        state: AtomicU32,
+        aliased_rt: bool,
+    }
+
+    /// `HostList::prelude`'s two uses of the list's states, as they are
+    /// there, on stand-ins: the aliasing barriers (by copy) and the
+    /// transitions (copy, from, to), in the table's order.
+    fn prelude_barriers<S: std::hash::BuildHasher>(
+        states: &HashMap<usize, (u32, u32, Arc<HostCopy>), S>,
+        copying: &HashMap<usize, u32>,
+    ) -> (Vec<usize>, Vec<(usize, u32, u32)>) {
+        let mut aliasing = Vec::new();
+        for (_, _, copy) in states.values() {
+            if copy.aliased_rt {
+                aliasing.push(copy.id);
+            }
+        }
+        let barriers = states
+            .iter()
+            .filter_map(|(key, (first, last, copy))| {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                let real = if copying.is_empty() {
+                    real
+                } else {
+                    copying.get(key).copied().unwrap_or(real)
+                };
+                (real != *first).then(|| (copy.id, real, *first))
+            })
+            .collect();
+        (aliasing, barriers)
+    }
+
+    /// The prelude gives the same barriers, as a set, and leaves every
+    /// copy in the same state, whether the list's states are hashed with
+    /// std's SipHash or with the hash for addresses: only their order in
+    /// the one call differs, which was random per process before. Random
+    /// lists of up to 300 copies, with and without copies of twins and
+    /// uploads (`copying`) in the prelude.
+    #[test]
+    fn the_prelude_gives_the_same_barriers_whatever_the_hash() {
+        for seed in 1..=40u64 {
+            let mut rng = Rng(0x8EBC_6AF0_9C88_C6E3 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let n = rng.below(300) as usize;
+            // Keys as the list's: the copies' addresses, one each.
+            let copies: Vec<(usize, u32, u32, u32, bool)> = (0..n)
+                .map(|i| {
+                    let state = |rng: &mut Rng| {
+                        [0, 0x8, 0x40 | 0x80, 0x400, 0x800, 0x10][rng.below(6) as usize]
+                    };
+                    (
+                        0x2_6000_0000 + i * 0xC0,
+                        state(&mut rng),
+                        state(&mut rng),
+                        state(&mut rng),
+                        rng.below(5) == 0,
+                    )
+                })
+                .collect();
+            let copying: HashMap<usize, u32> = if rng.below(2) == 0 {
+                HashMap::new()
+            } else {
+                copies
+                    .iter()
+                    .filter(|_| rng.below(4) == 0)
+                    .map(|c| (c.0, 0x400))
+                    .collect()
+            };
+            let run = |sip: bool| {
+                let made: Vec<Arc<HostCopy>> = copies
+                    .iter()
+                    .map(|&(id, real, _, _, aliased_rt)| {
+                        Arc::new(HostCopy {
+                            id,
+                            state: AtomicU32::new(real),
+                            aliased_rt,
+                        })
+                    })
+                    .collect();
+                let entries = copies
+                    .iter()
+                    .zip(&made)
+                    .map(|(&(id, _, first, last, _), copy)| (id, (first, last, copy.clone())));
+                let (mut aliasing, mut barriers) = if sip {
+                    let states: HashMap<_, _> = entries.collect();
+                    prelude_barriers(&states, &copying)
+                } else {
+                    let states: HashMap<_, _, std::hash::BuildHasherDefault<AddressHash>> =
+                        entries.collect();
+                    prelude_barriers(&states, &copying)
+                };
+                aliasing.sort_unstable();
+                barriers.sort_unstable();
+                let left: Vec<u32> = made
+                    .iter()
+                    .map(|c| c.state.load(Ordering::Relaxed))
+                    .collect();
+                (aliasing, barriers, left)
+            };
+            let (old, new) = (run(true), run(false));
+            assert_eq!(new, old, "seed {seed}");
+        }
+    }
+
+    /// The list's set of textures brought up to date answers every
+    /// `first_use` (an insertion) and `used` (a lookup) as with std's hash.
+    #[test]
+    fn the_lists_textures_answer_as_before() {
+        for seed in 1..=8u64 {
+            let mut rng = Rng(0xE703_7ED1_A0B4_28DB ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut old = HashSet::<usize>::new();
+            let mut new = HashSet::<usize, std::hash::BuildHasherDefault<AddressHash>>::default();
+            for step in 0..5000 {
+                // Resource addresses, and `crate::texture::upload_key`s of them.
+                let r = 0x1_8000_0000 + rng.below(200) as usize * 0x140;
+                let key = if rng.below(2) == 0 {
+                    r
+                } else {
+                    1 << 63 | r << 4 | rng.below(16) as usize
+                };
+                let (a, b) = if rng.below(2) == 0 {
+                    (old.insert(key), new.insert(key))
+                } else {
+                    (old.contains(&key), new.contains(&key))
+                };
+                assert_eq!(a, b, "seed {seed} step {step}");
+                assert_eq!(old.len(), new.len());
+            }
+        }
+    }
+
+    /// `HostList::reset`'s emptying of the list's `Deferred` before the
+    /// review, as it was: a new one in its place.
+    fn old_reset(deferred: &mut Deferred) {
+        *deferred = Deferred::default();
+    }
+
+    /// Notes its number in the log when it is dropped.
+    struct Noted(usize, Arc<Mutex<Vec<usize>>>);
+
+    impl Drop for Noted {
+        fn drop(&mut self) {
+            self.1.lock().unwrap().push(self.0);
+        }
+    }
+
+    /// Whether `d` is as `Deferred::default()` makes one, field by field.
+    fn as_new(d: &Deferred) -> bool {
+        let Deferred {
+            copies,
+            uploads,
+            pooled,
+            plane_uploads,
+            prelude_uploads,
+            detiles,
+            upload_bytes,
+            kept,
+            bound,
+            refreshed,
+            gpu_written,
+            filled,
+            textures,
+            writes,
+            backs,
+            back_wanted,
+            texture_backs,
+            budget_zeroed,
+            indirect_readable,
+            placed_written,
+            placed_cbv,
+        } = d;
+        copies.is_empty()
+            && uploads.is_empty()
+            && pooled.is_empty()
+            && plane_uploads.is_empty()
+            && prelude_uploads.is_empty()
+            && detiles.is_empty()
+            && *upload_bytes == 0
+            && kept.is_empty()
+            && bound.is_empty()
+            && refreshed.is_empty()
+            && gpu_written.is_empty()
+            && filled.is_empty()
+            && textures.is_empty()
+            && writes.is_empty()
+            && backs.is_empty()
+            && back_wanted.is_empty()
+            && texture_backs.is_empty()
+            && !*budget_zeroed
+            && *indirect_readable == 0
+            && placed_written.is_empty()
+            && placed_cbv.is_none()
+    }
+
+    /// A list's record filled with what a test can make: steps whose work
+    /// holds noted values (dropped with the step), the tables, the upload
+    /// bytes (counted in `ALIVE` as `hold_upload` counts them), the flags.
+    fn recorded(seed: u64, log: &Arc<Mutex<Vec<usize>>>, bytes: u64) -> Deferred {
+        let mut rng = Rng(0x1D8E_4E27_C47D_124F ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut d = Deferred::default();
+        for i in 0..rng.below(80) as usize {
+            let noted = Noted(i, log.clone());
+            d.copies.push(match rng.below(4) {
+                0 => Step::Copy(i, i + 1, 16),
+                1 => Step::Run(Box::new(move || {
+                    let _ = &noted;
+                })),
+                2 => Step::Host(
+                    Box::new(move || {
+                        let _ = &noted;
+                    }),
+                    (0, 0),
+                ),
+                _ => Step::Plane(
+                    (0, 0),
+                    Box::new(move || {
+                        let _ = &noted;
+                    }),
+                ),
+            });
+        }
+        for _ in 0..rng.below(50) {
+            let at = rng.below(1 << 40) as usize;
+            d.bound.insert(at);
+            d.refreshed.insert((at, at + 1, 64));
+            d.gpu_written.insert((at, at + 2, 64));
+            d.filled.insert((at, 64), rng.next());
+            d.textures.insert(at);
+            d.writes
+                .push((at, crate::queue::Written::Value(rng.next()), 8));
+        }
+        d.upload_bytes = bytes;
+        ALIVE[7].fetch_add(bytes, Ordering::Relaxed);
+        d.budget_zeroed = true;
+        d.indirect_readable = rng.below(1 << 40) as usize;
+        // The steps' own drops at the making (the copies') are not counted.
+        log.lock().unwrap().clear();
+        d
+    }
+
+    /// Emptying a list's record for its next recording leaves it as a new
+    /// one, drops what it held in the same order as replacing it did, and
+    /// gives back once: `Drop for Deferred`'s count of upload bytes in
+    /// `ALIVE` falls by the record's bytes at the reset and not again when
+    /// the record itself goes, as before. The room of its list of steps is
+    /// kept. (`ALIVE[7]` is counted with a bit no real upload reaches, so
+    /// other tests' uploads meanwhile do not change what is read.)
+    #[test]
+    fn an_emptied_list_record_is_as_a_new_one_and_gives_back_once() {
+        const BYTES: u64 = 1 << 52;
+        let times =
+            |before: u64, after: u64| before.wrapping_sub(after).wrapping_add(1 << 47) >> 52;
+        let bytes = || ALIVE[7].load(Ordering::Relaxed);
+        for seed in 1..=16u64 {
+            let mut dropped = Vec::new();
+            for old in [true, false] {
+                let log = Arc::new(Mutex::new(Vec::new()));
+                let mut d = recorded(seed, &log, BYTES);
+                let room = d.copies.capacity();
+                let before = bytes();
+                if old {
+                    old_reset(&mut d);
+                } else {
+                    d.clear();
+                    assert_eq!(d.copies.capacity(), room);
+                }
+                assert_eq!(
+                    times(before, bytes()),
+                    1,
+                    "seed {seed}: given back at the reset"
+                );
+                assert!(as_new(&d), "seed {seed}");
+                dropped.push(std::mem::take(&mut *log.lock().unwrap()));
+                let before = bytes();
+                drop(d);
+                assert_eq!(times(before, bytes()), 0, "seed {seed}: and not again");
+                assert!(log.lock().unwrap().is_empty());
+            }
+            assert_eq!(
+                dropped[1], dropped[0],
+                "seed {seed}: the same, in the same order"
+            );
+        }
     }
 }
 
@@ -3205,15 +3924,18 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 }
 
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
-/// holds, for every piece of every range of the plan, the copy, the
+/// gives, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
 /// did not run). The pieces to fetch, under whichever range, in order: all
 /// of them flagged under any. Two ranges of a plan may hold parts of the same
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
-fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
-    let mut pieces: Vec<(usize, u32)> = flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+///
+/// Only the flagged ones are gathered (per-frame review 2026-12-01: a list
+/// of every piece compared was made first, at every landing).
+fn flagged_pieces(flags: impl IntoIterator<Item = (usize, u32, bool)>) -> Vec<(usize, u32)> {
+    let mut pieces: Vec<(usize, u32)> = flags.into_iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
     pieces.sort_unstable();
     pieces.dedup();
     pieces
@@ -3221,7 +3943,135 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable};
+    use super::{flagged_pieces, join_joined, join_ranges, joined, landable, touches};
+
+    /// A seeded xorshift.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+
+        /// Up to `most` ranges as flights declare them: near one another, over
+        /// one another, touching, empty (and a few backwards, which nothing
+        /// declares but the join leaves out all the same), some at the top of
+        /// the address space.
+        fn ranges(&mut self, most: u64) -> Vec<(usize, usize)> {
+            (0..self.below(most + 1))
+                .map(|_| {
+                    let base = [0usize, 0x2_6000_0000, 0x7ff0_0000_0000, usize::MAX - 0x4000][self.below(4) as usize];
+                    let from = base + self.below(0x4000) as usize;
+                    let len = match self.below(8) {
+                        0 => 0,
+                        1 => 1,
+                        2 => 0x1000,
+                        _ => self.below(0x800) as usize,
+                    };
+                    if self.below(50) == 0 { (from, from.saturating_sub(len)) } else { (from, from.saturating_add(len)) }
+                })
+                .collect()
+        }
+    }
+
+    /// A landing's `written` before the per-frame review of 2026-12-01: the
+    /// raw ranges of every flight still in the air, joined anew.
+    fn old_landing_written(flights: &[Vec<(usize, usize)>]) -> Vec<(usize, usize)> {
+        let mut written = Vec::new();
+        let mut ranges = Vec::new();
+        for flight in flights {
+            ranges.extend(flight.iter().copied());
+        }
+        join_ranges(&mut written, ranges);
+        written
+    }
+
+    /// Two joined lists put together in one pass are what `join_ranges`
+    /// makes of them, and of the raw ranges they were joined from.
+    #[test]
+    fn joined_lists_join_as_their_ranges_do() {
+        let mut rng = Rng(0x243F_6A88_85A3_08D3);
+        for round in 0..6000 {
+            let (a, b) = (rng.ranges(24), rng.ranges(24));
+            let (ja, jb) = (joined(a.iter().copied()), joined(b.iter().copied()));
+            let mut new = ja.clone();
+            join_joined(&mut new, &jb);
+            let mut old = ja.clone();
+            join_ranges(&mut old, jb.iter().copied());
+            assert_eq!(new, old, "round {round}");
+            assert_eq!(new, joined(a.iter().chain(&b).copied()), "round {round}");
+        }
+        // Edges: empty sides, the same list, touching ends, one inside another, the top.
+        let top = usize::MAX;
+        for (a, b) in [
+            (vec![], vec![]),
+            (vec![(1, 2)], vec![]),
+            (vec![], vec![(1, 2)]),
+            (vec![(1, 5), (9, 12)], vec![(1, 5), (9, 12)]),
+            (vec![(1, 5)], vec![(5, 9)]),
+            (vec![(5, 9)], vec![(1, 5)]),
+            (vec![(1, 5)], vec![(6, 9)]),
+            (vec![(0, 100)], vec![(10, 20), (30, 40)]),
+            (vec![(10, 20), (30, 40)], vec![(20, 30)]),
+            (vec![(top - 5, top)], vec![(top - 9, top - 5)]),
+        ] {
+            let mut new = a.clone();
+            join_joined(&mut new, &b);
+            let mut old = a.clone();
+            join_ranges(&mut old, b.iter().copied());
+            assert_eq!(new, old, "{a:?} {b:?}");
+        }
+    }
+
+    /// The line's `written` as flights are sent (one or several, as
+    /// `send_late` and `execute_own` add them), land from the front (as the
+    /// relay lands them, `written` worked out from those still in the air)
+    /// and are all settled: after every step it holds what it held before
+    /// the review, and answers every `touches` the same.
+    #[test]
+    fn the_lines_written_is_what_it_was() {
+        for seed in 1..=24u64 {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            // Each flight's raw ranges, and its joined ones (`Flight::written`).
+            let mut flights: std::collections::VecDeque<(Vec<(usize, usize)>, Vec<(usize, usize)>)> = Default::default();
+            let (mut old, mut new): (Vec<(usize, usize)>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
+            for step in 0..600 {
+                match rng.below(10) {
+                    0..=5 => {
+                        let most = if rng.below(4) == 0 { 300 } else { 40 };
+                        let raw = rng.ranges(most);
+                        join_ranges(&mut old, raw.iter().copied());
+                        let flight = joined(raw.iter().copied());
+                        join_joined(&mut new, &flight);
+                        flights.push_back((raw, flight));
+                    }
+                    6..=8 => {
+                        let n = rng.below(flights.len() as u64 + 1) as usize;
+                        flights.drain(..n);
+                        let raw: Vec<Vec<(usize, usize)>> = flights.iter().map(|f| f.0.clone()).collect();
+                        old = old_landing_written(&raw);
+                        new.clear();
+                        for (_, flight) in &flights {
+                            join_joined(&mut new, flight);
+                        }
+                    }
+                    _ => {
+                        flights.clear();
+                        old.clear();
+                        new.clear();
+                    }
+                }
+                assert_eq!(new, old, "seed {seed}, step {step}");
+                for _ in 0..8 {
+                    let at = rng.ranges(1).first().copied().unwrap_or((0, 0));
+                    assert_eq!(touches(&new, at.0, at.1), touches(&old, at.0, at.1));
+                }
+            }
+        }
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -3251,12 +4101,59 @@ mod relay_tests {
         // Copy a: piece 3 under two ranges, flagged under the first only;
         // piece 4 not flagged; copy b: piece 3 not flagged, piece 9 flagged.
         let flags = [(a, 3, true), (a, 4, false), (a, 3, false), (b, 3, false), (b, 9, true)];
-        let fetch = flagged_pieces(&flags);
+        let fetch = flagged_pieces(flags);
         assert!(fetch.contains(&(a, 3)));
         assert!(!fetch.contains(&(a, 4)));
         assert!(!fetch.contains(&(b, 3)));
         assert!(fetch.contains(&(b, 9)));
         assert_eq!(fetch.len(), 2);
+    }
+
+    /// `flagged_pieces` before the per-frame review of 2026-12-01, as
+    /// `Host::relay_card_back` gave it every piece compared, gathered first.
+    fn old_flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
+        let mut pieces: Vec<(usize, u32)> = flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+        pieces.sort_unstable();
+        pieces.dedup();
+        pieces
+    }
+
+    /// Random plans as `relay_card_back` walks them (ranges of a few
+    /// copies, of up to 40 pieces from a random first one, some ranges
+    /// over the same pieces, flagged at random, none, or all): the pieces
+    /// to fetch are the same, in the same order, whether every piece is
+    /// gathered first (the old way) or only the flagged ones; and the
+    /// flags are worked out for the same pieces in the same order.
+    #[test]
+    fn only_the_flagged_pieces_gathered_are_the_same_pieces() {
+        let mut state = 0xC2B2_AE3D_27D4_EB4F_u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        assert_eq!(flagged_pieces([]), old_flagged_pieces(&[]));
+        assert_eq!(flagged_pieces([(1, 2, false)]), old_flagged_pieces(&[(1, 2, false)]));
+        for round in 0..3000 {
+            let copies = [0x2_0000_1000usize, 0x2_0000_2000, 0x2_0000_3000, 0x7_ffff_f000];
+            // (copy, first piece, pieces, how flagged: 0 none, 1 all, else at random).
+            let ranges: Vec<(usize, u32, u32, u64)> = (0..next(12))
+                .map(|_| (copies[next(4) as usize], next(64) as u32, next(41) as u32, next(4)))
+                .collect();
+            let flags: Vec<(usize, u32, bool)> = ranges
+                .iter()
+                .flat_map(|&(copy, first, pieces, how)| (0..pieces).map(move |p| (copy, first + p, how)))
+                .map(|(copy, piece, how)| (copy, piece, how == 1 || (how > 1 && next(3) == 0)))
+                .collect();
+            let mut asked = Vec::new();
+            let fetched = flagged_pieces(flags.iter().map(|&f| {
+                asked.push((f.0, f.1));
+                f
+            }));
+            assert_eq!(fetched, old_flagged_pieces(&flags), "round {round}");
+            assert!(asked.iter().copied().eq(flags.iter().map(|f| (f.0, f.1))), "round {round}");
+        }
     }
 }
 
@@ -3318,7 +4215,10 @@ struct Flight {
     back: Vec<Declared>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
-    texture_back_ranges: Vec<(usize, usize)>,
+    /// The title memory its shaders and its texture read-backs may write
+    /// (`back`'s ranges and the submission's texture read-back ranges), in
+    /// order and joined ([`flight_writes`]): its part of [`Line::written`].
+    written: Vec<(usize, usize)>,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -3356,7 +4256,7 @@ struct Line {
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
-    landing: Vec<card_steps::Writer>,
+    landing: card_steps::Writers,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -3372,7 +4272,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     poke: false,
     landed: Vec::new(),
     in_hand: Vec::new(),
-    landing: Vec::new(),
+    landing: card_steps::Writers::new(),
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -3426,6 +4326,55 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
         }
     }
     *ranges = out;
+}
+
+/// `ranges` with `more`, both in order and joined (as [`join_ranges`] leaves
+/// them): in order and joined, in one pass over the two. What
+/// [`join_ranges`] gives for the two, or for whatever ranges the two were
+/// joined from: a joined list is the runs of addresses its ranges cover,
+/// and the runs of a union are the same whichever ranges it is told in.
+fn join_joined(ranges: &mut Vec<(usize, usize)>, more: &[(usize, usize)]) {
+    if more.is_empty() {
+        return;
+    }
+    if ranges.is_empty() {
+        ranges.extend_from_slice(more);
+        return;
+    }
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len() + more.len());
+    let (mut a, mut b) = (ranges.iter().copied().peekable(), more.iter().copied().peekable());
+    loop {
+        let next = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) if x <= y => a.next(),
+            (Some(_), Some(_)) => b.next(),
+            _ => a.next().or_else(|| b.next()),
+        };
+        let Some((from, to)) = next else {
+            break;
+        };
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    *ranges = out;
+}
+
+/// What a submission sent ahead writes in title memory, for its flight
+/// ([`Flight::written`]): the ranges its shaders declared and its texture
+/// read-backs' ranges, in order and joined, worked out outside [`LINE`]'s
+/// lock (per-frame review 2026-12-01: every landing joined the ranges of
+/// every flight in the air anew under the lock, and every send joined
+/// all that was in the air again with the new flight's).
+fn flight_writes(back: &[Declared], texture_back_ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    joined(back.iter().flat_map(|(_, ranges)| ranges.iter().copied()).chain(texture_back_ranges.iter().copied()))
+}
+
+/// `ranges` in order and joined ([`join_ranges`] into an empty list).
+fn joined(ranges: impl IntoIterator<Item = (usize, usize)>) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    join_ranges(&mut out, ranges);
+    out
 }
 
 /// Whether anything is in the air.
@@ -3817,20 +4766,151 @@ pub(crate) fn frame_drew(total: u64) {
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
-pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
+///
+/// `known` is what the first of `ahead` write, as an earlier call left it
+/// (empty at first): only the lists after those are looked at, and added
+/// to it. `ahead` comes in the same order at every call, and only grows at
+/// its end (`crate::queue`'s joined parts).
+pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList], known: &mut JoinedWrites) -> bool {
     if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
         return false;
     }
-    let ahead: Vec<&HostList> = ahead.collect();
-    let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
-    for list in &ahead {
+    let more: Vec<&HostList> = ahead.skip(known.lists).collect();
+    if !more.is_empty() {
+        known.add(more.len(), part_writes(&more));
+    }
+    blocked_by(&known.ranges, next, false).is_none()
+}
+
+/// What the parts of submissions joined so far write in title memory
+/// ([`joinable`]), kept with them (per-frame review 2026-12-01: each part
+/// joined looked anew at every list of the parts before it, its shaders'
+/// declared writes, its bottom-of-pipe writes and its read-backs, and
+/// joined them all). A list's steps do not change while it waits in the
+/// line (it is closed, and taken from the title's), so what it writes is
+/// what it wrote when it was first looked at.
+#[derive(Default)]
+pub(crate) struct JoinedWrites {
+    /// In order and joined.
+    ranges: Vec<(usize, usize)>,
+    /// How many lists, from the front of the joined parts' order, `ranges`
+    /// is of.
+    lists: usize,
+}
+
+impl JoinedWrites {
+    /// The next `lists` lists write `raw`: joined, and put with the rest.
+    fn add(&mut self, lists: usize, raw: impl IntoIterator<Item = (usize, usize)>) {
+        self.lists += lists;
+        join_joined(&mut self.ranges, &joined(raw));
+    }
+}
+
+/// What `lists` write in title memory, as [`joinable`] looks at it: their
+/// shaders' declared writes, their bottom-of-pipe writes and their
+/// read-backs (not joined).
+fn part_writes(lists: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut written: Vec<(usize, usize)> = declared_writes(lists).into_iter().flat_map(|(_, ranges)| ranges).collect();
+    for list in lists {
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
     }
-    let mut joined = Vec::new();
-    join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    written
+}
+
+/// Tests of the per-frame review 2026-12-01's [`JoinedWrites`].
+#[cfg(test)]
+mod joins_review {
+    use super::*;
+
+    /// `joinable`'s ranges before the review: everything the lists ahead
+    /// write (here each list's ranges as `part_writes` gives them), joined
+    /// anew at every call.
+    fn old_ahead_written(ahead: &[Vec<(usize, usize)>]) -> Vec<(usize, usize)> {
+        let written: Vec<(usize, usize)> = ahead.iter().flatten().copied().collect();
+        let mut joined = Vec::new();
+        join_ranges(&mut joined, written);
+        joined
+    }
+
+    /// `joinable`'s ranges now: the lists after those `known` holds added to
+    /// it, as `joinable` adds them.
+    fn new_ahead_written(ahead: &[Vec<(usize, usize)>], known: &mut JoinedWrites) -> Vec<(usize, usize)> {
+        let more = &ahead[known.lists..];
+        if !more.is_empty() {
+            known.add(more.len(), more.iter().flatten().copied());
+        }
+        known.ranges.clone()
+    }
+
+    /// The line's joining as `crate::queue`'s `take_along` does it: a
+    /// submission alone (nothing kept, worked out at each look) or with
+    /// parts joined (kept); signals and waits taken along before any part
+    /// (kept, empty); a part asked about, joined or not (then the joining
+    /// ends and the next submission begins); parts of several lists, a list
+    /// named twice, lists writing nothing, the same ranges in several
+    /// lists. At every look the ranges are those of before.
+    #[test]
+    fn joined_parts_write_what_all_their_lists_write() {
+        let mut state = 0xD6E8_FEB8_6659_FD93_u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        // A list's ranges: up to five, near, over and touching one another's,
+        // empty ones, some at the top of the address space.
+        fn list(next: &mut dyn FnMut(u64) -> u64) -> Vec<(usize, usize)> {
+            (0..next(6))
+                .map(|_| {
+                    let from = [0x1000usize, 0x2_6000_0000, usize::MAX - 0x10_0000][next(3) as usize] + next(0x8000) as usize * 8;
+                    (from, from.saturating_add(next(0x1000) as usize))
+                })
+                .collect()
+        }
+        let mut looks = 0;
+        for _ in 0..800 {
+            // The submission's lists, in order (a list named twice is there twice).
+            let mut ahead: Vec<Vec<(usize, usize)>> = (0..1 + next(3)).map(|_| list(&mut next)).collect();
+            if next(4) == 0 {
+                let again = ahead[0].clone();
+                ahead.push(again);
+            }
+            // None while it is a submission alone.
+            let mut kept: Option<JoinedWrites> = None;
+            loop {
+                match next(5) {
+                    0 => {
+                        // A signal or a met wait taken along: it is joined from then on.
+                        kept.get_or_insert_with(JoinedWrites::default);
+                    }
+                    _ => {
+                        let mut alone = JoinedWrites::default();
+                        let known = kept.as_mut().unwrap_or(&mut alone);
+                        let was = old_ahead_written(&ahead);
+                        assert_eq!(new_ahead_written(&ahead, known), was);
+                        assert_eq!(known.lists, ahead.len());
+                        looks += 1;
+                        if next(6) == 0 {
+                            // Not joinable: the next submission begins.
+                            break;
+                        }
+                        let part: Vec<Vec<(usize, usize)>> = (0..1 + next(4)).map(|_| list(&mut next)).collect();
+                        ahead.extend(part);
+                        if kept.is_none() {
+                            kept = Some(alone);
+                        }
+                    }
+                }
+                if ahead.len() > 48 {
+                    break;
+                }
+            }
+        }
+        assert!(looks > 2000, "{looks}");
+    }
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
@@ -4906,7 +5986,7 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
-            let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
+            let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<std::sync::Arc<str>>>>::default();
             #[cfg(feature = "diagnostics")]
             let indirects = indirects::Shared::default();
             #[cfg(feature = "diagnostics")]
@@ -5476,7 +6556,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
-                let flags: Vec<(usize, u32, bool)> = plan
+                let flags = plan
                     .ranges
                     .iter()
                     .filter(|r| !r.picked)
@@ -5486,9 +6566,8 @@ impl Host {
                             let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
                             (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
                         })
-                    })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                    });
+                let fetched = flagged_pieces(flags);
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
@@ -5821,18 +6900,16 @@ impl Host {
             kept.extend(landed);
             in_hand.clear();
             landing.clear();
-            // What is still in the air, from the flights that are.
+            // What is still in the air, from the flights that are (each
+            // joined when it was sent).
             written.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
-                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
+                    join_joined(written, &flight.written);
                 }
             }
-            join_ranges(written, ranges);
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -6043,16 +7120,11 @@ impl Host {
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let flight_written = flight_writes(&sent.back, &sent.texture_back_ranges);
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
-            );
+            join_joined(written, &flight_written);
             *flying += order.len();
             *target = *submitted;
             items.push(Late::Run(Flight {
@@ -6063,7 +7135,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
-                texture_back_ranges: sent.texture_back_ranges,
+                written: flight_written,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -6099,16 +7171,11 @@ impl Host {
             return 0;
         };
         let number = sent.number;
+        let flight_written = flight_writes(&sent.back, &sent.texture_back_ranges);
         {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
-            );
+            join_joined(written, &flight_written);
             *flying += 1;
             *target = *submitted;
             items.push(Late::Run(Flight {
@@ -6119,7 +7186,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
-                texture_back_ranges: sent.texture_back_ranges,
+                written: flight_written,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -6753,19 +7820,13 @@ impl Host {
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
-            let pipelines: std::collections::BTreeSet<String> = runs
-                .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
-                .collect();
+            let pipelines = pipelines_of(runs.iter().map(|l| &*l.pipelines));
             let text = format!("{} lists, pipelines {pipelines:?}", runs.len());
             text.chars().take(1200).collect()
         });
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
-            let pipelines: std::collections::BTreeSet<String> = runs
-                .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
-                .collect();
+            let pipelines = pipelines_of(runs.iter().map(|l| &*l.pipelines));
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "slow host submission");
         }
         // SAFETY: a plain query.
@@ -6936,7 +7997,7 @@ impl Host {
                     });
                     #[cfg(not(feature = "diagnostics"))]
                     #[allow(clippy::type_complexity)]
-                    let by_name: Option<(Option<()>, Option<std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>>)> = None;
+                    let by_name: Option<(Option<()>, Option<std::sync::Arc<Mutex<std::collections::BTreeSet<std::sync::Arc<str>>>>>)> = None;
                     #[cfg(feature = "diagnostics")]
                     let noted = run.map(|r| r.notes.clone()).or_else(|| by_name.as_ref().and_then(|b| b.0.clone()));
                     let bound = run.map(|r| r.pipelines.clone()).or_else(|| by_name.as_ref().and_then(|b| b.1.clone()));
@@ -7336,7 +8397,7 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        self.deferred().clear();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
@@ -8057,17 +9118,14 @@ impl HostList {
     }
 
     /// Notes a pipeline the list binds.
-    pub(crate) fn used_pipeline(&self, name: &str) {
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
-        }
+    pub(crate) fn used_pipeline(&self, name: &std::sync::Arc<str>) {
+        note_pipeline(&mut self.pipelines.lock().unwrap_or_else(|e| e.into_inner()), name);
     }
 
     /// The list binds a pipeline: it and its root signature are kept until
     /// the list is reset, and its name noted, the first time only (a kept
     /// pipeline's address names no other).
-    pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
+    pub(crate) fn bind_pipeline(&self, name: &std::sync::Arc<str>, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
         {
             let mut deferred = self.deferred();
             if !deferred.bound.insert(pso.as_raw() as usize) {

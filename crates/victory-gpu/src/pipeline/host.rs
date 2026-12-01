@@ -422,12 +422,23 @@ pub(crate) struct HostPipeline {
     /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
-    /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
+    /// Its shaders, for reports of slow submissions. Shared: a list notes
+    /// the name of every pipeline it binds (`HostList::used_pipeline`), and
+    /// a copy of the text there was an allocation per pipeline per list
+    /// (per-frame review 2026-12-01).
+    pub(crate) name: Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// Whether one of its stages is a program of the title's decoration
+    /// bake (`crate::draw::State::is_bake_draw`), as its first draw asked:
+    /// nine comparisons of hashes a stage at every draw before (per-frame
+    /// review 2026-12-01). The answer cannot change: the stages are fixed
+    /// when the pipeline is made, a shader's hash with it, and what a
+    /// shader from pieces stands for (`Shader::is`) is kept from its first
+    /// asking on.
+    pub(crate) bakes: std::sync::OnceLock<bool>,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -664,11 +675,12 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                bakes: std::sync::OnceLock::new(),
             });
         }
         let Some(g) = g else {
@@ -744,11 +756,12 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                bakes: std::sync::OnceLock::new(),
             });
         }
 
@@ -863,7 +876,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: format!("{shaders:?}").into(),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
@@ -895,6 +908,7 @@ impl HostPipeline {
                     b.RenderTargetWriteMask
                 )
             },
+            bakes: std::sync::OnceLock::new(),
         })
     }
 }
@@ -1588,5 +1602,117 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+}
+
+/// Tests of the per-frame review 2026-12-01's [`HostPipeline::bakes`].
+#[cfg(test)]
+mod bakes_review {
+    use super::*;
+    use std::sync::OnceLock;
+
+    /// The second of draw.rs's two lists of the bake programs, as it has it.
+    const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["089d6271be6650ef", "d4111a6e6ea49d91"];
+
+    /// draw.rs's `bake_shader`, as it is.
+    fn old_bake_shader(shader: &Shader) -> bool {
+        crate::draw::BAKE_PIXEL_SHADERS.iter().chain(&BAKE_GEOMETRY_SHADERS).any(|h| shader.is(h))
+    }
+
+    /// `State::is_bake_draw`'s look at the stages before the review: at
+    /// every draw.
+    fn old_bakes(stages: &[Stage]) -> bool {
+        stages.iter().any(|s| old_bake_shader(&s.shader))
+    }
+
+    /// A container made from pieces whose metadata ends in a 0x43 record
+    /// holding `digest` (as pipeline.rs's tests make one).
+    fn container_from_pieces(digest: [u8; 16]) -> Vec<u8> {
+        let mut packet = [0u8; victory_shader::pieces::COMPUTE_PACKET];
+        packet[0x0c..0x12].copy_from_slice(&[8, 0, 8, 0, 1, 0]);
+        packet[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        let mut code = 0xBF81_0000u32.to_le_bytes().to_vec();
+        code.resize(16, 0);
+        let mut meta = vec![0u8; 0x18 + 32];
+        meta[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        meta[8..12].copy_from_slice(&((code.len() / 4) as u32).to_le_bytes());
+        meta[0x18] = 0x43;
+        meta[0x18 + 4..0x18 + 20].copy_from_slice(&digest);
+        let mut draft = victory_shader::pieces::compute(&packet, code.len(), meta.len()).unwrap();
+        let (c, m) = (draft.code.clone(), draft.metadata.clone());
+        draft.bytes[c].copy_from_slice(&code);
+        draft.bytes[m].copy_from_slice(&meta);
+        draft.bytes
+    }
+
+    fn stage(shader: &Arc<Shader>) -> Stage {
+        Stage {
+            shader: shader.clone(),
+            user_data: None,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+        }
+    }
+
+    /// Random pipelines of up to three stages, of the title's containers
+    /// (whose hashes are their own) and of containers made from pieces that
+    /// stand for a bake program, for another program or for none; asked
+    /// 6,000 times in a random order: the answer each kept from its first
+    /// asking (as `State::is_bake_draw` keeps it) is, every time, the answer
+    /// the stages give when asked anew.
+    #[test]
+    fn a_pipelines_bake_answer_kept_is_the_one_asked_each_time() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let all_bakes: Vec<&str> = crate::draw::BAKE_PIXEL_SHADERS.iter().chain(&BAKE_GEOMETRY_SHADERS).copied().collect();
+        let mut shaders = Vec::new();
+        for i in 0..120u64 {
+            if i % 2 == 0 {
+                // A title container: random bytes, a hash of its own.
+                let bytes: Vec<u8> = (0..64 + next(64)).map(|_| next(256) as u8).collect();
+                let stage = ["vertex", "pixel", "mesh", "compute"][next(4) as usize];
+                shaders.push(super::super::shader_keyed(stage, std::borrow::Cow::Owned(bytes), false));
+            } else {
+                // From pieces: a program the book of earlier runs knows as a bake, as another, or not.
+                let mut digest = [0u8; 16];
+                digest[..8].copy_from_slice(&(0x5EED_0000_0000 + i).to_le_bytes());
+                digest[8..].copy_from_slice(&next(u64::MAX).to_le_bytes());
+                let made = super::super::shader_keyed("compute", std::borrow::Cow::Owned(container_from_pieces(digest)), true);
+                assert!(made.program.is_some());
+                let other = format!("{:016x}", next(u64::MAX));
+                let bake = all_bakes[next(all_bakes.len() as u64) as usize].to_owned();
+                let stands_for = match next(5) {
+                    0 => Vec::new(),
+                    1 => vec![other],
+                    2 => vec![bake],
+                    3 => vec![other, bake],
+                    _ => vec![other, made.hash.clone()],
+                };
+                // (Set here, not read from the book: the process's cache folder stays untouched.)
+                let _ = made.stock.set(stands_for);
+                shaders.push(made);
+            }
+        }
+        let pipelines: Vec<(Vec<Stage>, OnceLock<bool>)> = (0..300)
+            .map(|_| {
+                let stages = (0..next(4)).map(|_| stage(&shaders[next(shaders.len() as u64) as usize])).collect();
+                (stages, OnceLock::new())
+            })
+            .collect();
+        let mut answers = [0usize; 2];
+        for _ in 0..6000 {
+            let (stages, bakes) = &pipelines[next(pipelines.len() as u64) as usize];
+            let old = old_bakes(stages);
+            let kept = *bakes.get_or_init(|| stages.iter().any(|s| old_bake_shader(&s.shader)));
+            assert_eq!(kept, old);
+            answers[usize::from(kept)] += 1;
+        }
+        assert!(answers[0] > 500 && answers[1] > 500, "both answers seen: {answers:?}");
     }
 }

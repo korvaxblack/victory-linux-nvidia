@@ -638,12 +638,35 @@ impl Spaces {
     /// Whether `[start, end)` lies in pieces, with none of it memory the
     /// title [`committed`](Spaces::committed) there: what is in it is pages
     /// shown with [`show`], and nothing else can be written.
+    ///
+    /// One look down the tree, for the piece that holds `start`, then the
+    /// pieces after it in order: it looked down the tree for every piece of
+    /// the range ([`Spaces::piece`]), under the lock of all of them, at each
+    /// range the GPU side asks about (per-frame review 2026-12-01). The
+    /// pieces are the same: the piece that holds an address is the last that
+    /// starts at or before it, if it reaches past it, and the pieces passed
+    /// over for an address are those that start after the one before and at
+    /// or before it.
     pub(crate) fn only_views(&self, start: usize, end: usize) -> bool {
-        let mut at = start;
-        while at < end {
-            match self.piece(at) {
-                Some((piece, len)) => at = piece + len,
-                None => return false,
+        use std::ops::Bound::{Excluded, Unbounded};
+        if start < end {
+            let Some((piece, len)) = self.piece(start) else {
+                return false;
+            };
+            let mut at = piece + len;
+            let mut after = self.0.range((Excluded(start), Unbounded)).peekable();
+            while at < end {
+                // What `self.piece(at)` finds. With no piece passed over, the
+                // last that starts at or before `at` is the one before, which
+                // ends at `at`.
+                let mut last = None;
+                while let Some((&piece, &len)) = after.next_if(|&(&piece, _)| piece <= at) {
+                    last = Some((piece, len));
+                }
+                match last.filter(|&(piece, len)| at < piece + len) {
+                    Some((piece, len)) => at = piece + len,
+                    None => return false,
+                }
             }
         }
         !self.1.iter().any(|&(memory, len)| memory < end && start < memory + len)
@@ -728,6 +751,98 @@ mod tests {
         // (Released with its piece. `released` tells the GPU side: not here.)
         spaces.1.retain(|&(start, _)| !(0x14_0000..0x18_0000).contains(&start));
         assert!(spaces.only_views(0x10_0000, 0x18_0000));
+    }
+
+    impl Spaces {
+        /// [`Spaces::only_views`] as it was before the per-frame review of
+        /// 2026-12-01 (a look down the tree for each piece): the reference.
+        fn old_only_views(&self, start: usize, end: usize) -> bool {
+            let mut at = start;
+            while at < end {
+                match self.piece(at) {
+                    Some((piece, len)) => at = piece + len,
+                    None => return false,
+                }
+            }
+            !self.1.iter().any(|&(memory, len)| memory < end && start < memory + len)
+        }
+    }
+
+    /// `only_views` answers as before ([`Spaces::old_only_views`]) on
+    /// seeded pseudo-random pieces and ranges: reservations cut into pieces
+    /// (as the title has them), with gaps or none between them and memory of
+    /// the title's in some; and pieces at random, which may overlap or be
+    /// empty (the title's never are); ranges in, across, around and past
+    /// them, by the byte and by the page, and empty ones.
+    #[test]
+    fn only_views_answers_as_before() {
+        const K64: usize = 64 << 10;
+        let mut seed = 0x853c_49e6_748f_ea9b_u64;
+        // A number below `n`.
+        let mut below = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut answers = [0; 2];
+        for case in 0..400 {
+            let mut spaces = Spaces::default();
+            if case % 4 != 3 {
+                let mut at = K64 * (1 + below(4));
+                for _ in 0..1 + below(6) {
+                    let len = K64 * (1 + below(24));
+                    spaces.0.insert(at, len);
+                    for _ in 0..below(10) {
+                        // (Refused where the cut would cross a piece.)
+                        spaces.split(at + K64 * below(len / K64), K64 * (1 + below(4)));
+                    }
+                    at += len + K64 * below(3);
+                }
+                for _ in 0..below(3) {
+                    spaces.committed(
+                        K64 * below(at / K64) + 4096 * below(16),
+                        4096 * (1 + below(32)),
+                    );
+                }
+            } else {
+                for _ in 0..below(12) {
+                    spaces.0.insert(4096 * below(256), 4096 * below(48));
+                }
+                for _ in 0..below(3) {
+                    spaces.committed(4096 * below(256), 4096 * below(16));
+                }
+            }
+            let top = spaces
+                .0
+                .iter()
+                .map(|(&start, &len)| start + len)
+                .max()
+                .unwrap_or(0)
+                + K64;
+            for _ in 0..40 {
+                let unit = if below(2) == 0 { 1 } else { 4096 };
+                let start = unit * below(top / unit + 1);
+                let end = if below(8) == 0 {
+                    unit * below(top / unit + 1)
+                } else {
+                    start + unit * below((top - start) / unit + 2)
+                };
+                let answer = spaces.only_views(start, end);
+                assert_eq!(
+                    answer,
+                    spaces.old_only_views(start, end),
+                    "{start:#x}..{end:#x} in {:x?}, memory {:x?}",
+                    spaces.0,
+                    spaces.1
+                );
+                if start < end {
+                    answers[usize::from(answer)] += 1;
+                }
+            }
+        }
+        // Both answers, many times, for ranges that are not empty.
+        assert!(answers.iter().all(|&n| n > 1000), "{answers:?}");
     }
 
     /// Under Wine with `VICTORY_WINE_MAP=1 VICTORY_WRITE_TRACK=scan`

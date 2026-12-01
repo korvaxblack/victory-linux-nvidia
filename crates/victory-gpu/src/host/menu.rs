@@ -250,7 +250,21 @@ fn settings_file() -> Option<std::path::PathBuf> {
 const SCENE_DRAWS: u64 = 100;
 
 pub(crate) fn warmup_seconds() -> Option<u64> {
-    get("VICTORY_WARMUP_RESTART").parse().ok().filter(|s| *s > 0)
+    // Read once (per-frame review 2026-12-01: it was read from the
+    // environment at every present, by `Menu::warmup`). Only the launcher
+    // sets it, before the start; nothing in this process sets or removes it
+    // (the menu's own changes are of its items, which it is not among), so
+    // every later reading would find what the first found.
+    static SECONDS: OnceLock<Option<u64>> = OnceLock::new();
+    *SECONDS.get_or_init(|| warmup_of(&get(WARMUP_RESTART)))
+}
+
+/// The variable [`warmup_seconds`] reads.
+const WARMUP_RESTART: &str = "VICTORY_WARMUP_RESTART";
+
+/// The warm-up's seconds as the variable's text gives them (none, or 0: no warm-up).
+fn warmup_of(text: &str) -> Option<u64> {
+    text.parse().ok().filter(|s| *s > 0)
 }
 
 /// Marks this victory.exe as warmed up, whether it went down. Only a
@@ -1313,6 +1327,47 @@ mod tests {
         std::fs::write(&blocked, b"not a folder").unwrap();
         assert!(mark_written(&dir.path().join("warmed").join("mark")));
         assert!(!mark_written(&blocked.join("mark")));
+    }
+
+    /// `warmup_seconds` before the per-frame review of 2026-12-01: the
+    /// environment read at every call.
+    fn old_warmup_seconds() -> Option<u64> {
+        get("VICTORY_WARMUP_RESTART").parse().ok().filter(|s| *s > 0)
+    }
+
+    /// The warm-up's seconds, read once, are what reading them each time
+    /// gives: the same answer for every text the variable may hold, the
+    /// same answer here, asked again and again, and no line of the menu
+    /// (whose live changes are the only ones this process makes to its
+    /// environment) is the variable.
+    #[test]
+    fn the_warm_up_read_once_is_the_warm_up_read_each_time() {
+        assert_eq!(WARMUP_RESTART, "VICTORY_WARMUP_RESTART");
+        assert!(ITEMS.iter().all(|i| i.var != WARMUP_RESTART));
+        let texts = [
+            "", "0", "1", "10", "45", " 10", "10 ", "+10", "-1", "1.5", "1e3", "ten", "00", "007",
+            "18446744073709551615", "18446744073709551616",
+        ];
+        for text in texts {
+            let old: Option<u64> = text.parse().ok().filter(|s| *s > 0);
+            assert_eq!(warmup_of(text), old, "{text:?}");
+        }
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        for _ in 0..4000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let text = match state % 3 {
+                0 => (state >> 8).to_string(),
+                1 => ((state >> 40) as i64 - (1 << 23)).to_string(),
+                _ => (state >> 2).to_string() + &(state % 10).to_string(),
+            };
+            let old: Option<u64> = text.parse().ok().filter(|s| *s > 0);
+            assert_eq!(warmup_of(&text), old, "{text:?}");
+        }
+        for _ in 0..100 {
+            assert_eq!(warmup_seconds(), old_warmup_seconds());
+        }
     }
 
     #[test]

@@ -411,6 +411,16 @@ pub(crate) fn bake_pipeline(pipeline: This) -> bool {
     early_budgets().1 > 0 && crate::pipeline::shaders_any(pipeline, bake_shader)
 }
 
+/// Whether `frame` is new to `seen` (the frame the call before saw), noting
+/// it: [`State::early_textures`] asks at every draw on every recording
+/// thread, and a swap each time took the line from the other threads
+/// (per-frame review 2026-12-01). Read first, and swapped only when it
+/// differs: where the read finds `frame`, the swap would have written the
+/// same value and given back `frame`.
+fn first_of_frame(seen: &AtomicU64, frame: u64) -> bool {
+    seen.load(Ordering::Relaxed) != frame && seen.swap(frame, Ordering::Relaxed) != frame
+}
+
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -541,19 +551,60 @@ struct Batch {
 }
 
 /// The host copies arguments were read from last: what a batch opens with,
-/// as the executions after the first may read theirs from another one.
-static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = std::sync::Mutex::new(Vec::new());
+/// as the executions after the first may read theirs from another one;
+/// and room for those of them that live while [`argument_copies`] runs.
+static ARGUMENT_COPIES: std::sync::Mutex<(
+    Vec<std::sync::Weak<crate::shadow::Shadow>>,
+    Vec<std::sync::Arc<crate::shadow::Shadow>>,
+)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
 
-/// [`ARGUMENT_COPIES`] that live, and `first` put in front of them.
-fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource)> {
-    let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
-    let live: Vec<_> = copies.iter().filter_map(std::sync::Weak::upgrade).filter(|s| s.id() != first.id()).collect();
-    *copies = std::iter::once(first)
-        .chain(&live)
-        .take(crate::indirect::batch::SOURCES)
-        .map(std::sync::Arc::downgrade)
-        .collect();
-    live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
+/// [`ARGUMENT_COPIES`] that live, and `first` put in front of them; those
+/// that live but `first`, with their buffers, into `recent` (empty). The
+/// lists keep their room: a batch is opened up to a thousand times a frame
+/// (per-frame review 2026-12-01).
+fn argument_copies(
+    first: &std::sync::Arc<crate::shadow::Shadow>,
+    recent: &mut Vec<(u64, ID3D12Resource)>,
+) {
+    let mut guard = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    let (copies, live) = &mut *guard;
+    renew_copies(
+        copies,
+        live,
+        first,
+        |s| s.id(),
+        |s| recent.push((s.id(), s.buffer.clone())),
+    );
+}
+
+/// [`argument_copies`] for things with a number: the `copies` that live but
+/// `first`, in order, gathered in `live` (empty, and left so) and each
+/// handed to `each`; `copies` made `first` and then those, at most
+/// [`crate::indirect::batch::SOURCES`].
+fn renew_copies<T>(
+    copies: &mut Vec<std::sync::Weak<T>>,
+    live: &mut Vec<std::sync::Arc<T>>,
+    first: &std::sync::Arc<T>,
+    id: impl Fn(&T) -> u64,
+    mut each: impl FnMut(&T),
+) {
+    live.extend(
+        copies
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|s| id(s) != id(first)),
+    );
+    copies.clear();
+    copies.extend(
+        std::iter::once(first)
+            .chain(live.iter())
+            .take(crate::indirect::batch::SOURCES)
+            .map(std::sync::Arc::downgrade),
+    );
+    for s in live.iter() {
+        each(s);
+    }
+    live.clear();
 }
 
 /// What one title list has set, and what its host list was last given.
@@ -603,6 +654,8 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Room for what [`argument_copies`] gives a batch it opens (empty).
+    recent_copies: Vec<(u64, ID3D12Resource)>,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -1346,6 +1399,45 @@ pub(crate) fn dispatched() -> u64 {
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
 
+/// Whether the host list has the render target views `keys` and the depth
+/// view `depth` already ([`State::set_targets`]; `cache` false,
+/// `VICTORY_BIND_CACHE=0`: never); if not, they are noted as what it has,
+/// in the list noted before when there is one.
+fn host_has_targets(
+    host_targets: &mut Option<(Vec<TargetKey>, Option<TargetKey>)>,
+    keys: &[TargetKey],
+    depth: Option<TargetKey>,
+    cache: bool,
+) -> bool {
+    if cache
+        && host_targets
+            .as_ref()
+            .is_some_and(|(had, had_depth)| had[..] == *keys && *had_depth == depth)
+    {
+        return true;
+    }
+    match host_targets {
+        Some((had, had_depth)) => {
+            had.clear();
+            had.extend_from_slice(keys);
+            *had_depth = depth;
+        }
+        None => *host_targets = Some((keys.to_vec(), depth)),
+    }
+    false
+}
+
+/// What [`State::memory_lists`] fills: addresses, written, constants.
+type MemoryLists = (Vec<u64>, Vec<u64>, Vec<u32>);
+
+thread_local! {
+    /// [`MemoryLists`] kept empty with their room between draws on this
+    /// thread: three lists were made for every draw of a shader that reads
+    /// title memory by address (per-frame review 2026-12-01).
+    static MEMORY_LISTS: std::cell::Cell<MemoryLists> =
+        const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
 /// The host address of a root view: its buffer's host copy, or for a
 /// constant buffer not 256-byte aligned there (the console needs 16) a
 /// copy in upload memory.
@@ -1781,8 +1873,11 @@ impl State {
         self.targets_synced = false;
         self.last_depth_state = 0;
         self.targets.clear();
-        let mut views = Vec::with_capacity(handles.len());
-        let mut keys = Vec::with_capacity(handles.len());
+        // (Eight, the most the host binds, without memory of the heap: the
+        // title sets targets thousands of times a frame, mostly the same
+        // again. Per-frame review 2026-12-01.)
+        let mut views: Few<_, 8> = Few::default();
+        let mut keys: Few<TargetKey, 8> = Few::default();
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
@@ -1826,14 +1921,15 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
-        let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
+        let depth_key = dsv
+            .as_ref()
+            .map(|(texture, record)| (texture.as_raw() as usize, record.key()));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
-            && self.host_targets.as_ref() == Some(&now)
-        {
+        let cache =
+            *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"));
+        if host_has_targets(&mut self.host_targets, &keys, depth_key, cache) {
             return;
         }
-        self.host_targets = Some(now);
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         if views.len() <= 8 {
             let mut rtvs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
@@ -2073,17 +2169,39 @@ impl State {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
         }?;
-        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
+        let mut lists = MEMORY_LISTS.take();
+        self.memory_lists(&t.used, &t.host.user_data, compute, use_, &mut lists);
+        let (addresses, written, constants) = &mut lists;
+        let ready =
+            crate::memory::ready(list, heap, addresses, written, constants, use_, t.threads);
+        addresses.clear();
+        written.clear();
+        constants.clear();
+        MEMORY_LISTS.set(lists);
+        ready
+    }
+
+    /// What [`State::memory_ready`] gives [`crate::memory::ready`], into
+    /// `lists` (empty): the root views' addresses and the addresses the
+    /// shader takes of views, its root views of unordered access (what it
+    /// may write), and its root constants.
+    fn memory_lists(
+        &self,
+        used: &[UsedResource],
+        user_data: &[victory_shader::emit::UserData],
+        compute: bool,
+        use_: crate::memory::Use,
+        (addresses, written, constants): &mut MemoryLists,
+    ) {
         // (What it may write: its root views of unordered access.)
-        let written: Vec<u64> = t
-            .used
-            .iter()
-            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
-            .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
-                Some(&Root::View(address)) => Some(address),
-                _ => None,
-            })
-            .collect();
+        written.extend(
+            used.iter()
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
+                .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
+                    Some(&Root::View(address)) => Some(address),
+                    _ => None,
+                }),
+        );
         for root in self.roots_ref(compute) {
             match root {
                 // (Of a program that only walks structures, the structures'
@@ -2093,12 +2211,11 @@ impl State {
                 _ => {}
             }
         }
-        for u in &t.host.user_data {
+        for u in user_data {
             if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
-        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
     }
 
     /// The bound heap holding `handle`.
@@ -2990,7 +3107,8 @@ impl State {
     /// The lists name the title's own containers; a pipeline made from pieces
     /// is taken for its program (`Shader::is`).
     fn is_bake_draw(&self, p: &HostPipeline) -> bool {
-        if p.stages.iter().any(|s| bake_shader(&s.shader)) {
+        // (The pipeline keeps the answer of its first draw: `HostPipeline::bakes`.)
+        if *p.bakes.get_or_init(|| p.stages.iter().any(|s| bake_shader(&s.shader))) {
             return true;
         }
         self.depth == 0
@@ -3230,7 +3348,7 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        let first = first_of_frame(&FRAME, frame);
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
@@ -4235,7 +4353,7 @@ impl State {
         let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
         if size.is_some() {
             if !crate::pipeline::is_builder(self.pipeline as This) {
-                once!(pipeline = p.name, "a dispatch counted in threads that is not the structure builder's");
+                once!(pipeline = &*p.name, "a dispatch counted in threads that is not the structure builder's");
             }
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
@@ -4555,7 +4673,7 @@ impl State {
                 crate::ambient::note_miss(if bound { MissNote::Bound } else { MissNote::NotReady });
                 // Once per program: what its tables hold, so one run names
                 // the place of the rays' image and of the depth.
-                static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                static SEEN: std::sync::Mutex<Vec<std::sync::Arc<str>>> = std::sync::Mutex::new(Vec::new());
                 let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
                 if seen.len() < 16 && !seen.contains(&p.name) {
                     seen.push(p.name.clone());
@@ -5388,6 +5506,9 @@ impl State {
             }
             made.push((slot, first * 32));
         }
+        // The slots' old resources retired above, under one lock
+        // (`crate::host::flush_retired`).
+        crate::host::flush_retired();
         made
     }
 
@@ -5795,7 +5916,12 @@ impl State {
         self.batch = None;
         // What is held back runs before the new batch's pass.
         unsettle_indirect(list);
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        let mut recent = std::mem::take(&mut self.recent_copies);
+        argument_copies(args, &mut recent);
+        let opened = crate::indirect::open_batch(list, (id, &args.buffer), &recent);
+        recent.clear();
+        self.recent_copies = recent;
+        let (mut table, scratch) = opened?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
@@ -6303,7 +6429,17 @@ impl<T: Copy + Default, const N: usize> Default for Few<T, N> {
 }
 
 impl<T: Copy, const N: usize> Few<T, N> {
-    fn push(&mut self, what: T) {
+    /// None yet; `fill` stands in the room of `N` (for a `T` without a
+    /// default).
+    pub(crate) fn with(fill: T) -> Self {
+        Few {
+            few: [fill; N],
+            len: 0,
+            many: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, what: T) {
         if self.many.is_empty() && self.len < N {
             self.few[self.len] = what;
             self.len += 1;
@@ -7437,4 +7573,322 @@ mod zero_alloc_tests {
 fn tabled_levels() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_LEVELS").is_some_and(|v| v == "1"))
+}
+
+/// The allocations per call taken out of the per-frame path (per-frame
+/// review 2026-12-01), each against the code it replaced.
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+    use std::sync::{Arc, Weak};
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// `Few` holds what a `Vec` pushed the same does, in its room and past
+    /// it.
+    #[test]
+    fn few_holds_what_a_vec_does() {
+        let mut seed = 0x0DDB_1A5E_5BAD_5EED;
+        for _ in 0..2000 {
+            let n = (xorshift(&mut seed) % 40) as usize;
+            let (mut a, mut b, mut v) = (
+                Few::<u64, 8>::default(),
+                Few::<u64, 16>::with(u64::MAX),
+                Vec::new(),
+            );
+            assert!(a.is_empty() && b.is_empty());
+            for _ in 0..n {
+                let x = xorshift(&mut seed) % 5;
+                a.push(x);
+                b.push(x);
+                v.push(x);
+                assert_eq!((&a[..], &b[..]), (&v[..], &v[..]));
+            }
+        }
+    }
+
+    /// `set_targets`'s test of what the host list has, before the review:
+    /// its lines with the state and the switch passed in.
+    fn old_set_targets_known(
+        host_targets: &mut Option<(Vec<TargetKey>, Option<TargetKey>)>,
+        keys: Vec<TargetKey>,
+        dsv: Option<TargetKey>,
+        cache: bool,
+    ) -> bool {
+        let now = (keys, dsv);
+        if cache && host_targets.as_ref() == Some(&now) {
+            return true;
+        }
+        *host_targets = Some(now);
+        false
+    }
+
+    /// Seeded runs of target lists (up to twelve, past the eight held in
+    /// room), mostly the same again: the same answer and the same state
+    /// left as before, every step.
+    #[test]
+    fn targets_known_as_before() {
+        let mut seed = 0x1234_5678_9ABC_DEF1;
+        let key = |r: u64| -> TargetKey {
+            (
+                (r % 3) as usize,
+                ((r >> 2) as usize % 2, [(r >> 4) as u32 % 2; 7]),
+            )
+        };
+        for round in 0..200u32 {
+            let (mut old, mut new) = (None, None);
+            let mut last: Vec<u64> = Vec::new();
+            for _ in 0..50 {
+                let r = xorshift(&mut seed);
+                // The same targets again half the time.
+                if r.is_multiple_of(2) || last.is_empty() {
+                    last = (0..(r >> 8) % 13).map(|_| xorshift(&mut seed)).collect();
+                }
+                let depth = (!(r >> 16).is_multiple_of(4)).then(|| key(r >> 20));
+                let cache = !round.is_multiple_of(10);
+                let old_keys: Vec<TargetKey> = last.iter().map(|&r| key(r)).collect();
+                let mut new_keys = Few::<TargetKey, 8>::default();
+                for &r in &last {
+                    new_keys.push(key(r));
+                }
+                assert_eq!(
+                    old_set_targets_known(&mut old, old_keys, depth, cache),
+                    host_has_targets(&mut new, &new_keys, depth, cache)
+                );
+                assert_eq!(old, new);
+            }
+        }
+    }
+
+    /// `memory_ready`'s lists before the review, made afresh.
+    fn old_memory_lists(
+        state: &State,
+        used: &[UsedResource],
+        user_data: &[victory_shader::emit::UserData],
+        compute: bool,
+        use_: crate::memory::Use,
+    ) -> MemoryLists {
+        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
+        // (What it may write: its root views of unordered access.)
+        let written: Vec<u64> = used
+            .iter()
+            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
+            .filter_map(|u| match state.roots_ref(compute).get(usize::from(u.slot)) {
+                Some(&Root::View(address)) => Some(address),
+                _ => None,
+            })
+            .collect();
+        for root in state.roots_ref(compute) {
+            match root {
+                // (Of a program that only walks structures, the structures'
+                // views below: its root views are constants and tables.)
+                Root::View(address) if use_ != crate::memory::Use::Reads => addresses.push(*address),
+                Root::Constants(values) => constants.extend_from_slice(values),
+                _ => {}
+            }
+        }
+        for u in user_data {
+            if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
+                addresses.push(state.view_address(compute, u.slot, u.dword));
+            }
+        }
+        (addresses, written, constants)
+    }
+
+    /// Seeded roots, used resources and user data: the lists filled into
+    /// kept ones (emptied after each, as `memory_ready` does) are the old.
+    #[test]
+    fn memory_lists_as_before() {
+        use crate::memory::Use;
+        use victory_shader::emit::{USER_VIEW_ADDRESS, UserData};
+        // A table of no views (zeros): its addresses are 0.
+        let table = [0u32; 64];
+        let mut seed = 0xC0FF_EE00_1234_5678;
+        let mut lists = MemoryLists::default();
+        for _ in 0..3000 {
+            let mut state = State::default();
+            let compute = xorshift(&mut seed).is_multiple_of(2);
+            for _ in 0..xorshift(&mut seed) % 8 {
+                let r = xorshift(&mut seed);
+                let root = match r % 4 {
+                    0 => Root::None,
+                    1 => Root::Table(table.as_ptr() as u64),
+                    2 => Root::Constants(
+                        (0..(r >> 8) % 5)
+                            .map(|k| (r >> 16) as u32 ^ k as u32)
+                            .collect(),
+                    ),
+                    _ => Root::View(r >> 8),
+                };
+                if r >> 62 == 0 {
+                    state.graphics.push(root);
+                } else {
+                    state.compute.push(root);
+                }
+            }
+            let kinds = [
+                ResourceType::Srv,
+                ResourceType::Uav,
+                ResourceType::Cbv,
+                ResourceType::Sampler,
+            ];
+            let roots = [RootType::Descriptor, RootType::Table, RootType::Constants];
+            let used: Vec<UsedResource> = (0..xorshift(&mut seed) % 6)
+                .map(|_| {
+                    let r = xorshift(&mut seed);
+                    UsedResource {
+                        kind: kinds[(r % 4) as usize],
+                        root: roots[((r >> 4) % 3) as usize],
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 0,
+                        slot: ((r >> 8) % 10) as u8,
+                    }
+                })
+                .collect();
+            let user_data: Vec<UserData> = (0..xorshift(&mut seed) % 4)
+                .map(|_| {
+                    let r = xorshift(&mut seed);
+                    UserData {
+                        index: 0,
+                        slot: (r % 10) as u8,
+                        root: if r >> 63 == 0 {
+                            RootType::Other(USER_VIEW_ADDRESS)
+                        } else {
+                            RootType::Constants
+                        },
+                        dword: ((r >> 8) % 32) as u32,
+                    }
+                })
+                .collect();
+            let use_ = match xorshift(&mut seed) % 3 {
+                0 => Use::Reads,
+                1 => Use::Builds { back: false },
+                _ => Use::Builds { back: true },
+            };
+            state.memory_lists(&used, &user_data, compute, use_, &mut lists);
+            assert!(lists == old_memory_lists(&state, &used, &user_data, compute, use_));
+            lists.0.clear();
+            lists.1.clear();
+            lists.2.clear();
+        }
+    }
+
+    struct Numbered {
+        id: u64,
+    }
+
+    /// `argument_copies` before the review, over any numbered things: its
+    /// lines, with what it returned for each live one (number and buffer)
+    /// the thing itself.
+    fn old_argument_copies(
+        copies: &mut Vec<Weak<Numbered>>,
+        first: &Arc<Numbered>,
+    ) -> Vec<Arc<Numbered>> {
+        let live: Vec<_> = copies
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|s| s.id != first.id)
+            .collect();
+        *copies = std::iter::once(first)
+            .chain(&live)
+            .take(crate::indirect::batch::SOURCES)
+            .map(std::sync::Arc::downgrade)
+            .collect();
+        live.to_vec()
+    }
+
+    /// Seeded runs of copies made, let go (their weak references left
+    /// dead) and opened with: the same copies kept and the same live ones
+    /// given, in order, as before.
+    #[test]
+    fn argument_copies_as_before() {
+        let mut seed = 0xFEED_FACE_CAFE_BEEF;
+        let mut held: Vec<Arc<Numbered>> = Vec::new();
+        let (mut old, mut new, mut live) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..5000 {
+            let r = xorshift(&mut seed);
+            if r.is_multiple_of(3) && !held.is_empty() {
+                held.swap_remove((r >> 8) as usize % held.len());
+            }
+            // Numbers from a few, at times two things with one.
+            let first = if r.is_multiple_of(4) || held.is_empty() {
+                let made = Arc::new(Numbered { id: (r >> 16) % 6 });
+                held.push(made.clone());
+                made
+            } else {
+                held[(r >> 24) as usize % held.len()].clone()
+            };
+            let given_before = old_argument_copies(&mut old, &first);
+            let mut given = Vec::new();
+            renew_copies(
+                &mut new,
+                &mut live,
+                &first,
+                |c| c.id,
+                |c| given.push(std::ptr::from_ref(c)),
+            );
+            assert!(live.is_empty());
+            assert_eq!(
+                given,
+                given_before.iter().map(Arc::as_ptr).collect::<Vec<_>>()
+            );
+            assert_eq!(old.len(), new.len());
+            assert!(old.iter().zip(&new).all(|(a, b)| Weak::ptr_eq(a, b)));
+        }
+    }
+}
+
+/// [`first_of_frame`] against the swap it replaced (per-frame review
+/// 2026-12-01).
+#[cfg(test)]
+mod first_of_frame_tests {
+    use super::*;
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// `early_textures`'s test of a new frame before the review.
+    fn old_first_of_frame(seen: &AtomicU64, frame: u64) -> bool {
+        seen.swap(frame, Ordering::Relaxed) != frame
+    }
+
+    /// Seeded frames, mostly the same again, at times the next, an older
+    /// one (a thread behind) or the very first: the same answers and the
+    /// same frame noted as before, every step.
+    #[test]
+    fn first_of_frame_as_before() {
+        let mut seed = 0xF2A3_E000_0000_0001;
+        let (old, new) = (AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX));
+        let mut frame = 0u64;
+        for _ in 0..20_000 {
+            let r = xorshift(&mut seed);
+            let asked = match r % 16 {
+                0..=9 => frame,
+                10..=12 => {
+                    frame += 1;
+                    frame
+                }
+                13 | 14 => frame.saturating_sub(1 + (r >> 8) % 3),
+                _ => [0, u64::MAX][((r >> 8) % 2) as usize],
+            };
+            assert_eq!(old_first_of_frame(&old, asked), first_of_frame(&new, asked));
+            assert_eq!(old.load(Ordering::Relaxed), new.load(Ordering::Relaxed));
+        }
+    }
 }
