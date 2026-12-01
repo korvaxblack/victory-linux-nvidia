@@ -466,6 +466,142 @@ thread_local! {
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// Ranges (first page, past the last) the kernel refused this thread,
+    /// the [`refusals_stand`] they stand under, and how many of the ranges
+    /// in [`GIVEN`] it has looked at.
+    static REFUSED: std::cell::RefCell<(u64, u64, std::collections::HashSet<(usize, usize)>)> =
+        std::cell::RefCell::new((u64::MAX, 0, Default::default()));
+}
+
+/// Memory the title was given near a refused range (pages, first and past
+/// the last), the last [`GIVEN_KEPT`] of it, and how many were ever put in.
+static GIVEN: Mutex<(u64, std::collections::VecDeque<(usize, usize)>)> = Mutex::new((0, std::collections::VecDeque::new()));
+/// [`GIVEN`]'s count, read with no lock.
+static GIVEN_TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const GIVEN_KEPT: usize = 256;
+
+/// The MiB of address space a refused range touched, hashed to one bit
+/// each: memory given anywhere else is not put in [`GIVEN`].
+static NEAR: [std::sync::atomic::AtomicU64; 128] = [const { std::sync::atomic::AtomicU64::new(0) }; 128];
+
+/// The bits of [`NEAR`] for the MiB of `[at, end)`, `f` called on each
+/// (word, bit) until it says to stop; all of them past 8,192 MiB.
+fn near_bits(at: usize, end: usize, mut f: impl FnMut(usize, u64) -> bool) {
+    let (from, to) = (at >> 20, end.saturating_sub(1).max(at) >> 20);
+    if to - from >= 8192 {
+        for word in 0..NEAR.len() {
+            if !f(word, u64::MAX) {
+                return;
+            }
+        }
+        return;
+    }
+    for mib in from..=to {
+        let hash = (mib as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 51;
+        if !f(hash as usize / 64, 1 << (hash % 64)) {
+            return;
+        }
+    }
+}
+
+/// Whether askings the kernel refuses, or would, are left unasked
+/// (`VICTORY_REFUSED_KEEP=1`; off by default: every asking goes to the
+/// kernel, as before). Two parts, both from upstream VIctory-NVIDIA:
+///
+/// - asked unguarded, view memory read-only by our hand is answered `None`
+///   with no call to GetWriteWatch, which refuses it (b36fff9e: a texture
+///   refresh asks so before asking guarded; refused askings 361 a frame ->
+///   2 to 4, kernel-asking time 34.1 -> 7 to 17 ms, the submitting thread's
+///   preparing 41.7 -> 36.4 ms, Proton on an RTX 4070 SUPER). The host's
+///   scan ([`scanned`]) is still asked first.
+/// - a range the kernel refused is not asked again for 64 frames, or until
+///   the title is given memory over it ([`refusals_stand`], 897b0f92).
+fn keep_refusals() -> bool {
+    #[cfg(test)]
+    if REFUSED_KEEP_IN_TEST.get() {
+        return true;
+    }
+    crate::asked_for!("VICTORY_REFUSED_KEEP")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`keep_refusals`], for this thread's askings.
+    static REFUSED_KEEP_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This thread's calls to GetWriteWatch.
+    static KERNEL_ASKS_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// What a refusal stands under: the 64 frames it was made in. Inside that
+/// it stands until the title is given memory over it ([`refusals_given`]):
+/// only memory allocated write-watched turns a refusal into an answer.
+/// Freed memory, and views mapped or unmapped, stay refused.
+///
+/// In a 20 s stretch of a title's intro, 65 askings a frame were refused
+/// (ranges across reservations, and views), the same ranges again every
+/// frame though nothing about them changed, 2.6 ms of kernel calls a
+/// frame (upstream 897b0f92). Each thread keeps its own, so asking takes
+/// no lock all threads share. A refusal kept by mistake costs time, not
+/// correctness: the range is guarded, as any range the kernel refuses, and
+/// the asking after finds every page written since. Every 64 frames all
+/// are asked again, in case memory changed with nobody telling.
+fn refusals_stand() -> u64 {
+    crate::frame::current() / 64
+}
+
+/// The title was given memory at `[at, at + len)`: refusals of ranges that
+/// overlap it are asked again.
+fn refusals_given(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    if len == 0 || !keep_refusals() {
+        return;
+    }
+    let mut near = false;
+    near_bits(at, at.saturating_add(len), |word, bit| {
+        near = NEAR[word].load(Relaxed) & bit != 0;
+        !near
+    });
+    if !near {
+        return;
+    }
+    let mut g = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    g.1.push_back((at / PAGE, at.saturating_add(len).div_ceil(PAGE)));
+    if g.1.len() > GIVEN_KEPT {
+        g.1.pop_front();
+    }
+    g.0 += 1;
+    GIVEN_TOLD.store(g.0, Release);
+}
+
+/// This thread's refusals as they stand now: all gone with a new
+/// [`refusals_stand`], those the title was given memory over since gone.
+fn refusals<T>(f: impl FnOnce(&mut std::collections::HashSet<(usize, usize)>) -> T) -> T {
+    use std::sync::atomic::Ordering::Acquire;
+    let stand = refusals_stand();
+    REFUSED.with(|r| {
+        let mut r = r.borrow_mut();
+        let (at, seen, ranges) = &mut *r;
+        if *at != stand {
+            *at = stand;
+            *seen = GIVEN_TOLD.load(Acquire);
+            ranges.clear();
+        } else if GIVEN_TOLD.load(Acquire) != *seen {
+            let g = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+            let new = (g.0 - *seen) as usize;
+            if new > g.1.len() {
+                ranges.clear();
+            } else {
+                for &(a, b) in g.1.iter().skip(g.1.len() - new) {
+                    ranges.retain(|&(first, last)| b <= first || last <= a);
+                }
+            }
+            *seen = g.0;
+        }
+        f(ranges)
+    })
+}
+
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
@@ -474,6 +610,11 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     if let Some(pages) = scanned(first, last) {
         return Some(pages);
+    }
+    // Refused lately, and no memory given over it since: refused again,
+    // with no call ([`keep_refusals`]).
+    if keep_refusals() && refusals(|r| r.contains(&(first, last))) {
+        return None;
     }
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
@@ -484,6 +625,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let mut granularity = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        #[cfg(test)]
+        KERNEL_ASKS_IN_TEST.set(KERNEL_ASKS_IN_TEST.get() + 1);
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
@@ -501,6 +644,13 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(11, started.elapsed().as_nanos() as u64);
         }
         if failed {
+            if keep_refusals() {
+                near_bits(first * PAGE, last * PAGE, |word, bit| {
+                    NEAR[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+                    true
+                });
+                refusals(|r| r.insert((first, last)));
+            }
             return None;
         }
         #[cfg(feature = "diagnostics")]
@@ -1083,7 +1233,17 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse.)
     let refused = guarded && light() && PROTECTED.any(first, last);
-    let pages = match if refused { None } else { kernel_written(first, last) } {
+    // Asked unguarded, it would refuse too: the answer is `None` without
+    // asking it, and the host's scan is asked all the same
+    // ([`keep_refusals`]).
+    let unwatched = !guarded && light() && keep_refusals() && PROTECTED.any(first, last);
+    let pages = match if refused {
+        None
+    } else if unwatched {
+        scanned(first, last)
+    } else {
+        kernel_written(first, last)
+    } {
         Some(pages) => pages,
         None => {
             guards_asked = true;
@@ -2038,6 +2198,7 @@ fn reserved_like_a_placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    refusals_given(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -4498,6 +4659,84 @@ mod tests {
             unsafe { (at as *mut u8).write_volatile(1) };
         }
         assert_eq!(refresh(), [early / PAGE, late / PAGE]);
+    }
+
+    /// With `VICTORY_REFUSED_KEEP=1`, guarded view memory asked about
+    /// unguarded is not write-watched, and the kernel is not asked (it would
+    /// refuse); asked guarded, it is answered as before (upstream b36fff9e).
+    #[test]
+    fn guarded_view_memory_asked_unguarded_asks_no_kernel() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile,
+        };
+
+        const SIZE: usize = 2 * BLOCK;
+        struct View(MEMORY_MAPPED_VIEW_ADDRESS);
+        impl Drop for View {
+            fn drop(&mut self) {
+                title_memory_unmapping(self.0.Value as usize, SIZE);
+                // SAFETY: our view is still mapped.
+                unsafe { UnmapViewOfFile(self.0) };
+            }
+        }
+        // SAFETY: a new committed pagefile section; the view keeps it after the handle closes.
+        let view = unsafe {
+            let section =
+                CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE);
+            CloseHandle(section);
+            assert!(!view.Value.is_null());
+            View(view)
+        };
+        let start = view.0.Value as usize;
+        // Taken once: its blocks are read-only by our hand from here on.
+        assert!(writes(start, start + SIZE, true).is_some());
+        assert!(guarded(start, start + SIZE));
+        REFUSED_KEEP_IN_TEST.set(true);
+        let asked = KERNEL_ASKS_IN_TEST.get();
+        assert!(writes(start, start + SIZE, false).is_none(), "not write-watched");
+        assert_eq!(KERNEL_ASKS_IN_TEST.get(), asked, "no kernel asking");
+        assert!(writes(start, start + SIZE, true).is_some(), "guarded, as before");
+        REFUSED_KEEP_IN_TEST.set(false);
+        // Switched off, the kernel is asked, and refuses.
+        assert!(writes(start, start + SIZE, false).is_none());
+        assert_eq!(KERNEL_ASKS_IN_TEST.get(), asked + 1);
+    }
+
+    /// With `VICTORY_REFUSED_KEEP=1`, a range the kernel refused is refused
+    /// again with no kernel asking, until the title is given memory over it
+    /// (upstream 897b0f92).
+    #[test]
+    fn a_refused_range_is_not_asked_again_until_memory_is_given_over_it() {
+        // SAFETY: a fresh allocation, not write-watched; freed at the end.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        let (first, last) = (p / PAGE, (p + 2 * PAGE).div_ceil(PAGE));
+        REFUSED_KEEP_IN_TEST.set(true);
+        // (Refusals stand for 64 frames: another test may end one meanwhile.)
+        let stand = refusals_stand();
+        let asked = KERNEL_ASKS_IN_TEST.get();
+        assert!(kernel_written(first, last).is_none());
+        assert_eq!(KERNEL_ASKS_IN_TEST.get(), asked + 1);
+        assert!(kernel_written(first, last).is_none());
+        if refusals_stand() == stand {
+            assert_eq!(KERNEL_ASKS_IN_TEST.get(), asked + 1, "refused again with no kernel asking");
+        }
+        // Memory given elsewhere leaves it refused; over it, asked again.
+        refusals_given(p + (64 << 30), PAGE);
+        if refusals_stand() == stand {
+            assert!(refusals(|r| r.contains(&(first, last))));
+        }
+        title_memory_allocated(p + PAGE, PAGE);
+        assert!(!refusals(|r| r.contains(&(first, last))));
+        let asked = KERNEL_ASKS_IN_TEST.get();
+        assert!(kernel_written(first, last).is_none());
+        assert_eq!(KERNEL_ASKS_IN_TEST.get(), asked + 1);
+        REFUSED_KEEP_IN_TEST.set(false);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
     /// A range of view memory whose first block is not mapped is a view
