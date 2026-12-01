@@ -10,8 +10,9 @@
 # order). The baseline runs first whatever is named. These runs are never in the
 # default list:
 #   before    the Linux defaults of before 2026-12-01 (fast waits, the host's mmap,
-#             the kernel noting writes and windows in card memory through the
-#             resizable BAR are play.sh's defaults since)
+#             the kernel noting writes, windows in card memory through the
+#             resizable BAR and short-lived targets in memory of their own are
+#             play.sh's defaults since)
 #   writecheck every copy sent up checked: for the picture and the report's up-copy
 #             check lines, not timed
 #   cardwindows, native1440: whether the card waits for the bus or is held back by
@@ -32,9 +33,10 @@
 #             and faces)
 #   pairedmiss ssrpaired with the reflections' ray-miss program run: whether
 #             the two read texels nothing writes (after ssrpaired)
-#   pairedest, pairedalias0: the two runs without code of
-#             notes/REFLECTIONS-INPUTS-PLAN.md (the estimate in place of the sky;
-#             transient targets on pages of their own); after ssrpaired
+#   pairedest the reflection estimate in place of the sky's light
+#             (notes/REFLECTIONS-INPUTS-PLAN.md A1); after ssrpaired
+#   alias1    short-lived targets sharing pages again: what play.sh's default of
+#             memory of their own buys in the picture, and its card memory
 #   bigdirect only in a session of its own on a release build, baseline and all:
 #             VICTORY_EXE=<release victory.exe> scripts/linux/playtest.sh bigdirect
 #             (the diag build's allocator keeps no big blocks: there it is the
@@ -90,14 +92,14 @@ scrubinf|VICTORY_NAN_SCRUB_INF=1|no|an infinity held at 65504 with its sign, not
 raymisskeep|VICTORY_RAYMISS_KEEP=1|no|the reflections ray-miss program run (left out by default): coloured sparkles on glossy or backlit surfaces turning into white grain mean texels the left-out miss never writes
 wide71883|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,34992f2b65a789a5,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631|no|one of the two refused reflection programs, 71883e40 (the opaque temporal resolve), given the wave-wide form again (the other eleven of the translator list stay without it): what it breaks (11-30: glowing green and red eyes); shaders translated again
 wide34992|VICTORY_WAVE_WIDE_FALLBACK_SKIP=068786c4b7e04851,0ffd3b911e35e7d0,1069ceb574bc92ca,3c9d23fa83d63d43,4031c6c05fa7ec48,441c0b3940ddfa2d,6547aeeef562cc81,71883e40620a567a,780546beec578f2c,81c535cf85fd9fd5,cdaa46da629ca631|no|one of the two refused reflection programs, 34992f2b, given the wave-wide form again (the other eleven of the translator list stay without it): what it breaks (11-30: red and green strips on glass); shaders translated again
-before|VICTORY_GPU_ONLY=0 VICTORY_WINE_MAP=0 VICTORY_WRITE_TRACK=off VICTORY_WINDOWS_BAR_MB=0 WINEFSYNC=0 WINEESYNC=0 WINENTSYNC=0|no|the Linux defaults before 2026-12-01 (no fast waits, no host mmap, guards in place of the kernel noting writes, windows in the PC memory): what the defaults buy on this PC; on one whose processor is its limit, the most
+before|VICTORY_GPU_ONLY=0 VICTORY_WINE_MAP=0 VICTORY_WRITE_TRACK=off VICTORY_WINDOWS_BAR_MB=0 VICTORY_ALIAS_TARGETS=1 WINEFSYNC=0 WINEESYNC=0 WINENTSYNC=0|no|the Linux defaults before 2026-12-01 (no fast waits, no host mmap, guards in place of the kernel noting writes, windows in the PC memory, short-lived targets sharing pages): what the defaults buy on this PC; on one whose processor is its limit, the most
 cardwindows|VICTORY_CARD_WINDOWS_MB=4096|no|up to 4 GB of the title memory its draws read (windows) copied to the card, not 1 GB, where they are not in card memory through the resizable BAR already (the play.sh default; on a PC without one, all of them): on a narrow link (an eGPU, 4 lanes) whether the card waits for the bus; the report card idle and fps
 nobar|VICTORY_WINDOWS_BAR_MB=0|no|windows back in the PC memory, as before 2026-12-01 (play.sh keeps them in card memory the processor writes through a resizable BAR, where the card offers it): what that default buys on this PC, and the RAM it saves (frames.py windows on the framelog: ram_resident_mb)
+alias1|VICTORY_ALIAS_TARGETS=1|no|short-lived render targets and UAV textures sharing 64 KiB pages again, as before 2026-12-01 (play.sh gives each memory of its own): do the coloured strips and the glitter on the boat come back; the card memory it saves (frames.py windows: vram_used_mb)
 native1440|VICTORY_NATIVE_1440P=1|no|the picture made at 2560x1440, not 3840x2160 (less than half the pixels): whether the card is held back by pixels; fps and card idle
 ssrpaired|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5|no|the two refused reflection programs translated in the paired form (one host thread runs two console lanes): reflections at glossy floors and windows, no glowing eyes, no strips on glass; shaders translated again
 pairedmiss|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5 VICTORY_RAYMISS_KEEP=1|no|ssrpaired with the reflections ray-miss program run (left out by default), so that the texels the two programs read are written this frame: glowing eyes, red and green glitter on glass and a mosaic of other textures on skin gone (a white grain on floors seen at a grazing angle instead) mean the two read texels nothing writes, not a fault of their translation; after ssrpaired, whose translations it reuses
 pairedest|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5 VICTORY_RAYMISS_KEEP=1 VICTORY_AMBIENT_SPECULAR=1 VICTORY_AMBIENT_SPECULAR_BOUND=1|no|pairedmiss with the reflection estimate written over the miss program sky light (notes/REFLECTIONS-INPUTS-PLAN.md A1): reflections back with no sky glare and no white grain, and no green or purple vehicles (11-28, when the two programs still had the wave-wide form); the log ten-second line a stand-in for reflections counts where no estimate was made; after ssrpaired, whose translations it reuses
-pairedalias0|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5 VICTORY_ALIAS_TARGETS=0|no|ssrpaired with every transient target in memory of its own, not on pages it shares with others (REFLECTIONS-INPUTS-PLAN.md B1): a skin mosaic of other textures turning flat (black or one colour) means the two programs read a transient image nothing writes this frame; 1.5 to 3 GB more of the card memory; after ssrpaired, whose translations it reuses
 gputiming|VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1|no|each list of a submission run and timed on its own, every command noted: the card time by command and by pipeline in the report, the heaviest first; slow (the lists do not overlap, and every command is written out), so not timed|-
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
