@@ -1075,8 +1075,14 @@ fn a_program_counted_in_threads() {
 /// (ProjectLeonida/mandy 0bc6e21a1).
 #[test]
 fn several_waves_pair_where_every_way_passes_their_barriers() {
+    // The host waves take their console waves from the flat id (mandy 903e3731e): the barrier of
+    // the counter that hands them out is gone; with `VICTORY_WAVE_BASE_FLAT=0` it is back.
+    takes(&waves_meeting(true, false), 1);
+    takes(&waves_meeting(true, true), 1);
+    lower::TEST_FLAT_WAVE_BASE.set(Some(false));
     takes(&waves_meeting(true, false), 2);
     takes(&waves_meeting(true, true), 2);
+    lower::TEST_FLAT_WAVE_BASE.set(None);
     let (shader, did) = emitted(&waves_meeting(false, false), NAMED);
     assert_eq!(
         did,

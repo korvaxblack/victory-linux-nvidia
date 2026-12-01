@@ -577,6 +577,7 @@ class Playtest(unittest.TestCase):
             "cardall": ["VICTORY_CARD_ALL=1"], "waterlight0": ["VICTORY_WATER_LIGHT=0"],
             "hostfloat": ["VICTORY_HOST_FLOAT=1"], "floatshort": ["VICTORY_MINMAX_NONZERO=1", "VICTORY_MED3_CLAMP=1"],
             "shadowlit": ["VICTORY_SHADOW_RAYS_LIT=1"], "fenceglobal0": ["VICTORY_UAV_FENCE_GLOBAL=0"],
+            "twinbias": ["VICTORY_TWIN_BIAS=1"],
         }
         for name, switches in batch.items():
             self.assertEqual(runs[name], switches, name)
@@ -597,7 +598,7 @@ class Playtest(unittest.TestCase):
         # The translator's switches among them are in the shader key: each run translates again.
         with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "shader_cache.rs")) as f:
             keyed = re.search(r"const KEYED: \[&str; \d+\] = \[(.*?)\];", f.read(), re.S).group(1)
-        for name in ("hostfloat", "floatshort", "shadowlit", "fenceglobal0"):
+        for name in ("hostfloat", "floatshort", "shadowlit", "fenceglobal0", "twinbias"):
             for switch in batch[name]:
                 self.assertIn(f'"{switch.split("=", 1)[0]}"', keyed, name)
         # VICTORY_BIG_DIRECT acts in release builds only (bigalloc.rs); the session's build is the diag one.

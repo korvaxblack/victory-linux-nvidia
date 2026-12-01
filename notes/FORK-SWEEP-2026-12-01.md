@@ -30,8 +30,72 @@ the source's own, on its own hardware, mostly under Windows. None was measured u
   never null; foxhound found vkd3d-proton refuses that. Session F's grep for "host pipeline library not rebuilt"
   confirms it. The fix is in the batch.
 
-## In tonight's batch (branch `batch/forks-2026-12-01`)
-Filled in as the ports land: each item's source, switch, default and tests.
+## In the batch (branch `batch/forks-2026-12-01`)
+Four ports, each in its own branch, merged here; every item has tests. The translator items change the shader key, so
+the batch needs one new preload.
+
+- **On by default:** fixes. Each translator fix has a switch that restores the old form, kept for a run that shows
+  what it changed.
+- **Off by default:** speed changes. Each is a switch with a playtest run of its own, and becomes the default after
+  one winning run with the picture fine (the owner's rule).
+
+**The translator (needs the new preload)**
+| Change | Source | Switch, default | Run |
+|---|---|---|---|
+| Test-only files left out of the translator fingerprint: fewer preloads after this one | Vice-Tay 99a66463, mandy aec6998a9 | always | — |
+| A skip around a loop stays only where lanes reach the scalars; ordinary loops keep their 32-lane forms ("cannot swim, boats sink") | upstream 73472599 | `VICTORY_LOOP_SKIP_LANES`, on | — |
+| A packed word written to all four channels stored as an integer (R9G9B9E5 words zeroed as NaN: black splotches) | upstream 033c372c | `VICTORY_PACKED_STORE`, on | — |
+| Shadow rays blocked while no ray-tracing structures are built (a grid of white dots in shade) | upstream 8e53c2c5 | on; `VICTORY_SHADOW_RAYS_LIT=1` restores | `shadowlit` |
+| NaN tests on the bits (NVIDIA's compiler folds float-compare NaN guards: growing black blocks) | mandy a4fcebbf1 | `VICTORY_NAN_EXACT`, on | — |
+| 1-D groups' console base from the flat id; whole-wave sections after an unmatched saveexec | mandy 903e3731e, 709a6bbb1 | `VICTORY_WAVE_BASE_FLAT`, `VICTORY_WAVE_SECTIONS_PAST`, on | — |
+| Saturating float-to-int conversions; the shift-adds' carry in SCC | mandy 1341d658b (Broadside-RT 46f85d80 the same) | `VICTORY_CVT_SATURATE`, `VICTORY_LSHL_ADD_SCC`, on | — |
+| Programs writing only through global stores get the UAV fence at group barriers | VIctory-RDNA 7bc31e7 | `VICTORY_UAV_FENCE_GLOBAL`, on | `fenceglobal0` |
+| Max, min, med3 and the legacy multiply as plain host operations on NVIDIA | foxhound 9b11fac5 | `VICTORY_HOST_FLOAT`, off | `hostfloat` |
+| Float min and max with a non-zero constant, med3 of constants, in shorter code with the same bits | mandy 52db6f8d4 | `VICTORY_MINMAX_NONZERO`, `VICTORY_MED3_CLAMP`, off | `floatshort` |
+| The paired form exact in more of the console's code: wider and narrower LDS accesses, returning atomics, fixed-lane reads, spilled programs, partial groups, groups of several waves | mandy #2662, 0bc6e21a1, 9899a9801 | by name (`VICTORY_PAIRED_FOR`) | `ssrpaired` |
+| LDS subtracts as compare-exchange loops (the same result) | mandy 9899a9801 | always | — |
+| `VICTORY_PAIRED_FOR` keys only the programs it names, so a change of the list translates those alone | mandy | always | — |
+| Raw twins that do not begin on 16 bytes kept with a bias, not made null (distant trees) | mandy 1bb188cf5, de66085aa | `VICTORY_TWIN_BIAS`, off | `twinbias` |
+
+**The card (no preload)**
+| Change | Source | Switch, default | Run |
+|---|---|---|---|
+| Alias copy layouts made again when the texture at a view's address changes format or levels (lists failed to close) | upstream 2a637617 | always | — |
+| Alias copies texture to texture in one copy, no buffer between | upstream 1ef976c3 | `VICTORY_ALIAS_DIRECT`, off | `aliasdirect` |
+| The R9G9B9E5 views read straight from the R32 texture through castable formats: no copy | mandy #2660 (d9a75eb8f, fdfe5ccbf, 8aaf91fd9) | `VICTORY_ALIAS_CAST`, off | `aliascast` |
+| The layer's own lists timed on the card: sends, compares, preludes, present | mandy 281280d3f | `VICTORY_OWN_STAMPS`, off (diagnostics) | `ownstamps` |
+| Depth twins made at first use, so no depth-to-twin sync is skipped (blocks of stale content) | upstream 4ffb47bb | on; `VICTORY_LAZY_TWINS=1` restores | `lazytwins` |
+| The dead render-target sweep lets a host copy go only when its whole range is unmapped | Broadside-RT 61df6b30, 01a8414a | always | — |
+| A pipeline a frame waits for jumps the making queue; a wait budget never moves backward | mandy ffd3681b2, 233602088 | on; `VICTORY_PIPELINE_AWAITED=0` restores | `awaited0` |
+
+**The processor, the pipeline library and audio (no preload)**
+| Change | Source | Switch, default | Run |
+|---|---|---|---|
+| Write-watch askings the kernel refuses not asked again for 64 frames; read-only view memory not asked | upstream b36fff9e, 897b0f92 | `VICTORY_REFUSED_KEEP`, off | `refusedkeep` |
+| A submission guards its refreshed view ranges in one go | foxhound 8ecf5ab5 | `VICTORY_GUARD_BATCH`, off | `guardbatch` |
+| Written pages go up by the 4 KiB blocks that changed | mandy 6d0ba44f0, d920d850d | `VICTORY_TAKE_BLOCKS`, off | `takeblocks` |
+| A refresh job does its nested copies in place | VIctory-RDNA 69ebdaf | `VICTORY_WIDE_NESTED`, off | `widenested` |
+| Quiet guarded textures hashed one turn in 16 | mandy b8bd37111 | `VICTORY_TEXTURE_HASH_BACKOFF`, off | `hashbackoff` |
+| Ranges already compared not read again | upstream 8ab3c034, 7ada6b27 | `VICTORY_RANGE_MEMO`, off | `rangememo` |
+| The rebuilt pipeline library asked for with a null blob (an empty Rust slice's pointer is never null; vkd3d-proton refused it, so the library was never compacted) | ours; foxhound 06fd9b5c found it | always | — |
+| No host pipeline library, for a run | Vice-Tay d9d53e70 | `VICTORY_LIBRARY`, kept (1) | `library0` |
+| A failed rename keeps the saved pipelines counted; one save at a time | Vice-Tay e9b0d0e0 | always | — |
+| One condition variable per pending pipeline, not one waking every waiter | Vice-Tay 59c47e63 | always | — |
+| The XMA decoder at the helpers' priority (+1); it was starved, and the audio stuttered | upstream 867a1534 | `VICTORY_XMA_PRIORITY`, 1 (0 = before) | — |
+| XMA and Opus decoders keep their buffers | Vice-Tay 6cc88412 | always | — |
+| XMemFreeDefault's 32-bit path tells the GPU side | mandy 1341d658b | always | — |
+
+**Known risks**
+- `VICTORY_ALIAS_CAST` needs `ID3D12Device10`, enhanced barriers and relaxed format casting from vkd3d-proton; the
+  report line "alias cast offered" says. Views a shader picks by computed index are not covered by its fallback, as
+  in mandy.
+- The paired form's fence between lanes of one host wave in a branching group of several waves was tested by mandy
+  on Windows D3D12 only.
+- `VICTORY_TWIN_BIAS` is measured on an RX 6800 only.
+- Found while porting, not changed: the main idle sweep's `mapped_bytes` answers "nothing mapped" when neither end
+  page is mapped, even with pages mapped between.
+- The translator's file was 8 KB over the policy's per-file limit once all four ports were merged. The handle
+  lowering moved whole into `emit/lower/handles.rs`.
 
 ## Runs that need no code
 - `cardall` (`VICTORY_CARD_ALL=1`): every title buffer gets a card copy, not only those of 64 KiB and up. It is part of
