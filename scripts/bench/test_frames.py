@@ -564,6 +564,8 @@ class Playtest(unittest.TestCase):
         self.assertEqual(linux["VICTORY_ALIAS_TARGETS"], "0")
         self.assertNotIn("pairedalias0", runs)
         self.assertEqual(runs["alias1"], ["VICTORY_ALIAS_TARGETS=1"])
+        # The most the alias copies can cost: none made (the picture goes wrong on purpose); a runtime switch.
+        self.assertEqual(runs["aliascopy0"], ["VICTORY_ALIAS_COPY=0"])
         # VICTORY_BIG_DIRECT acts in release builds only (bigalloc.rs); the session's build is the diag one.
         self.assertNotIn("bigdirect", defaults_listed)
         # VICTORY_HEAP=mi acts only in a build with mimalloc linked in (heap.rs), and changes every
@@ -582,7 +584,7 @@ class Playtest(unittest.TestCase):
         self.assertEqual(runs["writecheck"], ["VICTORY_UPCOPY_CHECK=1"])
         self.assertEqual(runs["base2"], [])
         for name in ("writecheck", "base2", "before", "cardspans", "gputiming", "cardwindows", "nobar", "alias1",
-                     "native1440"):
+                     "aliascopy0", "native1440"):
             self.assertNotIn(name, defaults_listed)
         # The card's own time: its stamps (light), and every command timed (slow, so not timed itself).
         self.assertEqual(runs["cardspans"], ["VICTORY_CARD_SPANS=1"])
@@ -636,7 +638,7 @@ class Playtest(unittest.TestCase):
         with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "shader_cache.rs")) as f:
             keyed = re.search(r"const KEYED: \[&str; \d+\] = \[(.*?)\];", f.read(), re.S).group(1)
         for switch in ("VICTORY_RAYMISS_KEEP", "VICTORY_AMBIENT_SPECULAR", "VICTORY_AMBIENT_SPECULAR_BOUND",
-                       "VICTORY_ALIAS_TARGETS"):
+                       "VICTORY_ALIAS_TARGETS", "VICTORY_ALIAS_COPY"):
             self.assertNotIn(f'"{switch}"', keyed, "a runtime switch: no new translation")
         self.assertEqual(runs["samplemask0"], ["VICTORY_SAMPLE_MASK=0"])
         with tempfile.TemporaryDirectory() as d:

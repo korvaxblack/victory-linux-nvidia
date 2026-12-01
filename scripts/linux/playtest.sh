@@ -24,6 +24,8 @@
 #   cardspans how long the card itself works, by its own timestamps: whether play
 #             waits for the card or for the processor
 #   gputiming the card's time by command and by pipeline; slow, so not timed
+#   aliascopy0 no alias copies: the most making them unneeded can give; the
+#             picture goes wrong on purpose (stale sky and probe light)
 #   nanscrub0, scrubbits, scrubinf, raymisskeep: for the coloured strips in strong
 #             light (the picture, at a spot that shows them; notes/PLAYTEST-2026-11-30-5090.md)
 #   wide71883, wide34992: the two refused reflection programs given the wave-wide
@@ -101,6 +103,7 @@ ssrpaired|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5|no|the two refuse
 pairedmiss|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5 VICTORY_RAYMISS_KEEP=1|no|ssrpaired with the reflections ray-miss program run (left out by default), so that the texels the two programs read are written this frame: glowing eyes, red and green glitter on glass and a mosaic of other textures on skin gone (a white grain on floors seen at a grazing angle instead) mean the two read texels nothing writes, not a fault of their translation; after ssrpaired, whose translations it reuses
 pairedest|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5 VICTORY_RAYMISS_KEEP=1 VICTORY_AMBIENT_SPECULAR=1 VICTORY_AMBIENT_SPECULAR_BOUND=1|no|pairedmiss with the reflection estimate written over the miss program sky light (notes/REFLECTIONS-INPUTS-PLAN.md A1): reflections back with no sky glare and no white grain, and no green or purple vehicles (11-28, when the two programs still had the wave-wide form); the log ten-second line a stand-in for reflections counts where no estimate was made; after ssrpaired, whose translations it reuses
 gputiming|VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1|no|each list of a submission run and timed on its own, every command noted: the card time by command and by pipeline in the report, the heaviest first; slow (the lists do not overlap, and every command is written out), so not timed|-
+aliascopy0|VICTORY_ALIAS_COPY=0|no|no alias copies on the card (7 ms a frame in session E): the most that making them unneeded can give (notes/CARD-TIME-PLAN.md); the sky and probe light go stale, so the picture is not the point; fps and the report card lines
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
 placedreads|VICTORY_PLACED_READS=1|two|the same fill done on the card out of the bytes the copy reads: flights_wait, and the picture; after placedfills (013)
