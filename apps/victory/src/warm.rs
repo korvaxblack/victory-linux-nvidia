@@ -21,6 +21,10 @@ const LONGEST: Duration = Duration::from_secs(180);
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
+/// Most passes of one warm over the pipelines a pass left unanswered
+/// (`VICTORY_WARM_ROUNDS`).
+const ROUNDS: usize = 5;
+
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -88,6 +92,40 @@ fn to_make(
         }
     }
     (all, reused, twins)
+}
+
+/// The rounds `VICTORY_WARM_ROUNDS` (`asked`) asks for: [`ROUNDS`] unless it
+/// is a number, and at least 1 (`=1`: one pass, as before).
+fn rounds_asked(asked: Option<&str>) -> usize {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(ROUNDS).max(1)
+}
+
+/// Has `pass` make `todo`, then again those it left unanswered (`pass`
+/// gives back those it answered: made, refused by the driver, or named in
+/// warm-bad.txt), until every one is answered, a round answers none or
+/// `rounds` have run: those left, and the rounds run. A pass leaves out the
+/// pipelines of a process that ended before it answered for all of them (or
+/// never started), and the preload after it made them (upstream c85cc7dd:
+/// players ran the precompilation 2 to 3 times).
+fn in_rounds(
+    mut todo: Vec<usize>,
+    rounds: usize,
+    mut pass: impl FnMut(&[usize]) -> HashSet<usize>,
+) -> (Vec<usize>, usize) {
+    for round in 1..=rounds {
+        let answered = pass(&todo);
+        let before = todo.len();
+        todo.retain(|n| !answered.contains(n));
+        if todo.is_empty() || todo.len() == before || round == rounds {
+            return (todo, round);
+        }
+        println!(
+            "{} pipelines were not made (their processes ended early); making them again, round {} of {rounds}",
+            todo.len(),
+            round + 1
+        );
+    }
+    (todo, 0)
 }
 
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
@@ -158,56 +196,73 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
              each once (what the driver kept comes back quickly), the next ones only those a change of the translator changed"
         );
     }
-    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
-    let next = AtomicUsize::new(0);
+    let total = all.len();
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
-    std::thread::scope(|s| {
-        for _ in 0..jobs.min(chunks.len()) {
-            s.spawn(|| {
-                while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let mut rest = chunk;
-                    while !rest.is_empty() {
-                        let (made, ended) = child(rest, |n, ms, there| {
-                            if ms >= SLOW_MS {
-                                let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+    // `VICTORY_WARM_ROUNDS=1`: one pass, as before.
+    let rounds = rounds_asked(std::env::var("VICTORY_WARM_ROUNDS").ok().as_deref());
+    let (left, ran) = in_rounds(all, rounds, |todo| {
+        let chunks: Vec<&[usize]> = todo.chunks(AT_ONCE).collect();
+        let next = AtomicUsize::new(0);
+        let answered = Mutex::new(HashSet::<usize>::new());
+        std::thread::scope(|s| {
+            for _ in 0..jobs.min(chunks.len()) {
+                s.spawn(|| {
+                    while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let mut rest = chunk;
+                        while !rest.is_empty() {
+                            let (made, ended) = child(rest, |n, ms, there| {
+                                if ms >= SLOW_MS {
+                                    let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                                }
+                                lock(&answered).insert(n);
+                                let mut state = lock(&state);
+                                state.0.push(ms);
+                                state.1 += usize::from(!there);
+                                let count = state.0.len();
+                                if count.is_multiple_of(1000) {
+                                    println!("{count} of {total}, {:.0} s", began.elapsed().as_secs_f64());
+                                }
+                                drop(state);
+                                // One with no host pipeline was left out (a
+                                // pipeline the run's switches leave out, such as
+                                // `CS_RaytracingResolve` without the structure
+                                // builder) or refused: not done, so that a warm
+                                // with other switches still makes it.
+                                if there && let Some(name) = names.get(&n) {
+                                    let _ = writeln!(lock(&done_out), "{marks} {name}");
+                                }
+                            });
+                            rest = &rest[made.min(rest.len())..];
+                            match (ended, rest.split_first()) {
+                                (Some(why), Some((&n, after))) => {
+                                    // The one it was at.
+                                    println!("pipeline {n} {}: {why}", keys[n]);
+                                    let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                                    lock(&answered).insert(n);
+                                    lock(&state).2 += 1;
+                                    rest = after;
+                                }
+                                _ => break,
                             }
-                            let mut state = lock(&state);
-                            state.0.push(ms);
-                            state.1 += usize::from(!there);
-                            let count = state.0.len();
-                            if count.is_multiple_of(1000) {
-                                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
-                            }
-                            drop(state);
-                            // One with no host pipeline was left out (a
-                            // pipeline the run's switches leave out, such as
-                            // `CS_RaytracingResolve` without the structure
-                            // builder) or refused: not done, so that a warm
-                            // with other switches still makes it.
-                            if there && let Some(name) = names.get(&n) {
-                                let _ = writeln!(lock(&done_out), "{marks} {name}");
-                            }
-                        });
-                        rest = &rest[made.min(rest.len())..];
-                        match (ended, rest.split_first()) {
-                            (Some(why), Some((&n, after))) => {
-                                // The one it was at.
-                                println!("pipeline {n} {}: {why}", keys[n]);
-                                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
-                                lock(&state).2 += 1;
-                                rest = after;
-                            }
-                            _ => break,
                         }
                     }
-                }
-            });
-        }
+                });
+            }
+        });
+        answered.into_inner().unwrap_or_else(|e| e.into_inner())
     });
+    if left.is_empty() && ran > 1 {
+        println!("every pipeline to make answered after {ran} rounds");
+    } else if !left.is_empty() {
+        println!(
+            "{} pipelines were not made (their processes ended early); the next preload tries them again",
+            left.len()
+        );
+    }
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
@@ -449,5 +504,44 @@ mod tests {
         h.update(b"p");
         h.update(b"card");
         assert_eq!(a, h.finalize().to_hex()[..16]);
+    }
+
+    /// Pipelines a pass left unanswered (their process ended early) go round
+    /// again, until all are answered, a round answers none, or the rounds
+    /// asked for have run (upstream c85cc7dd).
+    #[test]
+    fn unanswered_pipelines_go_round_again() {
+        // Each pass answers the first two it is given.
+        let mut given = Vec::new();
+        let (left, ran) = in_rounds(vec![1, 2, 3, 4, 5], ROUNDS, |todo| {
+            given.push(todo.to_vec());
+            todo.iter().copied().take(2).collect()
+        });
+        assert_eq!((left, ran), (vec![], 3));
+        assert_eq!(given, [vec![1, 2, 3, 4, 5], vec![3, 4, 5], vec![5]]);
+        // No more rounds than asked; one round is one pass, as before.
+        let (left, ran) = in_rounds(vec![1, 2, 3, 4, 5], 2, |todo| todo.iter().copied().take(2).collect());
+        assert_eq!((left, ran), (vec![5], 2));
+        let (left, ran) = in_rounds(vec![1, 2, 3], 1, |todo| todo.iter().copied().take(1).collect());
+        assert_eq!((left, ran), (vec![2, 3], 1));
+        // A round that answers none ends them.
+        let mut passes = 0;
+        let (left, ran) = in_rounds(vec![1, 2, 3], ROUNDS, |todo| {
+            passes += 1;
+            todo.iter().copied().filter(|&n| n == 1).collect()
+        });
+        assert_eq!((left, ran, passes), (vec![2, 3], 2, 2));
+        // Nothing to make: one pass over nothing.
+        assert_eq!(in_rounds(Vec::new(), ROUNDS, |_| HashSet::new()), (vec![], 1));
+    }
+
+    /// `VICTORY_WARM_ROUNDS`: five rounds unless it is a number, one at least.
+    #[test]
+    fn rounds_follow_the_switch() {
+        assert_eq!(rounds_asked(None), 5);
+        assert_eq!(rounds_asked(Some("1")), 1);
+        assert_eq!(rounds_asked(Some(" 3 ")), 3);
+        assert_eq!(rounds_asked(Some("0")), 1);
+        assert_eq!(rounds_asked(Some("many")), 5);
     }
 }
