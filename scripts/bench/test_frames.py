@@ -429,7 +429,9 @@ class Playtest(unittest.TestCase):
         self.assertEqual([s.split(" ", 1)[0] for s in sections], ["base", "meshlink", "refusing"])
         base, mesh, refusing = sections
         self.assertIn("VICTORY_ADVISOR_FIRST=0", base)
-        self.assertIn("VICTORY_MEMORY_MAP=0", base)
+        # The address-space walk is left out of play by play.sh since session H, so the report counts it
+        # as a default (playtest.sh still sets it for every run).
+        self.assertIn("switches beyond the defaults: VICTORY_ADVISOR_FIRST=0\n", base)
         self.assertNotIn("VICTORY_MESH_LINK", base)
         self.assertIn("VICTORY_MESH_LINK=1", mesh)
         self.assertNotIn("VICTORY_PIPELINE_PIECES", mesh)
@@ -629,6 +631,9 @@ class Playtest(unittest.TestCase):
         # The translator's switches among them are in the shader key: each run translates again.
         with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "shader_cache.rs")) as f:
             keyed = re.search(r"const KEYED: \[&str; \d+\] = \[(.*?)\];", f.read(), re.S).group(1)
+        # hostfloat's second start, on the translations its first start made: the one to judge it by.
+        self.assertEqual(runs["hostfloat2"], runs["hostfloat"])
+        self.assertNotIn("hostfloat2", defaults_listed)
         for name in ("hostfloat", "floatshort", "shadowlit", "fenceglobal0", "twinbias"):
             for switch in batch[name]:
                 self.assertIn(f'"{switch.split("=", 1)[0]}"', keyed, name)
@@ -856,7 +861,7 @@ class PlaySh(unittest.TestCase):
         for line in ("# VICTORY_WINE_MAP=1", "# VICTORY_GPU_ONLY=1", "# VICTORY_WRITE_TRACK=scan", "# WINEFSYNC=1",
                      "# VICTORY_WINDOWS_BAR_MB=6144", "# VICTORY_ALIAS_CAST=1", "# VICTORY_ALIAS_DIRECT=1",
                      "# VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5", "# VICTORY_HEAP=mi",
-                     "# VICTORY_FRAME_INTERVAL_US=1000"):
+                     "# VICTORY_FRAME_INTERVAL_US=1000", "# VICTORY_MEMORY_MAP=0"):
             self.assertIn(line + "\n", head)
         # Whether short-lived targets share pages is the layer's, by the card it chose (alias_rt.rs).
         self.assertNotIn("# VICTORY_ALIAS_TARGETS=", head)

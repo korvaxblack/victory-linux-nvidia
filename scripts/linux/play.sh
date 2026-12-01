@@ -204,6 +204,11 @@ default VICTORY_ALIAS_DIRECT "1"
 default VICTORY_PAIRED_FOR "71883e40620a567a,34992f2b65a789a5"
 default VICTORY_HEAP "mi"
 default VICTORY_FRAME_INTERVAL_US "1000"
+# The diag build's walk of the whole address space for the memory line, every sixth
+# such line, takes Wine's memory lock that guards, faults and write-watch asks wait
+# for: left out of play as playtest.sh leaves it out of every measured run (and as
+# mandy's NVIDIA launcher does); VICTORY_MEMORY_MAP=1 puts it back.
+default VICTORY_MEMORY_MAP "0"
 MAX_MAPS="$(cat "${MAX_MAP_COUNT_FILE:-/proc/sys/vm/max_map_count}" 2>/dev/null || true)"
 case "$MAX_MAPS" in ''|*[!0-9]*) MAX_MAPS=0 ;; esac
 NOTE=""

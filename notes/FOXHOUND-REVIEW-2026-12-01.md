@@ -58,7 +58,10 @@ both trees in their reports. Numbers are foxhound's own, with the conditions the
   - 6, the drops' own thread;
   - 4, compares in one dispatch, if `ownstamps` shows the compares large;
   - 7, overlapped submission, when the processor is the limit;
-  - the legacy multiply-add short form under `hostfloat`, if `hostfloat` wins.
+  - ~~the legacy multiply-add short form under `hostfloat`~~: withdrawn (upstream review, 2026-12-01). foxhound's
+    short form is an unfused product and add that keeps subnormals; ours and mandy's are the console's fused, flushed
+    form, which mandy keeps on NVIDIA on purpose (a fused product of a bounded zero keeps its sign; the flush fixed
+    black pixels there).
 - **Settings on Linux:**
   - apply `play.rs settings()`'s frame-interval patch on Linux, so the 30 fps cap lifts once we pass it;
   - offer 1440p output, and DLSS once the Linux path has it, as choices for play, not for measurement.
