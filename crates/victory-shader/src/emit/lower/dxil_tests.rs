@@ -330,3 +330,23 @@ fn a_global_store_fences_uavs_at_group_barriers() {
     lower();
     super::TEST_UAV_FENCE_GLOBAL.set(None);
 }
+
+/// With `VICTORY_HOST_FLOAT` on an NVIDIA host (foxhound 9b11fac5) the legacy product keeps the
+/// hardware's zero (`rdna::ZERO_SIGN`): by a constant that is not 0, the other factor is asked
+/// whether it is 0 (one compare), where the RDNA form takes the plain product (none) and the
+/// form spelled out for every host asks both factors (two).
+#[test]
+fn the_legacy_product_asks_its_factor_with_the_zero_sign_kept() {
+    use crate::emit::bitcode::pred;
+    use crate::emit::rdna::{LEGACY, ZERO_SIGN};
+    let by_constant = [0xD507_0000, 0x0001_E701]; // v_mul_legacy_f32 v0, v1, -1.0
+    let preds = |bits: u32| {
+        super::TEST_RDNA.set(Some(bits));
+        let preds = valu_preds(&by_constant);
+        super::TEST_RDNA.set(None);
+        preds
+    };
+    assert_eq!(preds(LEGACY), []);
+    assert_eq!(preds(LEGACY | ZERO_SIGN), [pred::OEQ]);
+    assert_eq!(preds(0), [pred::OEQ, pred::OEQ]);
+}
