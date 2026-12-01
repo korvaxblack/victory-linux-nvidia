@@ -446,8 +446,10 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// The copies in the card's memory, each with the title range it holds
+/// (`start`, `end`; neither changes): [`send_copied`] looks only at those
+/// that hold some of what was copied (per-frame review 2026-12-01).
+static CARDED: Mutex<Vec<(usize, usize, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
 
 /// The copies in the card's memory whose `touched` was set since
 /// [`card_dirty`] last took them (a copy may be on it twice). Before, each
@@ -465,9 +467,10 @@ fn carded(shadow: &Arc<Shadow>) {
     };
     let _ = card.me.set(Arc::downgrade(shadow));
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    carded.push(Arc::downgrade(shadow));
+    let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+    carded.push((start, end, Arc::downgrade(shadow)));
     if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
-        carded.retain(|weak| weak.strong_count() > 0);
+        carded.retain(|(.., weak)| weak.strong_count() > 0);
         KEPT.store(carded.len(), Ordering::Relaxed);
     }
 }
@@ -491,7 +494,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(.., w)| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + ARENA_CARD_BYTES.load(Ordering::Relaxed)
@@ -930,7 +933,11 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    // Only the copies that hold some of it are taken out of their list
+    // (each a count up and down on it): there are thousands, one or two
+    // hold it (per-frame review 2026-12-01).
+    let over = carded_over(&CARDED.lock().unwrap_or_else(|e| e.into_inner()), dst, len);
+    for shadow in over {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
         if from >= to {
@@ -944,9 +951,17 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
     }
 }
 
+/// Of `carded` (copies, with the title range `[start, end)` each holds),
+/// those that are still there and hold some of `[dst, dst + len)`, in
+/// order: as [`carded_copies`] with those that hold none of it passed over
+/// ([`send_copied`] before), but only those are upgraded.
+fn carded_over<T>(carded: &[(usize, usize, std::sync::Weak<T>)], dst: usize, len: usize) -> Vec<Arc<T>> {
+    carded.iter().filter(|&&(start, end, _)| dst.max(start) < (dst + len).min(end)).filter_map(|(.., weak)| weak.upgrade()).collect()
+}
+
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(.., weak)| weak.upgrade()).collect()
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -1023,6 +1038,76 @@ fn card_piece_of(start: usize, len: usize, span: &CardSpan, i: u32) -> (usize, u
 fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
     let (lo, hi) = piece_at(start, size, piece);
     (lo & !15, hi.next_multiple_of(16))
+}
+
+/// [`carded_over`] against [`send_copied`]'s choice before (per-frame review
+/// 2026-12-01): every copy upgraded, those that hold none of the range
+/// passed over. The same copies, in the same order, on random lists with
+/// copies let go.
+#[cfg(test)]
+mod carded_tests {
+    use super::carded_over;
+    use std::sync::{Arc, Weak};
+
+    /// A copy: where its title range begins, and its bytes.
+    struct CardCopy {
+        start: u64,
+        len: u64,
+    }
+
+    /// `send_copied`'s copies before: `carded_copies()` (every copy there
+    /// is), and the loop's test.
+    fn old_send_copied_copies(carded: &[Weak<CardCopy>], dst: usize, len: usize) -> Vec<Arc<CardCopy>> {
+        let carded_copies = || -> Vec<Arc<CardCopy>> { carded.iter().filter_map(Weak::upgrade).collect() };
+        let mut out = Vec::new();
+        for shadow in carded_copies() {
+            let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+            let (from, to) = (dst.max(start), (dst + len).min(end));
+            if from >= to {
+                continue;
+            }
+            out.push(shadow);
+        }
+        out
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    #[test]
+    fn the_copies_a_buffer_copy_goes_to_are_the_same() {
+        for seed in [0x9e37_79b9_7f4a_7c15_u64, 7, 0xfeed_f00d] {
+            let mut state = seed;
+            let mut rng = move || xorshift(&mut state);
+            for _ in 0..300 {
+                // Copies on a few pages of addresses, some of no bytes, some let go.
+                let mut kept: Vec<Arc<CardCopy>> = Vec::new();
+                let mut old: Vec<Weak<CardCopy>> = Vec::new();
+                let mut new: Vec<(usize, usize, Weak<CardCopy>)> = Vec::new();
+                for _ in 0..rng() % 40 {
+                    let copy = Arc::new(CardCopy { start: rng() % 4096, len: rng() % 600 });
+                    let weak = Arc::downgrade(&copy);
+                    new.push((copy.start as usize, (copy.start + copy.len) as usize, weak.clone()));
+                    old.push(weak);
+                    if rng() % 4 != 0 {
+                        kept.push(copy);
+                    }
+                }
+                for _ in 0..20 {
+                    let (dst, len) = ((rng() % 4800) as usize, (rng() % if rng() % 4 == 0 { 2 } else { 900 }) as usize);
+                    let (was, now) = (old_send_copied_copies(&old, dst, len), carded_over(&new, dst, len));
+                    assert_eq!(was.len(), now.len(), "{dst:#x} {len}");
+                    assert!(was.iter().zip(&now).all(|(a, b)| Arc::ptr_eq(a, b)), "{dst:#x} {len}");
+                }
+                // Nothing held on to.
+                assert!(kept.iter().all(|copy| Arc::strong_count(copy) == 1));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
