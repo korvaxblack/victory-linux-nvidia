@@ -7578,8 +7578,10 @@ impl HostList {
         write: bool,
     ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
-        // Asked for every texture a draw reads: most have no twin. For non-UAV
-        // depth draws, skip lazy twin allocation if no UAV has ever needed one.
+        // Asked for every texture a draw reads: most have no twin. A depth
+        // texture's is made at this first use (`has_twin`); with
+        // `VICTORY_LAZY_TWINS=1`, non-UAV depth draws skip it until a UAV has
+        // needed one.
         if !colour && !crate::resource::has_twin(resource) {
             return false;
         }

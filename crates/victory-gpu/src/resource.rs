@@ -409,15 +409,36 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// Whether title texture `this` already has a lazily allocated colour twin.
+/// Whether title texture `this` has a colour twin: made at this question
+/// if it is to have one, or with `VICTORY_LAZY_TWINS=1` whether an unordered
+/// access view made one already.
 #[cfg(windows)]
 pub(crate) fn has_twin(this: This) -> bool {
     if this.is_null() {
         return false;
     }
     let r = resource(this);
+    if !lazy_twins() {
+        // Made at the first question, so no sync into the twin is skipped:
+        // a twin made later started from stale content, blocks of it on
+        // screen (upstream 4ffb47bb). Only a depth texture with unordered
+        // access has one ([`twin_texture`]).
+        const DEPTH_AND_UNORDERED: u32 = 6;
+        return r.desc.flags & DEPTH_AND_UNORDERED == DEPTH_AND_UNORDERED
+            && ensure_twin(this).is_some();
+    }
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     made.as_ref().is_some_and(|(_, twin)| twin.is_some())
+}
+
+/// Whether a depth texture's colour twin is made only when an unordered
+/// access view first needs it, the syncs into it skipped until then
+/// (`VICTORY_LAZY_TWINS=1`; off by default: made at the first use of the
+/// texture, upstream 4ffb47bb).
+#[cfg(windows)]
+fn lazy_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TWINS").is_some_and(|v| v == "1"))
 }
 
 /// Ensures title texture `this`'s depth-UAV colour twin is allocated if eligible.
@@ -5320,6 +5341,67 @@ mod tests {
             let at = row * 256;
             assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
         }
+    }
+
+    /// A depth texture the title also asks unordered access for has its
+    /// colour twin from the first question (`has_twin`, as every use asks),
+    /// before an unordered access view needed it, so no copy into the twin
+    /// is skipped (upstream 4ffb47bb; `VICTORY_LAZY_TWINS=1`: only once a
+    /// view made it). A colour texture has none.
+    #[cfg(windows)]
+    #[test]
+    fn a_depth_texture_has_its_twin_from_the_first_use() {
+        if crate::host::host().is_none()
+            || std::env::var_os("VICTORY_DEPTH_TWINS").is_some_and(|v| v == "0")
+            || lazy_twins()
+        {
+            return; // no host GPU here, or twins made otherwise
+        }
+        let null = std::ptr::null();
+        let made = |desc: &ResourceDesc, state: u32| {
+            let mut out = null;
+            let hr = create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                desc,
+                state,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut out,
+            );
+            assert_eq!(hr, S_OK);
+            out
+        };
+        const DEPTH_WRITE: u32 = 0x10;
+        const UNORDERED_ACCESS: u32 = 0x8;
+        let depth = made(
+            &ResourceDesc {
+                flags: 6,
+                ..texture(4, 4, 55, 1)
+            },
+            DEPTH_WRITE,
+        );
+        assert!(has_twin(depth));
+        let r = resource(depth);
+        let made_twin = r
+            .host
+            .made
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(_, twin)| twin.is_some());
+        assert!(made_twin, "the twin is made, not only asked about");
+        let colour = made(
+            &ResourceDesc {
+                flags: 4,
+                ..texture(4, 4, 28, 1)
+            },
+            UNORDERED_ACCESS,
+        );
+        assert!(!has_twin(colour));
+        resource_release(depth);
+        resource_release(colour);
     }
 
     /// A 16-bit depth texture the title also asks unordered access for gets
