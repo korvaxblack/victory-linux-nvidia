@@ -2089,6 +2089,24 @@ pub fn sampled_marks_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLED_MARKS").is_some_and(|v| v == "1"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`packed_store_on`] for a test's thread alone.
+    pub(crate) static PACKED_STORE_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether an image store of one word assembled from bit fields to all four
+/// channels goes out as an integer store ([`Lower::packed_word`]; upstream
+/// 033c372c). `VICTORY_PACKED_STORE=0`: as a float store, as before.
+fn packed_store_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PACKED_STORE_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PACKED_STORE").is_none_or(|v| v != "0"))
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
@@ -7267,6 +7285,53 @@ impl<'a> Lower<'a> {
             117,
             &[x, lane],
         )
+    }
+
+    /// The value an image store at `inst` writes to all four channels from
+    /// VGPRs `reg..reg + 4`, if it is one word assembled from bit fields
+    /// (through plain `v_mov_b32` copies): see the store's notes.
+    fn packed_word(&self, inst: &Inst, reg: u8) -> Option<Value> {
+        let writer = |v: Value| {
+            self.x
+                .p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.writes.iter().any(|w| w.1 == v))
+        };
+        // Through copies to the value first computed.
+        let source = |mut v: Value| {
+            for _ in 0..8 {
+                let Some(w) = writer(v) else { return v };
+                let Fields::Valu(f) = &w.fields else { return v };
+                match (w.name(), f.src.first()) {
+                    ("v_mov_b32", Some(&Operand::Vector { reg, .. })) => {
+                        match w.read(Reg::V(reg)) {
+                            Some(from) => v = from,
+                            None => return v,
+                        }
+                    }
+                    _ => return v,
+                }
+            }
+            v
+        };
+        let first = source(inst.read(Reg::V(reg))?);
+        for k in 1..4u8 {
+            if source(inst.read(Reg::V(reg + k))?) != first {
+                return None;
+            }
+        }
+        const ASSEMBLY: [&str; 7] = [
+            "v_or_b32",
+            "v_or3_b32",
+            "v_lshl_or_b32",
+            "v_and_or_b32",
+            "v_bfi_b32",
+            "v_perm_b32",
+            "v_alignbit_b32",
+        ];
+        ASSEMBLY.contains(&writer(first)?.name()).then_some(first)
     }
 
     /// The float value of a register value.
@@ -13949,6 +14014,35 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
+            // One word put together from bit fields and written to all four
+            // channels is a packed texel for a 32-bit integer view (the TAA
+            // resolve's R9G9B9E5 into R32_UINT): the console writes its bits.
+            // Through the float store, words whose bits read as a NaN came out
+            // 0 on NVIDIA (black splotches; upstream 033c372c, PR #4003).
+            // `VICTORY_PACKED_STORE=0`: the float store, as before.
+            if !*d16
+                && packed_store_on()
+                && let Some(word) = self.packed_word(inst, reg)
+            {
+                let x = self.i32_of(word)?;
+                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x405))?;
+                let at = self.begin_guarded(guard);
+                let mut args = vec![h];
+                args.extend(cs);
+                args.extend([x; 4]);
+                args.push(self.s.m.i8(0xF));
+                let void = self.s.t.void;
+                self.s.op(
+                    self.cur,
+                    "textureStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    67,
+                    &args,
+                );
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
             let mut vals = Vec::new();
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.
@@ -16750,6 +16844,79 @@ mod tests {
         for words in [add, sub] {
             lowers(&words, 0).unwrap();
         }
+    }
+
+    /// An image store of v[3:6] to texel (0, 0) of the image in the table at s0, after
+    /// `data` puts its four channels in v3..v6.
+    fn image_store(data: &[u32]) -> Result<Lowered, crate::ShaderError> {
+        let mut words = vec![
+            0xBE82_0300, // s_mov_b32 s2, s0
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xF40C_0201, // s_load_dwordx8 s[8:15], s[2:3], 0
+            0xFA00_0000,
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+        ];
+        words.extend_from_slice(data);
+        words.extend_from_slice(&[
+            0xF020_1F08, // image_store v[3:6], v[0:1], s[8:15] dmask:0xf 2D
+            0x0002_0300,
+            S_ENDPGM,
+        ]);
+        let image = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        };
+        lower_with(&words, vec![root(RootType::Table, 0, 0)], vec![image])
+    }
+
+    /// One word put together from bit fields and stored to all four channels (a packed
+    /// texel, as the TAA resolve packs R9G9B9E5 into R32_UINT) goes out as an integer
+    /// store, whose bits no card reads as a float: through the float store such words
+    /// whose bits read as a NaN came out 0 on NVIDIA (upstream 033c372c).
+    /// `VICTORY_PACKED_STORE=0` and words that differ by channel keep the float store.
+    #[test]
+    fn a_packed_word_is_stored_as_an_integer() {
+        let packed = [
+            0x7E0C_02FF, // v_mov_b32 v6, 0x7f800000
+            0x7F80_0000,
+            0x3806_0C81, // v_or_b32 v3, 1, v6
+            0x7E08_0303, // v_mov_b32 v4, v3
+            0x7E0A_0303, // v_mov_b32 v5, v3
+            0x7E0C_0303, // v_mov_b32 v6, v3
+        ];
+        INSPECT_OFFSETS.set(Some(|m| {
+            assert_eq!(m.call_args("dx.op.textureStore.i32").count(), 1);
+            assert_eq!(m.call_args("dx.op.textureStore.f32").count(), 0);
+        }));
+        image_store(&packed).unwrap();
+        assert!(INSPECT_OFFSETS.get().is_none());
+        let float_store = |m: &super::super::bitcode::Module| {
+            assert_eq!(m.call_args("dx.op.textureStore.i32").count(), 0);
+            assert_eq!(m.call_args("dx.op.textureStore.f32").count(), 1);
+        };
+        // (the switch off)
+        super::PACKED_STORE_HERE.set(Some(false));
+        INSPECT_OFFSETS.set(Some(float_store));
+        image_store(&packed).unwrap();
+        super::PACKED_STORE_HERE.set(None);
+        // (a word assembled into the first channel alone)
+        let mut first_only = packed.to_vec();
+        first_only[4] = 0x7E0A_0280; // v_mov_b32 v5, 0
+        INSPECT_OFFSETS.set(Some(float_store));
+        image_store(&first_only).unwrap();
+        // (a word moved in, not assembled)
+        let mut moved = packed.to_vec();
+        moved[2] = 0x7E06_0306; // v_mov_b32 v3, v6
+        INSPECT_OFFSETS.set(Some(float_store));
+        image_store(&moved).unwrap();
+        assert!(INSPECT_OFFSETS.get().is_none());
     }
 
     fn perm_features(selector: u32) -> u64 {
