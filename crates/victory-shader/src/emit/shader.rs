@@ -29,8 +29,17 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
-/// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
+/// The bits of a [`SLOT_STRIDES`] dword that hold the stride (with [`twin_bias_on`], less
+/// [`VIEW_BIAS_MASK`]: a console buffer's stride field has 14 bits).
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// Where [`VIEW_BIAS_MASK`] begins in a [`SLOT_STRIDES`] dword.
+pub const VIEW_BIAS_SHIFT: u32 = 24;
+/// In a [`SLOT_STRIDES`] (and [`SLOT_TABLE_STRIDES`]) dword, with [`twin_bias_on`], bits
+/// 24..27: the bytes the slot's raw twin ([`raw_views`]) begins before the view (0..12, a
+/// multiple of 4). A raw view begins on 16 bytes; the twin of a view that does not is made from
+/// the multiple of 16 before it, and translated programs add this to every byte offset they
+/// read or write through a twin (`lower.rs` `buffer_op`). Only a buffer view's twin has one.
+pub const VIEW_BIAS_MASK: u32 = 15 << VIEW_BIAS_SHIFT;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)
@@ -217,6 +226,30 @@ pub fn raw_views() -> u32 {
         return first;
     }
     RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether raw twins that do not begin on 16 bytes are kept, made from the multiple of 16
+/// before their view with the bytes they begin early by in their slot's stride word
+/// ([`VIEW_BIAS_MASK`]), which translated programs add to their offsets through the twin
+/// (`VICTORY_TWIN_BIAS=1`; off by default). Off, the host makes such a twin null unless it can
+/// move it (`move_raw` in victory-gpu, which knows AMD's descriptors alone: under vkd3d-proton
+/// on NVIDIA every such twin is null), and translations are as before. Read once, by the
+/// translator and the host alike; part of the shader cache's key. From ProjectLeonida/mandy
+/// 1bb188cf5 (`LEONIDA_TWIN_BIAS`, on there: an RX 6800's 165-726 null twins a frame, the
+/// vegetation's data read as zeros, went to 0) and de66085aa.
+pub fn twin_bias_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TWIN_BIAS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TWIN_BIAS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`twin_bias_on`], for its thread only.
+    pub(crate) static TEST_TWIN_BIAS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) struct Shader {

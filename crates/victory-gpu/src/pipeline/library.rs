@@ -491,11 +491,44 @@ const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
+/// Whether a host pipeline library is kept (`VICTORY_LIBRARY=0`: none, every
+/// pipeline comes from the driver and its own disk cache; `1` or unset:
+/// kept, as before).
+///
+/// Vice-Tay d9d53e70 keeps none by default under Wine on an NVIDIA card:
+/// there pipelines made through vkd3d-proton's library missed the driver's
+/// disk cache and were compiled again at every launch (0.4 to 5 fps for the
+/// first 45 s, freezes in new areas, the compiler taking 75 % of the CPU),
+/// while the same pipelines made without it came back from that cache (25.3 s
+/// of compiles, then 0.7 s). Here the default stays until a playtest run
+/// measures it. Without a library the early list is not written either: the
+/// next run starts the pipelines the last run with one listed.
+fn keeps_library(switch: Option<&str>) -> bool {
+    switch.map(str::trim) != Some("0")
+}
+
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
         .get_or_init(|| {
-            let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
+            let host = crate::host::host()?;
+            let switch = std::env::var("VICTORY_LIBRARY").ok();
+            let wine = super::on_wine();
+            let nvidia = wine && crate::indirect::vendor(&host.device) == Some(0x10DE);
+            if !keeps_library(switch.as_deref()) {
+                tracing::info!(
+                    wine,
+                    nvidia,
+                    "no host pipeline library (VICTORY_LIBRARY=0): pipelines come from the driver and its disk cache"
+                );
+                return None;
+            }
+            if nvidia {
+                tracing::info!(
+                    "host pipeline library kept under Wine on an NVIDIA card (VICTORY_LIBRARY=0: none, the driver's disk cache instead)"
+                );
+            }
+            let device = host.device.cast::<ID3D12Device1>().ok()?;
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
             let library = open(&device, blob);
             if library.is_none() {
@@ -515,25 +548,36 @@ fn null_when_empty(bytes: &[u8]) -> *const std::ffi::c_void {
     bytes.as_ptr().cast()
 }
 
+/// A library made from `bytes` (none: an empty one), with a null blob for
+/// no bytes ([`null_when_empty`]): the host's call itself, as windows-rs
+/// passes an empty slice's pointer, which is not null.
+///
+/// # Safety
+///
+/// `bytes` outlive the library.
+unsafe fn create(device: &ID3D12Device1, bytes: &[u8]) -> windows::core::Result<ID3D12PipelineLibrary1> {
+    let pointer = null_when_empty(bytes);
+    let mut library: Option<ID3D12PipelineLibrary> = None;
+    // SAFETY: a blob of `bytes.len()` bytes at `pointer` (null for none),
+    // which the caller keeps; the library is written to `library`.
+    unsafe {
+        (Interface::vtable(device).CreatePipelineLibrary)(
+            Interface::as_raw(device),
+            pointer,
+            bytes.len(),
+            &ID3D12PipelineLibrary::IID,
+            (&raw mut library).cast(),
+        )
+        .ok()?;
+    }
+    library.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?.cast()
+}
+
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
-    let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        let pointer = null_when_empty(bytes);
-        let mut library: Option<ID3D12PipelineLibrary> = None;
-        // SAFETY: the bytes outlive the library (kept beside it).
-        unsafe {
-            (Interface::vtable(device).CreatePipelineLibrary)(
-                Interface::as_raw(device),
-                pointer,
-                bytes.len(),
-                &ID3D12PipelineLibrary::IID,
-                (&raw mut library).cast(),
-            )
-            .ok()?;
-        }
-        library.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?.cast()
-    };
+    // SAFETY: the bytes outlive the library (kept beside it).
+    let make = |bytes: &[u8]| unsafe { create(device, bytes) };
     if !blob.bytes().is_empty() {
         match make(blob.bytes()) {
             Ok(library) => {
@@ -580,6 +624,39 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     h.finalize().to_hex()[..32].to_owned()
 }
 
+thread_local! {
+    /// While [`name_only`] runs on this thread: the first name [`pipeline`]
+    /// was asked for (inside `Some`), and nothing is loaded or made.
+    static NAME_ONLY: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Puts this thread back to making pipelines, even when `f` panics.
+struct NameOnly;
+
+impl Drop for NameOnly {
+    fn drop(&mut self) {
+        NAME_ONLY.with(|n| *n.borrow_mut() = None);
+    }
+}
+
+/// Runs `f` with [`pipeline`] loading and making nothing on this thread:
+/// the name of the first pipeline `f` asked for, which is what its host
+/// description holds. `victory warm` marks what it made by this name, so a
+/// change of the translator or of its settings makes again only the
+/// pipelines whose code or root signature it changed (upstream dc31a059).
+pub(crate) fn name_only(f: impl FnOnce()) -> Option<String> {
+    NAME_ONLY.with(|n| *n.borrow_mut() = Some(None));
+    let _back = NameOnly;
+    f();
+    NAME_ONLY.with(|n| n.borrow_mut().take().flatten())
+}
+
+/// Whether this thread is inside [`name_only`]: a pipeline that did not come
+/// is not refused, tried again or reported.
+pub(crate) fn naming_only() -> bool {
+    NAME_ONLY.with(|n| n.borrow().is_some())
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
@@ -587,6 +664,19 @@ pub(crate) fn pipeline(
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let named = NAME_ONLY.with(|n| match n.borrow_mut().as_mut() {
+        Some(first) => {
+            first.get_or_insert_with(|| name.to_owned());
+            true
+        }
+        None => false,
+    });
+    if named {
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_ABORT,
+            "named only",
+        ));
+    }
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
@@ -715,6 +805,23 @@ fn store_waiting(library: &Library) {
     }
 }
 
+/// Held by a save and by [`compact`]: one at a time in this process. A save
+/// while busy that finds another under way leaves it to that one; the save
+/// at the end waits for it (Vice-Tay e9b0d0e0).
+static SNAPSHOT_SAVE: Mutex<()> = Mutex::new(());
+
+/// A save that wrote `captured` of the pipelines `added` counts: they are
+/// taken off once its library took the file's place (`published`); a
+/// rename that failed leaves them counted, with those stored since, for
+/// the next save. (Zeroed before the rename, a save that failed to replace
+/// the file left the pipelines it wrote counted as saved, and the next
+/// saves wrote nothing of them: Vice-Tay e9b0d0e0.)
+fn acknowledge_snapshot(added: &AtomicU64, captured: u64, published: bool) {
+    if published {
+        added.fetch_sub(captured, Ordering::Relaxed);
+    }
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
 ///
@@ -726,6 +833,15 @@ fn store_waiting(library: &Library) {
 /// faults. The save at exit (`now`) is unchanged, so nothing made is lost
 /// unless the process ends without one.
 pub(crate) fn save(now: bool) {
+    let _publication = if now {
+        SNAPSHOT_SAVE.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        match SNAPSHOT_SAVE.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        }
+    };
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
@@ -752,7 +868,8 @@ pub(crate) fn save(now: bool) {
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
     // of the library again: run 60's second save).
-    let bytes = {
+    // (And the pipelines counted as added that it holds.)
+    let (bytes, captured) = {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
@@ -763,19 +880,18 @@ pub(crate) fn save(now: bool) {
             return;
         }
         if added == 0 {
-            0
+            (0, 0)
         } else {
             // SAFETY: a plain query.
             let size = unsafe { library.library.GetSerializedSize() };
             let _call = call("serialise", "the whole library");
             if let Err(e) = serialise(&library.library, &tmp, size) {
+                USED_CHANGED.store(true, Ordering::Relaxed);
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
                 return;
             }
-            library.added.store(0, Ordering::Relaxed);
-            SAVED.store(size as u64, Ordering::Relaxed);
-            size
+            (size, added)
         }
     };
     // Through `used`: a process that asked for none yet (`victory shaders`)
@@ -783,7 +899,11 @@ pub(crate) fn save(now: bool) {
     let used: Vec<String> = used().iter().flatten().cloned().collect();
     store_waiting(library);
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    if bytes > 0 {
+        acknowledge_snapshot(&library.added, captured, library_written.is_ok());
+    }
     if bytes > 0 && library_written.is_ok() {
+        SAVED.store(bytes as u64, Ordering::Relaxed);
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
@@ -810,7 +930,11 @@ pub(crate) fn save(now: bool) {
             started_early = EARLY.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+        Err(e) => {
+            // The early list is written again at the next save.
+            USED_CHANGED.store(true, Ordering::Relaxed);
+            tracing::warn!(error = %e, "host pipeline library not saved");
+        }
     }
 }
 
@@ -865,8 +989,10 @@ fn rebuild(
     device: &ID3D12Device1,
     live: &[(HSTRING, Later)],
 ) -> windows::core::Result<(ID3D12PipelineLibrary1, Rebuilt)> {
-    // SAFETY: an empty library reads no bytes.
-    let fresh: ID3D12PipelineLibrary1 = unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[])?.cast()? };
+    // SAFETY: an empty library reads no bytes. (Asked for with a null blob:
+    // vkd3d-proton refuses the empty slice windows-rs would pass, and the
+    // library was never rebuilt there, "not rebuilt; saved whole".)
+    let fresh = unsafe { create(device, &[])? };
     let mut seen = HashSet::new();
     let mut rebuilt = Rebuilt::default();
     for (name, Later(pso)) in live {
@@ -891,6 +1017,7 @@ fn rebuild(
 /// the library are compiled then, which the driver's own cache on disk
 /// makes quick where it holds them (`victory warm` fills it).
 fn compact() {
+    let _publication = SNAPSHOT_SAVE.lock().unwrap_or_else(|e| e.into_inner());
     let (Some(dir), Some(library), Some(host)) = (DIR.get(), library(), crate::host::host()) else {
         return;
     };
@@ -1152,6 +1279,20 @@ mod tests {
         assert!(!matches!(reopened._blob, Blob::None), "the rebuilt library was refused");
     }
 
+    /// A save takes off the pipelines it wrote once its library took the
+    /// file's place; a failed one leaves them counted, and those stored
+    /// meanwhile stay counted either way (Vice-Tay e9b0d0e0).
+    #[test]
+    fn snapshot_receipt_keeps_new_stores_and_failed_publications_dirty() {
+        let added = AtomicU64::new(2);
+        let captured = added.load(Ordering::Relaxed);
+        added.fetch_add(3, Ordering::Relaxed);
+        acknowledge_snapshot(&added, captured, false);
+        assert_eq!(added.load(Ordering::Relaxed), 5);
+        acknowledge_snapshot(&added, captured, true);
+        assert_eq!(added.load(Ordering::Relaxed), 3);
+    }
+
     #[test]
     fn saves_of_large_libraries_wait_longer() {
         let s = |bytes, asked| save_every_for(bytes, asked).as_secs();
@@ -1172,6 +1313,39 @@ mod tests {
         assert_ne!(a, name("mesh", b"root", &[b"vs", b"ps"], "state"));
         // Parts do not run into each other.
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
+    }
+
+    /// Inside `name_only` nothing is loaded or made: the first name asked for
+    /// comes back, and the thread makes pipelines again after it, also after a
+    /// panic inside it (upstream dc31a059's test).
+    #[test]
+    fn naming_only_makes_nothing_and_ends() {
+        let asked = std::cell::Cell::new(0);
+        let ask = |name: &str| {
+            pipeline(
+                name,
+                |_, _| {
+                    asked.set(asked.get() + 1);
+                    Err(windows::core::Error::empty())
+                },
+                || {
+                    asked.set(asked.get() + 1);
+                    Err(windows::core::Error::empty())
+                },
+            )
+        };
+        let name = name_only(|| {
+            assert!(naming_only());
+            assert!(ask("first").is_err());
+            assert!(ask("second").is_err());
+        });
+        assert_eq!(name.as_deref(), Some("first"));
+        assert_eq!(asked.get(), 0, "the library or the driver was asked");
+        assert!(!naming_only());
+        assert_eq!(name_only(|| ()), None, "nothing asked for, no name");
+        let panicked = std::panic::catch_unwind(|| name_only(|| panic!("inside")));
+        assert!(panicked.is_err());
+        assert!(!naming_only(), "a panic left the thread naming only");
     }
 
     /// A pipeline with static samplers is made, not looked up in the library
@@ -1198,6 +1372,35 @@ mod tests {
             assert!(STATIC_SAMPLERS.get());
         }
         assert!(!STATIC_SAMPLERS.get());
+    }
+
+    /// An empty library is asked for with a null blob, which vkd3d-proton
+    /// takes ([`create`], for `open` and `rebuild` alike), not with an empty
+    /// slice's own pointer, which is never null.
+    #[test]
+    fn an_empty_library_is_asked_for_with_a_null_blob() {
+        assert!(null_when_empty(&[]).is_null());
+        let bytes = [1u8, 2, 3];
+        assert_eq!(null_when_empty(&bytes), bytes.as_ptr().cast::<std::ffi::c_void>());
+        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
+            return; // no host GPU here
+        };
+        // SAFETY: no bytes to outlive it.
+        let library = unsafe { create(&device, &[]) }.expect("an empty library");
+        // SAFETY: a plain query on a live library.
+        assert!(unsafe { library.GetSerializedSize() } > 0);
+    }
+
+    /// `VICTORY_LIBRARY=0` keeps no library; anything else, or nothing,
+    /// keeps it, as before (Vice-Tay d9d53e70 keeps none under Wine on
+    /// NVIDIA by default; here the default stays).
+    #[test]
+    fn the_library_is_kept_unless_switched_off() {
+        assert!(keeps_library(None));
+        assert!(keeps_library(Some("1")));
+        assert!(keeps_library(Some("")), "empty is unset");
+        assert!(!keeps_library(Some("0")));
+        assert!(!keeps_library(Some(" 0 ")));
     }
 
     #[test]

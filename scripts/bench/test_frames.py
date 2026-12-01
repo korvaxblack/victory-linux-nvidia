@@ -566,6 +566,41 @@ class Playtest(unittest.TestCase):
         self.assertEqual(runs["alias1"], ["VICTORY_ALIAS_TARGETS=1"])
         # The most the alias copies can cost: none made (the picture goes wrong on purpose); a runtime switch.
         self.assertEqual(runs["aliascopy0"], ["VICTORY_ALIAS_COPY=0"])
+        # The fork batch of 2026-12-01: one switch each, none in the default or second lists.
+        batch = {
+            "aliasdirect": ["VICTORY_ALIAS_DIRECT=1"], "aliascast": ["VICTORY_ALIAS_CAST=1"],
+            "ownstamps": ["VICTORY_OWN_STAMPS=1"], "lazytwins": ["VICTORY_LAZY_TWINS=1"],
+            "awaited0": ["VICTORY_PIPELINE_AWAITED=0"], "refusedkeep": ["VICTORY_REFUSED_KEEP=1"],
+            "guardbatch": ["VICTORY_GUARD_BATCH=1"], "takeblocks": ["VICTORY_TAKE_BLOCKS=1"],
+            "widenested": ["VICTORY_WIDE_NESTED=1"], "hashbackoff": ["VICTORY_TEXTURE_HASH_BACKOFF=1"],
+            "rangememo": ["VICTORY_RANGE_MEMO=1"], "library0": ["VICTORY_LIBRARY=0"],
+            "cardall": ["VICTORY_CARD_ALL=1"], "waterlight0": ["VICTORY_WATER_LIGHT=0"],
+            "hostfloat": ["VICTORY_HOST_FLOAT=1"], "floatshort": ["VICTORY_MINMAX_NONZERO=1", "VICTORY_MED3_CLAMP=1"],
+            "shadowlit": ["VICTORY_SHADOW_RAYS_LIT=1"], "fenceglobal0": ["VICTORY_UAV_FENCE_GLOBAL=0"],
+            "twinbias": ["VICTORY_TWIN_BIAS=1"],
+        }
+        for name, switches in batch.items():
+            self.assertEqual(runs[name], switches, name)
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+        # Each switch is read by the layer: a row naming a switch nothing reads measures nothing.
+        sources = ""
+        for root in ("crates", "apps"):
+            for dirpath, _, files in os.walk(os.path.join(here, "..", "..", root)):
+                for f in files:
+                    if f.endswith(".rs"):
+                        with open(os.path.join(dirpath, f), encoding="utf-8", errors="replace") as fh:
+                            sources += fh.read()
+        for switches in batch.values():
+            for switch in switches:
+                key = switch.split("=", 1)[0]
+                self.assertIn(f'"{key}"', sources, key)
+        # The translator's switches among them are in the shader key: each run translates again.
+        with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "shader_cache.rs")) as f:
+            keyed = re.search(r"const KEYED: \[&str; \d+\] = \[(.*?)\];", f.read(), re.S).group(1)
+        for name in ("hostfloat", "floatshort", "shadowlit", "fenceglobal0", "twinbias"):
+            for switch in batch[name]:
+                self.assertIn(f'"{switch.split("=", 1)[0]}"', keyed, name)
         # VICTORY_BIG_DIRECT acts in release builds only (bigalloc.rs); the session's build is the diag one.
         self.assertNotIn("bigdirect", defaults_listed)
         # VICTORY_HEAP=mi acts only in a build with mimalloc linked in (heap.rs), and changes every
@@ -1176,8 +1211,22 @@ class ReportNames(unittest.TestCase):
         ] + [cmd(f"{20 - i}.00", f"dispatch [compute {i:04x}] reading /media/someone/x") for i in range(3, 12)] + [
             traced("INFO", "victory_gpu::copystat", "  waits for every earlier shader write, per frame: 1 for the title's"),
         ]
+        lines += [
+            traced("INFO", "victory_gpu::host::ownstamps",
+                   "the layer's own lists on the card per frame: sends 3.10 ms, compares 0.40 ms, preludes 1.20 ms, "
+                   "present 0.25 ms (lists per frame: sends 30.0, compares 2.0, preludes 40.0, present 1.0; "
+                   "VICTORY_OWN_STAMPS=1)"),
+            traced("INFO", "victory_gpu::texture",
+                   "aliased R9G9B9E5 views read in place (VICTORY_ALIAS_CAST=1): what the host device offers "
+                   "supported=true device10=true enhanced_barriers=true relaxed_format_casting=true asked_for=true"),
+            traced("INFO", "victory_gpu::texture",
+                   "aliased views per frame (VICTORY_ALIAS_CAST=1): 79.5 read in place through a castable view, 0.5 copied"),
+        ]
         text = self.run_report(lines)
         self.assertIn("card stamps (the last): 40.0 submissions, working inside their brackets 21.5 ms, between brackets 9.0 ms", text)
+        self.assertIn("our own lists on the card (the last): sends 3.10 ms, compares 0.40 ms, preludes 1.20 ms, present 0.25 ms", text)
+        self.assertIn("alias cast offered: supported=true device10=true enhanced_barriers=true relaxed_format_casting=true", text)
+        self.assertIn("alias cast per frame (the last): 79.5 read in place through a castable view, 0.5 copied", text)
         self.assertIn("card time by command (the last): 320 kinds together: 61.5 ms a frame; by first word: dispatch 30.0 ms in 900", text)
         shown = [l for l in text.splitlines() if l.startswith("  ") and "a frame (longest" in l]
         self.assertEqual(len(shown), 10)

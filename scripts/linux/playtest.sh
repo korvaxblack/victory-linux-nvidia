@@ -26,6 +26,11 @@
 #   gputiming the card's time by command and by pipeline; slow, so not timed
 #   aliascopy0 no alias copies: the most making them unneeded can give; the
 #             picture goes wrong on purpose (stale sky and probe light)
+#   aliasdirect, aliascast, ownstamps, lazytwins, awaited0, refusedkeep,
+#   guardbatch, takeblocks, widenested, hashbackoff, rangememo, library0,
+#   cardall, waterlight0, hostfloat, floatshort, shadowlit, fenceglobal0, twinbias:
+#             the fork batch of 2026-12-01
+#             (notes/FORK-SWEEP-2026-12-01.md), one switch each
 #   nanscrub0, scrubbits, scrubinf, raymisskeep: for the coloured strips in strong
 #             light (the picture, at a spot that shows them; notes/PLAYTEST-2026-11-30-5090.md)
 #   wide71883, wide34992: the two refused reflection programs given the wave-wide
@@ -99,11 +104,30 @@ cardwindows|VICTORY_CARD_WINDOWS_MB=4096|no|up to 4 GB of the title memory its d
 nobar|VICTORY_WINDOWS_BAR_MB=0|no|windows back in the PC memory, as before 2026-12-01 (play.sh keeps them in card memory the processor writes through a resizable BAR, where the card offers it): what that default buys on this PC, and the RAM it saves (frames.py windows on the framelog: ram_resident_mb)
 alias1|VICTORY_ALIAS_TARGETS=1|no|short-lived render targets and UAV textures sharing 64 KiB pages again, as before 2026-12-01 (play.sh gives each memory of its own): do the coloured strips and the glitter on the boat come back; the card memory it saves (frames.py windows: vram_used_mb)
 native1440|VICTORY_NATIVE_1440P=1|no|the picture made at 2560x1440, not 3840x2160 (less than half the pixels): whether the card is held back by pixels; fps and card idle
-ssrpaired|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5|no|the two refused reflection programs translated in the paired form (one host thread runs two console lanes): reflections at glossy floors and windows, no glowing eyes, no strips on glass; shaders translated again
+ssrpaired|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5|no|the two refused reflection programs translated in the paired form (one host thread runs two console lanes): reflections at glossy floors and windows, no glowing eyes, no strips on glass; only the two named programs are translated again (the list keys the programs it names alone)
 pairedmiss|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5 VICTORY_RAYMISS_KEEP=1|no|ssrpaired with the reflections ray-miss program run (left out by default), so that the texels the two programs read are written this frame: glowing eyes, red and green glitter on glass and a mosaic of other textures on skin gone (a white grain on floors seen at a grazing angle instead) mean the two read texels nothing writes, not a fault of their translation; after ssrpaired, whose translations it reuses
 pairedest|VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5 VICTORY_RAYMISS_KEEP=1 VICTORY_AMBIENT_SPECULAR=1 VICTORY_AMBIENT_SPECULAR_BOUND=1|no|pairedmiss with the reflection estimate written over the miss program sky light (notes/REFLECTIONS-INPUTS-PLAN.md A1): reflections back with no sky glare and no white grain, and no green or purple vehicles (11-28, when the two programs still had the wave-wide form); the log ten-second line a stand-in for reflections counts where no estimate was made; after ssrpaired, whose translations it reuses
 gputiming|VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1|no|each list of a submission run and timed on its own, every command noted: the card time by command and by pipeline in the report, the heaviest first; slow (the lists do not overlap, and every command is written out), so not timed|-
 aliascopy0|VICTORY_ALIAS_COPY=0|no|no alias copies on the card (7 ms a frame in session E): the most that making them unneeded can give (notes/CARD-TIME-PLAN.md); the sky and probe light go stale, so the picture is not the point; fps and the report card lines
+aliasdirect|VICTORY_ALIAS_DIRECT=1|no|alias copies made texture to texture in one copy, with no buffer between and no buffer barriers (upstream 1ef976c3): the card alias line and fps against base
+aliascast|VICTORY_ALIAS_CAST=1|no|the R9G9B9E5 views read straight from the R32 texture, with no copy at all (mandy d9a75eb8f; card -1.3 to -1.7 ms there, where copies were 1.6 ms): the report alias cast lines say whether the device offers it and how many views read in place; the picture where the sky and probe light show
+ownstamps|VICTORY_OWN_STAMPS=1|no|the layer own lists timed on the card: sends, compares, preludes, present (mandy 281280d3f): the report line our own lists on the card, against the 15 ms of the card busy frame no command carries
+lazytwins|VICTORY_LAZY_TWINS=1|no|depth twins made lazily again, as before (play.sh now makes them at first use, upstream 4ffb47bb): blocks of stale content coming back
+awaited0|VICTORY_PIPELINE_AWAITED=0|no|pipelines made in the order asked again, as before (now one a frame waits for jumps the queue, mandy ffd3681b2): stalls on first entry to new places
+refusedkeep|VICTORY_REFUSED_KEEP=1|no|write-watch askings the kernel refuses are not asked again for 64 frames, and read-only view memory is not asked (upstream b36fff9e, 897b0f92; under Proton on an RTX 4070 SUPER, kernel asks 34 to 7-17 ms, preparing -5 ms): ask and preparing in the report
+guardbatch|VICTORY_GUARD_BATCH=1|no|each submission guards its refreshed view ranges in one go (foxhound 8ecf5ab5; guards 156 to 60 a frame there): protect, guards lock waits and preparing in the report
+takeblocks|VICTORY_TAKE_BLOCKS=1|no|written pages go up by the 4 KiB blocks that changed (mandy d920d850d; 27 to 10 MB sent a frame there, frame -1.7 ms): copied MB and copy in the report
+widenested|VICTORY_WIDE_NESTED=1|no|a refresh job does its own nested copies in place instead of queueing them behind other buffers (VIctory-RDNA 69ebdaf): copy and preparing in the report
+hashbackoff|VICTORY_TEXTURE_HASH_BACKOFF=1|no|quiet guarded textures hashed one turn in 16 (mandy b8bd37111; frame -0.8 to -1.7 ms there): preparing, and textures that change late
+rangememo|VICTORY_RANGE_MEMO=1|no|ranges already compared are not read again (upstream 8ab3c034, 7ada6b27; about 60 MB a frame there): copy and preparing in the report
+library0|VICTORY_LIBRARY=0|no|no host pipeline library: pipelines come from vkd3d-proton and the driver disk cache only (Vice-Tay d9d53e70: under Wine on NVIDIA the library pipelines were compiled again at every launch): the first minute fps and stalls; run it twice in a row
+cardall|VICTORY_CARD_ALL=1|no|every title buffer given a copy on the card, not only those of 64 KiB and up (in upstream 11-30 benchmark set): fps, card memory
+waterlight0|VICTORY_WATER_LIGHT=0|no|the water two tiled light programs left out (upstream default on 32-lane cards since 11-29): fps at the boat, and how much darker the water looks
+hostfloat|VICTORY_HOST_FLOAT=1|no|max, min, med3 and the legacy multiply written as plain host operations on NVIDIA (foxhound 9b11fac5; heavy lighting programs 4.1 to 0.2 ms in 2 of 4 replays there, a night city drive): fps, the heaviest programs in a gputiming dump; shaders translated again, so its first minutes are slow
+floatshort|VICTORY_MINMAX_NONZERO=1 VICTORY_MED3_CLAMP=1|no|float min and max with a non-zero constant and med3 of constants in shorter code with the same bits (mandy 52db6f8d4): fps; shaders translated again
+shadowlit|VICTORY_SHADOW_RAYS_LIT=1|no|shadow rays lit again while no ray-tracing structures are built, as before (now they count as blocked, upstream 8e53c2c5): does a regular grid of white dots in shade come back; shaders translated again
+fenceglobal0|VICTORY_UAV_FENCE_GLOBAL=0|no|programs that write only through global stores without the UAV fence at group barriers, as before (now counted, VIctory-RDNA 7bc31e7): what the fences cost the card; shaders translated again
+twinbias|VICTORY_TWIN_BIAS=1|no|raw buffer-view twins that do not begin on 16 bytes kept with a bias the programs add, not made null (mandy 1bb188cf5; 165-726 null twins a frame to 0 on an RX 6800): the distant trees, and the log raw twins line (N null, and biased); shaders translated again
 filltitle|VICTORY_FILL_TITLE=1|two|small fills the title wrote itself do not wait for flights: flights_wait in the report, and constants that look a frame old (013)
 placedfills|VICTORY_PLACED_FILLS=1|two|a fill behind a copy at its place is given that copy on the card, not a wait for the flights: flights_wait, and the picture (013)
 placedreads|VICTORY_PLACED_READS=1|two|the same fill done on the card out of the bytes the copy reads: flights_wait, and the picture; after placedfills (013)

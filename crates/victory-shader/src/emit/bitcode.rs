@@ -370,6 +370,41 @@ impl Module {
         }
     }
 
+    /// The predicates of the module's compares ([`pred`]), in order.
+    #[cfg(test)]
+    pub(super) fn cmp_preds(&self) -> impl Iterator<Item = u8> + '_ {
+        self.insts.iter().filter_map(|inst| match inst.op {
+            Op::Cmp(p, ..) => Some(p),
+            _ => None,
+        })
+    }
+
+    /// `x`, if `v` is the negation `0 - x` made here; `None` for anything else.
+    /// (ProjectLeonida/mandy 9899a9801, for `Lower::lds_subtrahend`.)
+    pub fn negated(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else {
+            return None;
+        };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Sub, zero, x) if self.int_value(zero) == Some(0) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// The operations of the `atomicrmw` instructions made here, and how many `cmpxchg` ones.
+    #[cfg(test)]
+    pub(super) fn atomics(&self) -> (Vec<Rmw>, usize) {
+        let ops = self.insts.iter().filter_map(|inst| match inst.op {
+            Op::AtomicRmw(op, ..) => Some(op),
+            _ => None,
+        });
+        let exchanges = self
+            .insts
+            .iter()
+            .filter(|inst| matches!(inst.op, Op::CmpXchg(..)));
+        (ops.collect(), exchanges.count())
+    }
+
     #[cfg(test)]
     pub(super) fn call_args<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [V]> {
         self.insts.iter().filter_map(move |inst| match &inst.op {

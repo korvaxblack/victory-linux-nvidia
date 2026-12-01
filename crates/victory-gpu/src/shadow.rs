@@ -31,14 +31,106 @@ struct Copied {
     /// The latest and longest ranges taken whole, with their asking
     /// numbers. A partly copied page cannot record that in `pages`.
     ranges: [(usize, usize, u64); 2],
+    /// More ranges taken whole, one slot for each by its ends' hash
+    /// ([`range_memo`], [`memo_slot`]); empty with the switch off when the
+    /// copy was made, or for a copy of one 4 KiB page or less.
+    memo: Box<[(usize, usize, u64)]>,
 }
 
 impl Copied {
-    /// The latest asking recorded for a range containing `[from, to)`.
-    fn ranged(&self, from: usize, to: usize) -> u64 {
-        self.ranges.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+    /// The latest asking recorded for a range containing `[from, to)`, as
+    /// the two slots of `ranges` say it, and as the memo's slot of
+    /// `[from, to)` says it (0 where it holds another range, or none): the
+    /// later of the two stands.
+    fn ranged_parts(&self, from: usize, to: usize) -> (u64, u64) {
+        let held = |r: &(usize, usize, u64)| if r.0 <= from && to <= r.1 { r.2 } else { 0 };
+        let slots = self.ranges.iter().map(held).max().unwrap_or(0);
+        let memo = if self.memo.is_empty() || !range_memo() {
+            0
+        } else {
+            self.memo.get(memo_slot(from, to, self.memo.len())).map_or(0, held)
+        };
+        (slots, memo)
+    }
+
+    /// All of `[from, to)` is in the copy as of asking `now`: the latest
+    /// range, the longest if it is, and the range's own slot of the memo.
+    fn took_whole(&mut self, from: usize, to: usize, now: u64) {
+        let ranged = &mut self.ranges;
+        ranged[0] = (from, to, now);
+        if to - from >= ranged[1].1 - ranged[1].0 {
+            ranged[1] = (from, to, now);
+        }
+        // The range the next submission's draws ask for again is found
+        // there whatever other ranges of the copy were taken since.
+        if !self.memo.is_empty() && range_memo() {
+            let slot = memo_slot(from, to, self.memo.len());
+            self.memo[slot] = (from, to, now);
+        }
     }
 }
+
+/// Whether a copy remembers more of the ranges it took whole than the last
+/// one and the longest (`Copied::ranges`): a slot each in a small table of
+/// its own, picked by the hash of the range's ends ([`memo_slot`]), so that
+/// a range asked for again in the next submission, or the next frame, is
+/// known as taken whole although other ranges of the copy were taken in
+/// between (`VICTORY_RANGE_MEMO=1`; off by default: the two slots alone, as
+/// before). A copy made while it is off has no memo.
+///
+/// Why (upstream VIctory-NVIDIA 8ab3c034, 7ada6b27): in a drive the frame
+/// line read "copies 23.3 ms 82.8 MB" a frame while the copies in the card's
+/// memory sent up only 17.0 MB of it: some 60 MB a frame were read from title
+/// memory, compared, and found as they were. A page of 64 KiB that no
+/// refresh holds whole is never noted in `pages`, so a page of one of the
+/// title's big buffers whose draws each read a few KB of it was copied again
+/// at every refresh, written or not, unless its range was one of the two
+/// slots, which hundreds of ranges of a copy in a submission take long
+/// before the same range is asked for again.
+///
+/// The memo says what the slots say, with the same proof: the range was
+/// taken whole after that asking, and a page of it written since is copied
+/// again as before. A slot taken by another range only forgets, which copies
+/// as before.
+fn range_memo() -> bool {
+    #[cfg(test)]
+    if RANGE_MEMO_IN_TEST.get() {
+        return true;
+    }
+    crate::asked_for!("VICTORY_RANGE_MEMO")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`range_memo`], for this thread's copies.
+    static RANGE_MEMO_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Slots of a copy's memo ([`range_memo`]): 64 of 24 bytes.
+const MEMO_SLOTS: usize = 64;
+
+/// The memo of a new copy of `len` bytes ([`range_memo`]).
+fn memo_for(len: u64) -> Box<[(usize, usize, u64)]> {
+    let slots = if range_memo() && len > 4096 { MEMO_SLOTS } else { 0 };
+    vec![(0, 0, 0); slots].into_boxed_slice()
+}
+
+/// The memo's slot of `[from, to)` among `slots` (a power of two, or 0).
+fn memo_slot(from: usize, to: usize, slots: usize) -> usize {
+    if slots == 0 {
+        return 0;
+    }
+    let h = (from as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (to as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    ((h ^ (h >> 29)) as usize) & (slots - 1)
+}
+
+/// Since the last frame-rate line, what the memo saved ([`range_memo`]):
+/// refreshes found to copy nothing only by it, their bytes (each would have
+/// been read whole), and bytes of refreshes that did copy something that it
+/// kept from being read again. (Diagnostics builds: the count looks again
+/// with the two slots alone.)
+#[cfg(feature = "diagnostics")]
+pub(crate) static MEMO_SAVED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -1868,7 +1960,7 @@ fn workers() -> &'static Workers {
                     };
                     workers.busy_at.store(now_us(), Ordering::Relaxed);
                     let _working = crate::timeline::span("a job for another thread");
-                    job();
+                    in_wide_job(job);
                     workers.busy_at.store(now_us(), Ordering::Relaxed);
                 }
             });
@@ -1877,10 +1969,45 @@ fn workers() -> &'static Workers {
     workers
 }
 
+thread_local! {
+    /// Whether this thread is running a job of [`wide`]'s.
+    static IN_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs a job of [`wide`]'s, noted as one ([`IN_WIDE`]).
+fn in_wide_job(job: Job) {
+    let was = IN_WIDE.replace(true);
+    job();
+    IN_WIDE.set(was);
+}
+
+/// Whether a job of [`wide`]'s does work it spreads itself, in place
+/// (`VICTORY_WIDE_NESTED=1`; off by default: queued behind the others, as
+/// before). (In VIctory-RDNA, where it is on, the same name set to 1 means
+/// the opposite: queued, as before.)
+///
+/// Why (VIctory-RDNA 69ebdaf): queued behind the others, a refresh job that
+/// spreads its own copies ([`Shadow::take_all`]) took the queue's next job
+/// meanwhile (another buffer's whole refresh) and then waited for its own:
+/// "copying" took 35.5 ms of the workers' time a frame for 44 MB there, 17.2
+/// ms done in place.
+fn wide_nested() -> bool {
+    #[cfg(test)]
+    if WIDE_NESTED_IN_TEST.load(Ordering::Relaxed) {
+        return true;
+    }
+    crate::asked_for!("VICTORY_WIDE_NESTED")
+}
+
+/// [`wide_nested`], for tests (on all threads: done in place or queued, the
+/// work is the same).
+#[cfg(test)]
+static WIDE_NESTED_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
-    if jobs.len() < 2 {
+    if jobs.len() < 2 || IN_WIDE.get() && wide_nested() {
         for job in jobs {
             job();
         }
@@ -1925,7 +2052,7 @@ fn wide(jobs: Vec<Job>) {
         match job {
             Some(job) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
+                in_wide_job(job)
             }
             None => break,
         }
@@ -2294,6 +2421,39 @@ mod wide_tests {
         busy_threads.into_iter().for_each(|t| t.join().unwrap());
     }
 
+    /// With `VICTORY_WIDE_NESTED=1`, work a job of `wide`'s spreads is done
+    /// by that job's thread, all of it, before `wide` returns.
+    #[test]
+    fn nested_wide_work_is_done_in_place() {
+        super::WIDE_NESTED_IN_TEST.store(true, Ordering::Relaxed);
+        let done = Arc::new(AtomicUsize::new(0));
+        let elsewhere = Arc::new(AtomicUsize::new(0));
+        let outer: Vec<Job> = (0..4)
+            .map(|_| {
+                let (done, elsewhere) = (done.clone(), elsewhere.clone());
+                Box::new(move || {
+                    let me = std::thread::current().id();
+                    let inner: Vec<Job> = (0..3)
+                        .map(|_| {
+                            let (done, elsewhere) = (done.clone(), elsewhere.clone());
+                            Box::new(move || {
+                                if std::thread::current().id() != me {
+                                    elsewhere.fetch_add(1, Ordering::Relaxed);
+                                }
+                                done.fetch_add(1, Ordering::Relaxed);
+                            }) as Job
+                        })
+                        .collect();
+                    wide(inner);
+                }) as Job
+            })
+            .collect();
+        wide(outer);
+        super::WIDE_NESTED_IN_TEST.store(false, Ordering::Relaxed);
+        assert_eq!(done.load(Ordering::Relaxed), 12);
+        assert_eq!(elsewhere.load(Ordering::Relaxed), 0, "nested work went to another thread");
+    }
+
     /// With the helpers kept awake ([`super::hot`]), every job still runs
     /// once, and `wide` returns only when all have.
     #[test]
@@ -2539,6 +2699,22 @@ const KERNEL_PAGE: usize = 4096;
 /// same goes up whole, as before, and so does every other.
 fn land_echo() -> bool {
     crate::toggled!("VICTORY_LAND_ECHO")
+}
+
+/// Whether every page a copy in the card's memory held before and that is
+/// written since is looked at 4 KiB at a time as [`land_echo`] looks at the
+/// pages a landing wrote, and only the 4 KiB that changed go up
+/// (`VICTORY_TAKE_BLOCKS=1`; off by default: the page goes up whole).
+///
+/// Why (mandy 6d0ba44f0, d920d850d): standing, the pages of such copies that
+/// the title wrote were 26 MB a frame and the dwords it changed in them 3 MB;
+/// sent whole they were 27 MB a frame over the bus, 3.1 to 3.9 ms of the card
+/// with their hash passes. Sending only the dwords made 280,000 ranges a
+/// frame, 5 ms more of the submitting thread; blocks of 4 KiB are few ranges:
+/// 10 MB sent a frame against 27 to 28, the frame's median -1.69 ms (RTX 4060
+/// Ti, where it is on by default).
+fn take_blocks() -> bool {
+    crate::asked_for!("VICTORY_TAKE_BLOCKS")
 }
 
 /// Since the last frame-rate line: bytes found to be a landing's alone, and
@@ -3310,6 +3486,35 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
 }
 
 #[cfg(test)]
+mod memo_tests {
+    use super::{Copied, RANGE_MEMO_IN_TEST, memo_for, memo_slot};
+
+    /// With `VICTORY_RANGE_MEMO=1` a range taken whole is still known as
+    /// taken after two others took the last and the longest slot; without
+    /// it, it is not (upstream 8ab3c034).
+    #[test]
+    fn a_range_taken_whole_is_remembered_past_the_two_slots() {
+        for on in [true, false] {
+            RANGE_MEMO_IN_TEST.set(on);
+            let mut copied = Copied { pages: vec![0; 4], ranges: Default::default(), memo: memo_for(1 << 20) };
+            assert_eq!(copied.memo.len(), if on { 64 } else { 0 });
+            // (Each in a slot of its own.)
+            let slot = |from, to| memo_slot(from, to, 64);
+            assert!(slot(100, 200) != slot(1000, 5000) && slot(100, 200) != slot(300, 400));
+            copied.took_whole(100, 200, 5);
+            copied.took_whole(1000, 5000, 6);
+            copied.took_whole(300, 400, 7);
+            assert_eq!(copied.ranged_parts(100, 200), (0, if on { 5 } else { 0 }), "on: {on}");
+            assert_eq!(copied.ranged_parts(2000, 3000), (6, 0));
+            assert_eq!(copied.ranged_parts(300, 400), (7, if on { 7 } else { 0 }));
+            // Another range only: not known.
+            assert_eq!(copied.ranged_parts(100, 250), (0, 0));
+        }
+        RANGE_MEMO_IN_TEST.set(false);
+    }
+}
+
+#[cfg(test)]
 mod landing_tests {
     use super::{KERNEL_PAGE, Shadow};
 
@@ -3332,7 +3537,7 @@ mod landing_tests {
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
@@ -3340,13 +3545,39 @@ mod landing_tests {
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100);
-        copy.take_landed(from, to);
+        copy.take_landed(from, from + 100, false);
+        copy.take_landed(from, to, false);
+        assert_eq!(copy.take_dirty(), []);
+        drop(room);
+    }
+
+    /// With every page looked at ([`super::take_blocks`]), only the 4 KiB the
+    /// title changed go up, landing or not (mandy 6d0ba44f0).
+    #[test]
+    fn only_the_blocks_the_title_changed_go_up() {
+        const PAGES: usize = 6;
+        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        // SAFETY (both): in `room`.
+        unsafe {
+            ((title + KERNEL_PAGE + 100) as *mut u8).write_volatile(9);
+            ((title + 4 * KERNEL_PAGE + 4095) as *mut u8).write_volatile(9);
+        }
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
+        assert_eq!(super::joined(dirty), [part(1, 2), part(4, 5)]);
+        assert_eq!((side[KERNEL_PAGE + 100], side[4 * KERNEL_PAGE + 4095]), (9, 9));
+        // Nothing changed since: nothing goes up.
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
@@ -3586,6 +3817,12 @@ impl Shadow {
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
+    /// Whether its memory is view memory it guards: a submission guards its
+    /// refreshes of it in one go ([`crate::watch::guard_ahead`]).
+    pub(crate) fn guarded_copy(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -3659,7 +3896,7 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranges: Default::default() }),
+            copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranges: Default::default(), memo: memo_for(len) }),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
@@ -4533,7 +4770,14 @@ impl Shadow {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, copied.ranged(from, to));
+        let (slots, memo) = copied.ranged_parts(from, to);
+        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, slots.max(memo));
+        // Found as it was only by the memo ([`MEMO_SAVED`]).
+        #[cfg(feature = "diagnostics")]
+        if same && memo > slots && !crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, slots) {
+            MEMO_SAVED[0].fetch_add(1, Ordering::Relaxed);
+            MEMO_SAVED[1].fetch_add((to - from) as u64, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4642,7 +4886,16 @@ impl Shadow {
         // of the heap's buffer views alone two ends for each of 4,400
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
-        let ranged = if crate::watch::light() { copied.ranged(from, to) } else { 0 };
+        let (ranged, _ranged_slots) = if crate::watch::light() {
+            let (slots, memo) = copied.ranged_parts(from, to);
+            (slots.max(memo), slots)
+        } else {
+            (0, 0)
+        };
+        // Bytes the memo keeps from being copied in this refresh: of pages
+        // the two slots alone would have had copied ([`MEMO_SAVED`]).
+        #[cfg(feature = "diagnostics")]
+        let mut memo_kept = 0usize;
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
@@ -4657,6 +4910,13 @@ impl Shadow {
             };
             let at = &mut copied.pages[page - base];
             let taken = (*at).max(ranged);
+            #[cfg(feature = "diagnostics")]
+            if ranged > _ranged_slots && !(taken == 0 || write > taken) {
+                let without = (*at).max(_ranged_slots);
+                if without == 0 || write > without {
+                    memo_kept += ((page + 1) * PAGE).min(to) - (page * PAGE).max(from);
+                }
+            }
             if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
@@ -4688,11 +4948,11 @@ impl Shadow {
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
-            let ranged = &mut copied.ranges;
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
-            }
+            copied.took_whole(from, to, now);
+        }
+        #[cfg(feature = "diagnostics")]
+        if memo_kept != 0 {
+            MEMO_SAVED[2].fetch_add(memo_kept as u64, Ordering::Relaxed);
         }
         bytes
     }
@@ -4749,8 +5009,9 @@ impl Shadow {
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
     /// is written since: where it may be only the landing that wrote it, the
     /// 4 KiB that title memory and the CPU's side have alike are left as they
-    /// are, and nothing of them is sent ([`land_echo`]).
-    fn take_landed(&self, from: usize, to: usize) -> usize {
+    /// are, and nothing of them is sent ([`land_echo`]). With `all`, every
+    /// page of it is looked at so ([`take_blocks`]).
+    fn take_landed(&self, from: usize, to: usize, all: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -4764,11 +5025,12 @@ impl Shadow {
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let landed = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
                 // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
+                if landed && next - at == KERNEL_PAGE {
                     bits[page / 64] &= !(1 << (page % 64));
                 }
+                let noted = landed || all;
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
                     _ => runs.push((at, next, noted)),
@@ -4816,8 +5078,11 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
+            if known && self.card.is_some() && !crate::host::upcheck::on() {
+                let blocks = take_blocks();
+                if blocks || (self.landing.load(Ordering::Acquire) && land_echo()) {
+                    return self.take_landed(from, to, blocks);
+                }
             }
             return self.copy(from, to);
         };

@@ -1085,8 +1085,12 @@ fn create() -> anyhow::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
-            let amd = crate::indirect::amd(&device);
-            victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            let vendor = crate::indirect::vendor(&device);
+            victory_shader::emit::set_host_rdna(
+                vendor == Some(0x1002) && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64,
+            );
+            // (NVIDIA: the exact host forms of `VICTORY_HOST_FLOAT=1`, foxhound 9b11fac5)
+            victory_shader::emit::set_host_nvidia(vendor == Some(0x10DE));
         }
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
@@ -4522,6 +4526,9 @@ pub(crate) mod upcheck;
 mod upq;
 #[cfg(feature = "diagnostics")]
 mod stamps;
+// What the layer's own lists take of the card (`VICTORY_OWN_STAMPS=1`).
+#[cfg(feature = "diagnostics")]
+mod ownstamps;
 #[cfg(feature = "diagnostics")]
 pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 
@@ -5129,6 +5136,8 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    let stamp = ownstamps::begin(self, list, ownstamps::Kind::Sends);
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
@@ -5219,6 +5228,8 @@ impl Host {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    ownstamps::end(self, list, stamp);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -5302,6 +5313,8 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    let stamp = ownstamps::begin(self, list, ownstamps::Kind::Compares);
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -5331,6 +5344,8 @@ impl Host {
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    ownstamps::end(self, list, stamp);
                     list.Close()?;
                     list.cast()
                 })()
@@ -6496,6 +6511,12 @@ impl Host {
                 }
                 None => crate::watch::ask_once(&batch.ranges),
             }
+            // The view memory its lists refresh, guarded in one go
+            // (`crate::watch::guard_ahead`): the refreshes then find it
+            // published.
+            if crate::watch::guard_batch() {
+                crate::watch::guard_ahead(&guarded_refreshes(runs));
+            }
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -7567,8 +7588,10 @@ impl HostList {
         write: bool,
     ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
-        // Asked for every texture a draw reads: most have no twin. For non-UAV
-        // depth draws, skip lazy twin allocation if no UAV has ever needed one.
+        // Asked for every texture a draw reads: most have no twin. A depth
+        // texture's is made at this first use (`has_twin`); with
+        // `VICTORY_LAZY_TWINS=1`, non-UAV depth draws skip it until a UAV has
+        // needed one.
         if !colour && !crate::resource::has_twin(resource) {
             return false;
         }
@@ -7918,6 +7941,9 @@ impl HostList {
         let recorded = unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
+                #[cfg(feature = "diagnostics")]
+                let stamp =
+                    host().and_then(|h| ownstamps::begin(h, list, ownstamps::Kind::Preludes));
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
@@ -7940,6 +7966,10 @@ impl HostList {
                 // Buffers only: the textures' states above are not touched.
                 for staging in &detiles {
                     staging.record_detile(list, submission);
+                }
+                #[cfg(feature = "diagnostics")]
+                if let Some(h) = host() {
+                    ownstamps::end(h, list, stamp);
                 }
                 list.Close()
             })
@@ -8867,6 +8897,23 @@ static HEAP_SYNC_FIRST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 /// made it again after flights were waited for or settled; and those that
 /// asked for more where it was made before.
 static ASKED_FIRST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The ranges `(start, end)` the steps of `runs` refresh of copies of view
+/// memory, which they guard ([`crate::shadow::Shadow::guarded_copy`]): what
+/// [`crate::watch::guard_ahead`] guards in one go.
+fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, at, len) = step
+                && shadow.guarded_copy()
+            {
+                out.push((*at, *at + *len));
+            }
+        }
+    }
+    out
+}
 
 /// Counts into [`SPLIT`].
 struct Split(std::cell::Cell<std::time::Instant>);
@@ -10462,6 +10509,10 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::pipeline::pieces::line();
         crate::descriptor::sync_line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::texture::alias_cast_line(frames);
+        #[cfg(feature = "diagnostics")]
+        ownstamps::line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
@@ -10858,6 +10909,23 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            #[cfg(feature = "diagnostics")]
+            {
+                // What the copies' memo of ranges taken whole saved
+                // (`crate::shadow::range_memo`): beside the frame line's
+                // "copies ... MB".
+                let [looks, look_bytes, kept] =
+                    [0, 1, 2].map(|i| crate::shadow::MEMO_SAVED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                if looks != 0.0 || kept != 0.0 {
+                    tracing::info!(
+                        "ranges of copies known as taken whole by the memo alone, per frame (VICTORY_RANGE_MEMO=1): \
+                         {looks:.0} refreshes found to copy nothing ({:.1} MB not read again), {:.1} MB more left \
+                         out of refreshes that copied",
+                        look_bytes / 1e6,
+                        kept / 1e6
+                    );
+                }
+            }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
@@ -11104,6 +11172,8 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            #[cfg(feature = "diagnostics")]
+            let stamp = ownstamps::begin(self, list, ownstamps::Kind::Present);
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
@@ -11246,6 +11316,8 @@ impl Host {
                 composed && overlay.is_some(),
                 video,
             );
+            #[cfg(feature = "diagnostics")]
+            ownstamps::end(self, list, stamp);
             copy.close();
             let flown = match slot {
                 Some(i) => {

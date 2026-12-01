@@ -3,6 +3,7 @@
 //! not change keeps its cached translations. Also lists every `VICTORY_*`
 //! switch the translator reads, whose values join the key at run time.
 //! Reads only this crate's `src` folder; writes nothing but cargo directives.
+//! Test-only files are left out of the fingerprint but still read for switches.
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +19,17 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(p);
         }
     }
+}
+
+/// Whether `rel` (a path under `src`) is a file built for tests alone: a
+/// `*_tests.rs` or `tests.rs` module, or anything in a `*_tests` folder. Each
+/// is declared under a `cfg` with `test` (`src/source_hash_tests.rs` checks), so
+/// none changes what the translator emits.
+fn test_only(rel: &Path) -> bool {
+    rel.iter().any(|part| {
+        let part = part.to_string_lossy();
+        part == "tests.rs" || part.ends_with("_tests.rs") || part.ends_with("_tests")
+    })
 }
 
 /// FNV-1a, 64 bits, two lanes with different offsets: a mismatch only costs
@@ -43,9 +55,15 @@ fn main() {
     for p in &list {
         let rel = p.strip_prefix(&src).unwrap_or(p).to_string_lossy().replace('\\', "/");
         let text = std::fs::read(p).unwrap_or_default();
-        fnv(&mut state, rel.as_bytes());
-        fnv(&mut state, &(text.len() as u64).to_le_bytes());
-        fnv(&mut state, &text);
+        // Not the test-only files (Vice-Tay 99a66463, mandy aec6998a9): a pull
+        // request that only added a test changed the key, so every player
+        // translated every shader again at the next start. Their switches are
+        // still listed: the shader cache's check of the key names those too.
+        if !test_only(p.strip_prefix(&src).unwrap_or(p)) {
+            fnv(&mut state, rel.as_bytes());
+            fnv(&mut state, &(text.len() as u64).to_le_bytes());
+            fnv(&mut state, &text);
+        }
         let s = String::from_utf8_lossy(&text);
         let mut rest = &s[..];
         while let Some(at) = rest.find("\"VICTORY_") {

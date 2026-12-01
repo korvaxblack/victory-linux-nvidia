@@ -326,6 +326,9 @@ const INPUT_INVALID: u32 = 4;
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// Room for a frame's samples as decoded, kept from frame to frame
+    /// (Vice-Tay 6cc88412: one allocation a frame was made and freed).
+    scratch: Vec<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -425,6 +428,7 @@ impl Xma {
         *slot = Some(Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            scratch: Vec::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -612,9 +616,10 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    voice.scratch.clear();
+    let pcm = &mut voice.scratch;
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(&frame.data, frame.bits, pcm) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
@@ -682,15 +687,40 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+/// The decoding thread's priority for `VICTORY_XMA_PRIORITY`'s value: a
+/// thread priority from -2 to 2; not given (or not a number), 1, above
+/// normal, the level of the GPU's helper threads
+/// (`VICTORY_HELPER_PRIORITY=1`, which `play.rs` sets).
+fn xma_priority(value: Option<&str>) -> i32 {
+    value
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(1, |p| p.clamp(-2, 2))
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from.
+/// rings now: a voice just enabled or read from. The thread runs at
+/// [`xma_priority`] (upstream VIctory-NVIDIA 867a1534, PR #1985): started
+/// at normal priority while the GPU's ten-odd helper and submission threads
+/// ran above it, on a CPU of 8 cores they starved it, a voice's output ring
+/// ran dry under a submission's load and the audio lagged and stuttered
+/// (#1970). `VICTORY_XMA_PRIORITY=0`: normal priority, as before.
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
         .get_or_init(|| {
+            let priority = xma_priority(std::env::var("VICTORY_XMA_PRIORITY").ok().as_deref());
+            tracing::info!(priority, "XMA decoder: thread (VICTORY_XMA_PRIORITY)");
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
-                .spawn(|| {
+                .spawn(move || {
+                    #[cfg(windows)]
+                    if priority != 0 {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority,
+                        };
+                        // SAFETY: this thread's own priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    }
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
@@ -952,6 +982,18 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The decoding thread runs above normal unless told otherwise, within
+    /// the priorities a thread may be given (upstream 867a1534).
+    #[test]
+    fn the_decoder_runs_at_the_helpers_priority() {
+        assert_eq!(xma_priority(None), 1);
+        assert_eq!(xma_priority(Some("0")), 0);
+        assert_eq!(xma_priority(Some(" -1 ")), -1);
+        assert_eq!(xma_priority(Some("15")), 2);
+        assert_eq!(xma_priority(Some("-15")), -2);
+        assert_eq!(xma_priority(Some("high")), 1);
+    }
 
     #[test]
     fn heap_maps_every_byte_of_a_block() {
@@ -1308,6 +1350,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            scratch: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -1322,9 +1365,13 @@ mod tests {
                 ended_ms: None,
             },
         };
+        // A frame's room is kept from frame to frame (Vice-Tay 6cc88412).
+        voice.scratch.reserve(xma::FRAME_SAMPLES);
+        let room = voice.scratch.as_ptr();
         let mut step = |expect_next: u32| {
             let before = voice.pcm.len();
             assert!(decode(context, &mut voice));
+            assert_eq!(voice.scratch.as_ptr(), room, "a frame's room made anew");
             assert_eq!(context.field(2, 0, 26), expect_next);
             voice.pcm.len() - before
         };

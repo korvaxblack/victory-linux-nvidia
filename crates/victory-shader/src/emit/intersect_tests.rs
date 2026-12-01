@@ -818,6 +818,98 @@ fn a_node_test_that_misses_every_node_asks_nothing_of_title_memory() {
     }
 }
 
+/// With `VICTORY_BVH_MISS=1` a shadow-ray program's node test answers as
+/// occluding geometry would (upstream 8e53c2c5): a box enters one child, the
+/// stand-in triangle one node in; a triangle is hit just short of the ray's
+/// end; an instance or procedural node is missed. Nothing is read, on
+/// hardware and WARP.
+#[test]
+fn a_shadow_ray_node_test_without_structures_is_occluded() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    use super::lower::intersect::{OCCLUDER, OCCLUDER_AT, OCCLUSION, TEST_MISS};
+    for wide in [true, false] {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_MISS.set(false);
+                OCCLUSION.set(false);
+            }
+        }
+        let reset = Reset;
+        TEST_MISS.set(true);
+        OCCLUSION.set(true);
+        let (shader, _) = build(wide, WHOLE).expect("lowers as occluded");
+        drop(reset);
+        assert!(
+            !shader.root_srvs.contains(&super::SLOT_MEMORY),
+            "wide={wide}: a directory load"
+        );
+        assert!(
+            !shader.root_uavs.contains(&super::SLOT_FAULTS),
+            "wide={wide}: a fault note"
+        );
+
+        let extent = 100.0f32;
+        let mut data = vec![0u32; (THREADS * RECORD / 4) as usize];
+        for t in 0..THREADS as usize {
+            let base = t * (RECORD / 4) as usize;
+            data[base] = ((t as u32 + 1) << 6) | (t % 8) as u32;
+            data[base + 1] = if wide { 0x12 } else { 0 };
+            data[base + 2] = extent.to_bits();
+            data[base + 6] = 1.0f32.to_bits();
+            data[base + 9] = 1.0f32.to_bits();
+            data[base + 12] = u32::from(t < 16);
+        }
+        let child = [OCCLUDER, bvh::NONE, bvh::NONE, bvh::NONE];
+        let hit = [
+            (extent * OCCLUDER_AT).to_bits(),
+            1.0f32.to_bits(),
+            0.25f32.to_bits(),
+            0.25f32.to_bits(),
+        ];
+        let miss = bvh::MISS.map(f32::to_bits);
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let (root, pso) = host
+                .compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("{label} wide={wide}: compute_pipeline failed: {e}"));
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(vec![0; 5]))],
+                        views: &[
+                            View::Buffer {
+                                data: &data,
+                                stride: Stride::Raw,
+                            },
+                            View::RawUav(4 * THREADS),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label} wide={wide}: dispatch failed: {e}"));
+            for t in 0..THREADS as usize {
+                let got = &out[0][4 * t..4 * t + 4];
+                let want = match t % 8 {
+                    _ if t >= 16 => BEFORE,
+                    4 | 5 => child,
+                    0..=3 => hit,
+                    _ => miss,
+                };
+                assert_eq!(got, want, "{label} wide={wide} thread {t} (kind={})", t % 8);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
     // Triangle return mode 0 (bit 24 of dword 3 clear): the last two

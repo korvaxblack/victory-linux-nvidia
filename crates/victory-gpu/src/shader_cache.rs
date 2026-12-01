@@ -46,8 +46,9 @@ pub(crate) fn counts() -> (u64, u64) {
 /// (the water light's tests, #739), `VICTORY_LDS_INIT_HOIST=0`,
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
-/// change no translation: the tests check each of them.
-const KEYED: [&str; 37] = [
+/// change no translation: the tests check each of them. (`VICTORY_PAIRED_FOR`
+/// is in the key of the programs it names alone: [`program_key`].)
+const KEYED: [&str; 49] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -57,8 +58,6 @@ const KEYED: [&str; 37] = [
     "VICTORY_LDS_LAST_RESORT",
     "VICTORY_WAVE_WIDE_FALLBACK",
     "VICTORY_WAVE_WIDE_FALLBACK_SKIP",
-    // (the programs named for the paired form: `victory_shader::emit::emit`)
-    "VICTORY_PAIRED_FOR",
     "VICTORY_F16_NEAREST",
     "VICTORY_FILTER_3D",
     "VICTORY_HELPER_OWN",
@@ -69,13 +68,23 @@ const KEYED: [&str; 37] = [
     "VICTORY_BVH_FENCES",
     "VICTORY_BVH_BOUNDS",
     "VICTORY_BVH_MISS",
+    "VICTORY_SHADOW_RAYS_LIT",
     "VICTORY_NAN_SCRUB",
     "VICTORY_NAN_SCRUB_BITS",
     "VICTORY_NAN_SCRUB_INF",
+    "VICTORY_NAN_EXACT",
     "VICTORY_MEMORY_NEAR",
     "VICTORY_MESH_LINK",
     "VICTORY_QUAD_DIVERGENT",
     "VICTORY_THREAD_TICKET",
+    "VICTORY_WAVE_BASE_FLAT",
+    "VICTORY_WAVE_SECTIONS_PAST",
+    "VICTORY_CVT_SATURATE",
+    "VICTORY_LSHL_ADD_SCC",
+    "VICTORY_UAV_FENCE_GLOBAL",
+    "VICTORY_HOST_FLOAT",
+    "VICTORY_MINMAX_NONZERO",
+    "VICTORY_MED3_CLAMP",
     "VICTORY_LDS_LOOP_ATOMICS",
     "VICTORY_LDS_BOUNDS",
     "VICTORY_LDS_BOUNDS_EXEMPT",
@@ -85,9 +94,13 @@ const KEYED: [&str; 37] = [
     "VICTORY_HDR_CLAMP",
     "VICTORY_SAMPLED_MARKS",
     "VICTORY_DEFRAG",
+    "VICTORY_LOOP_SKIP_LANES",
+    "VICTORY_PACKED_STORE",
     // (where views a program from pieces takes from the resource heap are
     // placed: `victory_shader::pieces::heap_views_on`)
     "VICTORY_HEAP_VIEW",
+    // (raw twins kept with a bias the programs add: `victory_shader::emit::twin_bias_on`)
+    "VICTORY_TWIN_BIAS",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -165,7 +178,7 @@ pub(crate) fn translation() -> [u8; 32] {
 /// Hashes only: nothing of the title's bytes goes into the list.
 pub(crate) fn untranslated_key(container: &[u8]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update(&build());
+    hash.update(&program_key(build(), paired_for(container)));
     hash.update(blake3::hash(container).as_bytes());
     *hash.finalize().as_bytes()
 }
@@ -222,7 +235,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         emit::with_program(&hash[..16], || if masked { emit::with_pixel_mask(run) } else { run() })
         .map_err(|e| e.to_string())
     };
-    let mut key = build();
+    let mut key = program_key(build(), paired_for(container));
     if let Some(link) = &link {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&key);
@@ -253,6 +266,30 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
     Ok(shader)
+}
+
+/// Whether `VICTORY_PAIRED_FOR` names `container`, by the first 16 hex digits
+/// of its BLAKE3 as run logs name shaders (`victory_shader::emit::paired_for`;
+/// hashed only while the switch names any program).
+fn paired_for(container: &[u8]) -> bool {
+    victory_shader::emit::paired_for(|| blake3::hash(container).to_hex()[..16].to_owned())
+}
+
+/// The key of a program's translations ([`build`] being the translator's):
+/// `build` itself for a program `VICTORY_PAIRED_FOR` does not name, so that
+/// a change to that list leaves every other program's translation where it
+/// was; one of its own for a program it names (`named`), whose translation
+/// may be the paired form. The list is not in [`KEYED`]: there, every change
+/// to it translated every program again. (ProjectLeonida/mandy 804280d80,
+/// `key_for`: the forms asked for a program by name key it alone.)
+fn program_key(build: [u8; 32], named: bool) -> [u8; 32] {
+    if !named {
+        return build;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&build);
+    hash.update(b"VICTORY_PAIRED_FOR names this program");
+    *hash.finalize().as_bytes()
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -619,6 +656,66 @@ mod tests {
         assert_ne!(default_key, opt_in_on, "VICTORY_BVH_NO_HIT=1 must use a distinct key");
     }
 
+    /// `VICTORY_PAIRED_FOR` keys the programs it names alone ([`program_key`]):
+    /// a program it does not name keeps the key it has with the switch unset
+    /// whatever the list holds, so a change to the list translates no other
+    /// program again (that its translation is byte for byte the same is
+    /// `victory_shader`'s `a_program_not_named_is_translated_as_before`); a
+    /// program it names, by a hash prefix as run logs give it, has a key of
+    /// its own. The keys are made in child processes, as the switch is read
+    /// once a process.
+    #[test]
+    fn the_paired_forms_list_keys_the_programs_it_names_alone() {
+        const CHILD: &str = "VICTORY_CACHE_PAIRED_FOR_KEY_CHILD";
+        const CONTAINER: &[u8] = b"a console container";
+        if std::env::var_os(CHILD).is_some() {
+            let key = program_key(build(), paired_for(CONTAINER));
+            println!("\npaired-cache-key={}", blake3::Hash::from_bytes(key));
+            return;
+        }
+        let key = |list: Option<&str>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "the_paired_forms_list_keys_the_programs_it_names_alone",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env_remove("VICTORY_PAIRED_FOR");
+            if let Some(list) = list {
+                cmd.env("VICTORY_PAIRED_FOR", list);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .find_map(|line| {
+                    line.split_once("paired-cache-key=")
+                        .map(|(_, k)| k.to_owned())
+                })
+                .expect("child printed its cache key")
+        };
+        let name = blake3::hash(CONTAINER).to_hex()[..16].to_owned();
+        let unset = key(None);
+        assert_eq!(unset, key(Some("")), "an empty list names nothing");
+        assert_eq!(
+            unset,
+            key(Some("0123456789abcdef,fedcba98")),
+            "another program named"
+        );
+        let named = key(Some(&name[..8]));
+        assert_ne!(unset, named, "the program named has a key of its own");
+        assert_eq!(
+            named,
+            key(Some(&format!("fedcba98,{name}"))),
+            "named whole and among others"
+        );
+        // (pure: the key of a program not named is the translator's)
+        assert_eq!(program_key([7; 32], false), [7; 32]);
+        assert_ne!(program_key([7; 32], true), [7; 32]);
+    }
+
     /// Every switch the translator reads (`victory_shader::emit::SWITCHES`,
     /// gathered from its sources at build time) is in the key by name
     /// ([`KEYED`]), in it another way, or changes no translation. A new one
@@ -636,6 +733,8 @@ mod tests {
             "VICTORY_BVH_NO_HIT",
             "VICTORY_BVH_BUILDER",
             "VICTORY_RDNA_FLOAT",
+            // (in the key of the programs it names: `program_key`)
+            "VICTORY_PAIRED_FOR",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,

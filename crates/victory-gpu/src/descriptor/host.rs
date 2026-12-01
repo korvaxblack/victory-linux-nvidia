@@ -164,6 +164,12 @@ pub(crate) struct HostHeap {
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
     away: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
+    /// Slots made from an R9G9B9E5 view placed in the memory of a texture
+    /// the host writes, with `VICTORY_ALIAS_CAST=1`: the serial of the host
+    /// copy they read in place, 0 for the view's own copy
+    /// ([`view_cast_serial`]). Such a slot is made again when that changes,
+    /// with no write of the title's (mandy d9a75eb8f).
+    cast_serials: Mutex<std::collections::HashMap<u32, u64>>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -388,8 +394,75 @@ fn begun_before(view: &View) -> Option<u64> {
     let View::Shader(resource, _) = shader else {
         return None;
     };
+    // (A view read in place shows its source's host copy.)
+    if let Some((_, copy)) = crate::resource::cast_alias_of(resource as crate::object::This) {
+        return crate::pool::begun_before(&copy.texture);
+    }
     let texture = crate::resource::host_resource(resource as crate::object::This)?;
     crate::pool::begun_before(texture)
+}
+
+/// For an R9G9B9E5 view placed in the memory of a texture the host writes,
+/// with `VICTORY_ALIAS_CAST=1`: the serial of the host copy it reads in
+/// place now, 0 when it reads its own copy
+/// (`crate::resource::cast_alias_serial`); `None` for every other view.
+pub(crate) fn view_cast_serial(view: &View) -> Option<u64> {
+    if !crate::texture::alias_cast() {
+        return None;
+    }
+    let resolved = match view {
+        View::Placed(false, resource, _) if resource[0] != 1 => placed_texture(view),
+        _ => None,
+    };
+    let View::Shader(resource, _) = resolved.as_ref().unwrap_or(view) else {
+        return None;
+    };
+    crate::resource::cast_alias_serial(*resource as crate::object::This)
+}
+
+/// Into `out`, `(k, view)` for each R9G9B9E5 texture view placed in memory
+/// among the `n` slots of 32 bytes from `table` (title memory): what a
+/// table's key adds the serials of ([`view_cast_serial`]). The table of
+/// views is read at most once.
+pub(crate) fn table_r9g9b9e5_views(table: u64, n: u32, out: &mut Vec<(u32, View)>) {
+    const R9G9B9E5: u32 = 67;
+    out.clear();
+    let mut views = None;
+    for k in 0..n {
+        // SAFETY: the caller's table: `n` descriptor slots in title memory.
+        let words = unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() };
+        if words[0] != super::VIEW_TAG {
+            continue;
+        }
+        match words[2] >> super::KIND_SHIFT {
+            super::PLACED => {
+                let v = views.get_or_insert_with(super::views_read);
+                let payload = super::payload(words[1], words[2]);
+                if let Some(&(unordered, resource, _)) = v
+                    .shapes
+                    .get((payload >> super::PLACED_ADDRESS_BITS) as usize)
+                    && !unordered
+                    && resource[0] != 1
+                    && crate::resource::pc_format(resource[8]) == R9G9B9E5
+                    && let Some(view) = v.placed_of(words[1], words[2])
+                {
+                    out.push((k, view));
+                }
+            }
+            0 => {
+                let v = views.get_or_insert_with(super::views_read);
+                if let Some((view, current)) = v.list.get(words[1] as usize)
+                    && *current == words[2]
+                    && let View::Placed(false, resource, _) = view
+                    && resource[0] != 1
+                    && crate::resource::pc_format(resource[8]) == R9G9B9E5
+                {
+                    out.push((k, view.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
@@ -2498,6 +2571,7 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
+            cast_serials: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
@@ -3183,9 +3257,14 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some(kept) = make(&view, self.at(slot)) {
+            let (kept, cast_serial) = make_twinned_info(&view, self.at(slot), None);
+            if let Some(kept) = kept {
                 self.put(slot);
                 self.keep(slot, kept);
+                self.note_cast_serial(slot, cast_serial);
+                if cast_serial.is_some() {
+                    self.quick_is(slot, 0);
+                }
                 remade += 1;
             }
         }
@@ -3327,6 +3406,7 @@ impl HostHeap {
             && let Some(view) = super::view(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
+            && crate::resource::cast_alias_of(resource as crate::object::This).is_none()
             && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
@@ -3458,12 +3538,14 @@ impl HostHeap {
                 return false;
             };
             let stale = self.note_buffer(index, Some(&view), true);
-            if let Some(kept) = make(&view, self.at(index)) {
+            let (kept, cast_serial) = make_twinned_info(&view, self.at(index), None);
+            if let Some(kept) = kept {
                 self.put(index);
                 self.quick_is(index, 0);
                 self.clear_twin(index);
                 self.made.set(index, key);
                 self.keep(index, kept);
+                self.note_cast_serial(index, cast_serial);
                 (true, stale)
             } else {
                 (false, stale)
@@ -3528,7 +3610,8 @@ impl HostHeap {
                     continue;
                 }
             }
-            if let Some(kept) = make(&view, self.at(f.index)) {
+            let (kept, cast_serial) = make_twinned_info(&view, self.at(f.index), None);
+            if let Some(kept) = kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
@@ -3537,6 +3620,7 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                self.note_cast_serial(f.index, cast_serial);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -3641,6 +3725,7 @@ impl HostHeap {
     /// made: a null view of the kind it held. Under its lock ([`Made`]).
     fn unmake(&self, index: u32) {
         self.quick_is(index, 0);
+        self.note_cast_serial(index, None);
         let Some(key) = self.made.get(index) else {
             return;
         };
@@ -4033,7 +4118,17 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        let kept = make_twinned_info(view, self.at(index), self.twin(index)).0;
+        // (the twin's bias in the word before the twin is shown: mandy de66085aa)
+        let bias = take_twin_bias();
+        self.write_stride(
+            index,
+            if kept.is_some() {
+                with_twin_bias(view_stride_word(view), bias)
+            } else {
+                0
+            },
+        );
         let stand_in = if kept.is_none() {
             neutral_for(view, self.at(index))
         } else {
@@ -4041,7 +4136,6 @@ impl HostHeap {
         };
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
-        self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
         self.keep(index, kept.flatten().or(stand_in));
     }
 
@@ -4063,17 +4157,51 @@ impl HostHeap {
             if views.recording != recording {
                 views.recording = recording;
                 views.made.clear();
+                views.cast_serials.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
+            // An R9G9B9E5 view read in place whose source changed since
+            // this recording made it (another texture at its memory, or a
+            // draw that writes the source: [`view_cast_serial`]): made
+            // again in its place, or no more listed if it cannot be.
+            let stale_at = views.cast_serials.get(&words).and_then(|&was| {
+                let made = views.made.get(&words)?;
+                (view_cast_serial(&made.view) != Some(was)).then(|| (made.at, made.view.clone()))
+            });
+            if let Some((at, view)) = stale_at {
+                let (kept, cast_serial) =
+                    make_twinned_info(&view, views.slot(at), Some(views.slot(at + 1)));
+                let Some(kept) = kept else {
+                    // (Its place stays its own: asked again, made again.)
+                    null_for(&view, views.slot(at));
+                    if let Some(made) = views.made.get_mut(&words) {
+                        made.kept = None;
+                        made.twin = false;
+                        made.listed.ready = (0, 0, false);
+                    }
+                    views.cast_serials.insert(words, u64::MAX);
+                    return None;
+                };
+                if let Some(made) = views.made.get_mut(&words) {
+                    made.kept = kept;
+                    made.listed.ready = (0, 0, false);
+                }
+                match cast_serial {
+                    Some(serial) => views.cast_serials.insert(words, serial),
+                    None => views.cast_serials.remove(&words),
+                };
+            }
             let emit = |made: &ListView, views: &ListViews| -> Listed {
                 self.copy_from(index, views.slot(made.at));
                 if made.twin && twins {
+                    // (the twin's bias in the word before the twin is shown)
+                    self.write_stride(index, made.stride_word);
                     self.copy_from(self.raw + index, views.slot(made.at + 1));
                     self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
                 } else {
                     self.clear_twin(index);
+                    self.write_stride(index, with_twin_bias(made.stride_word, 0));
                 }
-                self.write_stride(index, made.stride_word);
                 self.keep_ref(index, made.kept.as_ref());
                 made.listed
             };
@@ -4087,8 +4215,14 @@ impl HostHeap {
                 return None;
             }
             let twin = twinned(&view);
-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-            let stride_word = view_stride_word(&view);
+            let (kept, cast_serial) =
+                make_twinned_info(&view, views.slot(at), Some(views.slot(at + 1)));
+            // (the twin's bias goes with the record's copies; taken before a null twin returns)
+            let stride_word = with_twin_bias(view_stride_word(&view), take_twin_bias());
+            let kept = kept?;
+            if let Some(serial) = cast_serial {
+                views.cast_serials.insert(words, serial);
+            }
             let listed = Listed {
                 kind: crate::draw::view_kind(&view),
                 texture: is_texture_view(&view),
@@ -4649,11 +4783,16 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
-                None
+            let (kept, cast_serial) = if later {
+                (None, None)
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                make_twinned_info(&view, self.at(index), self.twin(index))
             };
+            let bias = take_twin_bias();
+            if kept.is_some() && bias != 0 {
+                // (`note_buffer` wrote the word without it; before the twin is shown)
+                self.write_stride(index, with_twin_bias(view_stride_word(&view), bias));
+            }
             let stand_in = if kept.is_none() && !self.sampler {
                 neutral_for(&view, self.at(index))
             } else {
@@ -4664,11 +4803,76 @@ impl HostHeap {
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten().or(stand_in));
-            self.quick_is(index, if later { 0 } else { key });
+            self.note_cast_serial(index, cast_serial);
+            // (Not quick while it may read its source in place: the source
+            // can change with no write of the slot, below.)
+            self.quick_is(
+                index,
+                if later || cast_serial.is_some() {
+                    0
+                } else {
+                    key
+                },
+            );
             drop(held);
             self.unmake_stale(index, stale);
+        } else if !self.sampler
+            && let Some(now) = view_cast_serial(&view)
+            && self.cast_serial_of(index) != Some(now)
+        {
+            // An R9G9B9E5 view placed in the memory of a texture the host
+            // writes, made from the same record when it read another host
+            // copy (another texture there, or its own copy for a draw that
+            // writes the source): made again from that record.
+            let (kept, cast_serial) = make_twinned_info(&view, self.at(index), self.twin(index));
+            let stand_in = if kept.is_none() {
+                neutral_for(&view, self.at(index))
+            } else {
+                None
+            };
+            let made = kept.is_some();
+            self.put(index);
+            self.twin_made(index, made && twinned(&view));
+            self.keep(index, kept.flatten().or(stand_in));
+            // (One not made is asked again while it would read its own copy.)
+            let noted = if made {
+                cast_serial.or(Some(now))
+            } else {
+                cast_serial.filter(|&serial| serial != 0)
+            };
+            self.note_cast_serial(index, noted);
+            self.quick_is(index, 0);
+            drop(held);
         }
         Some(view)
+    }
+
+    /// Notes the serial of the host copy slot `index` reads in place
+    /// ([`view_cast_serial`]); `None`: it is no such slot.
+    fn note_cast_serial(&self, index: u32, serial: Option<u64>) {
+        // (None is noted without `VICTORY_ALIAS_CAST=1`.)
+        if serial.is_none() && !crate::texture::alias_cast() {
+            return;
+        }
+        let mut map = self.cast_serials.lock().unwrap_or_else(|e| e.into_inner());
+        match serial {
+            Some(serial) => {
+                map.insert(index, serial);
+            }
+            None if !map.is_empty() => {
+                map.remove(&index);
+            }
+            None => {}
+        }
+    }
+
+    /// What [`HostHeap::note_cast_serial`] noted for slot `index`.
+    fn cast_serial_of(&self, index: u32) -> Option<u64> {
+        self.cast_serials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&index)
+            .copied()
     }
 
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
@@ -5087,8 +5291,58 @@ fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
 
 /// Raw twins ([`raw_twins`]) made since the last frame line, and those of them that
 /// do not begin on 16 bytes, as a raw view must ([`move_raw`]), and those of
-/// these that could not be moved there (null).
-pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// these that could not be moved there (null), and those of these kept from
+/// the 16 bytes before them with a bias instead ([`settle_twin`]).
+pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+thread_local! {
+    /// The bias of the raw twin this thread made last
+    /// (`victory_shader::emit::twin_bias_on`; 0: none, or it begins with its
+    /// view): set by [`settle_twin`], taken by the maker of the slot with
+    /// [`take_twin_bias`]. (Plain data: no destructor.)
+    static TWIN_BIAS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// [`TWIN_BIAS`], cleared.
+fn take_twin_bias() -> u32 {
+    TWIN_BIAS.with(|b| b.replace(0))
+}
+
+/// The stride word `word` of a slot whose twin begins `bias` bytes before
+/// its view (`victory_shader::emit::VIEW_BIAS_MASK`).
+fn with_twin_bias(word: u32, bias: u32) -> u32 {
+    use victory_shader::emit::{VIEW_BIAS_MASK, VIEW_BIAS_SHIFT};
+    (word & !VIEW_BIAS_MASK) | ((bias << VIEW_BIAS_SHIFT) & VIEW_BIAS_MASK)
+}
+
+/// For a raw twin at `twin` showing `bytes` from `start` (GPU address), `by`
+/// bytes before its view ([`twin_window`]): moved to the view ([`move_raw`])
+/// where it can be; else, with `VICTORY_TWIN_BIAS=1`
+/// (`victory_shader::emit::twin_bias_on`) and a bias of whole dwords, kept
+/// as it is, the bias left for the slot's stride word ([`TWIN_BIAS`]), which
+/// translated programs add to their offsets through it; else made null.
+/// `move_raw` knows AMD's descriptors alone: on NVIDIA under vkd3d-proton
+/// every twin that does not begin on 16 bytes was null, and a program that
+/// read it read zeros. From ProjectLeonida/mandy 1bb188cf5 (an RX 6800,
+/// where the CPU's descriptors are no hardware descriptors either: 165-726
+/// null twins a frame went to 0) and de66085aa (whole dwords only: a
+/// sub-dword typed view's raw accesses would not be aligned).
+fn settle_twin(twin: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if by == 0
+        || (staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, bytes, by))
+    {
+        return;
+    }
+    if victory_shader::emit::twin_bias_on() && by < 16 && by.is_multiple_of(4) && by < bytes {
+        TWINS[3].fetch_add(1, Relaxed);
+        TWIN_BIAS.with(|b| b.set(by));
+    } else {
+        TWINS[2].fetch_add(1, Relaxed);
+        null_buffer_view(twin);
+    }
+}
 
 /// Moves the raw view at `at`, a slot of our heaps the card does not see,
 /// which shows `bytes` from `start` on (GPU address), `by` bytes on: for a
@@ -5142,11 +5396,11 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     if end <= start {
         return None;
     }
-    let dwords = u32::try_from((end - from) / 4).ok()?;
+    let bytes = u32::try_from(end - from).ok()?;
     if from != start {
         TWINS[1].fetch_add(1, Relaxed);
     }
-    Some((from / 4, dwords, (start - from) as u32))
+    Some((from / 4, bytes / 4, (start - from) as u32))
 }
 
 fn buffer_srv(
@@ -5240,10 +5494,7 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
-            }
+            settle_twin(twin, start, count.saturating_mul(4), by);
         } else {
             null_buffer_view(twin);
         }
@@ -5364,10 +5615,7 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
-            }
+            settle_twin(twin, start, count.saturating_mul(4), by);
         } else {
             null_buffer_view(twin);
         }
@@ -5383,7 +5631,12 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+fn fits(
+    texture: &ID3D12Resource,
+    castable_r9g9b9e5: bool,
+    mut format: Option<&mut DXGI_FORMAT>,
+    unordered: bool,
+) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -5418,6 +5671,11 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
     if view == 0 {
         return !typeless;
+    }
+    // A texture made castable to R9G9B9E5 read through that format
+    // (`crate::resource::cast_alias_of`).
+    if castable_r9g9b9e5 && !unordered && view == DXGI_FORMAT_R9G9B9E5_SHAREDEXP.0 as u32 {
+        return true;
     }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
@@ -5526,6 +5784,143 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None)
 }
 
+/// [`make_twinned`], and for an R9G9B9E5 view placed in the memory of a
+/// texture the host writes, with `VICTORY_ALIAS_CAST=1`, the serial of the
+/// host copy it was made to read in place (0: its own copy; see
+/// [`view_cast_serial`]); `None` for every other view. Such a view whose
+/// source's host copy was made castable is made on that copy in R9G9B9E5
+/// (`crate::resource::cast_alias_of`): no host texture of its own and no
+/// copy into one (mandy d9a75eb8f).
+fn make_twinned_info(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> (Option<Kept>, Option<u64>) {
+    if !crate::texture::alias_cast() {
+        return (make_twinned(view, at, twin), None);
+    }
+    // (A placed texture view is made as its texture's view: `make_twinned`.)
+    let resolved = match view {
+        View::Placed(false, resource, _) if resource[0] != 1 => placed_texture(view),
+        _ => None,
+    };
+    let shader = resolved.as_ref().unwrap_or(view);
+    let View::Shader(resource, desc) = shader else {
+        return (make_twinned(view, at, twin), None);
+    };
+    let resource = *resource as crate::object::This;
+    if !crate::resource::is_r9g9b9e5_placed(resource) {
+        return (make_twinned(view, at, twin), None);
+    }
+    let Some((_source, copy)) = crate::resource::cast_alias_of(resource) else {
+        let kept = match &resolved {
+            Some(resolved) => make(resolved, at),
+            None => make_twinned(view, at, twin),
+        };
+        return (kept, Some(0));
+    };
+    let Some(host) = host() else {
+        return (None, Some(copy.serial));
+    };
+    let texture = &copy.texture;
+    let mut srv = r9g9b9e5_srv_desc(texture, *desc);
+    if !fits(texture, true, srv.as_mut().map(|d| &mut d.Format), false) {
+        return (None, Some(copy.serial));
+    }
+    // SAFETY: a live castable texture and a slot of our heap.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(texture, srv.as_ref().map(std::ptr::from_ref), at)
+    };
+    (Some(Some(texture.clone())), Some(copy.serial))
+}
+
+/// A shader resource view in R9G9B9E5_SHAREDEXP of the R32_UINT or R32_SINT
+/// texture `texture` made castable to it: the title's view `desc` with
+/// R9G9B9E5 for an unknown format, or all of the texture without one (its
+/// own format would be R32).
+fn r9g9b9e5_srv_desc(
+    texture: &ID3D12Resource,
+    desc: Option<[u32; 10]>,
+) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    if let Some(words) = &desc {
+        let mut d = srv_desc(words);
+        if d.Format.0 == 0 {
+            d.Format = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+        }
+        return Some(d);
+    }
+    // SAFETY: a live resource.
+    let own = unsafe { texture.GetDesc() };
+    let mips = u32::from(own.MipLevels);
+    let layers = u32::from(own.DepthOrArraySize);
+    let (dimension, view) = match (own.Dimension, layers > 1) {
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, false) => (
+            D3D12_SRV_DIMENSION_TEXTURE1D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: mips,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        ),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, true) => (
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: mips,
+                    FirstArraySlice: 0,
+                    ArraySize: layers,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        ),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, false) => (
+            D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: mips,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        ),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, true) => (
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: mips,
+                    FirstArraySlice: 0,
+                    ArraySize: layers,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        ),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, _) => (
+            D3D12_SRV_DIMENSION_TEXTURE3D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: mips,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        ),
+        _ => return None,
+    };
+    Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+        ViewDimension: dimension,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: view,
+    })
+}
+
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
 /// have none).
@@ -5534,6 +5929,8 @@ fn make_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    // (what a twin made here begins before its view by: [`take_twin_bias`])
+    let _ = take_twin_bias();
     let host = host()?;
     let device = &host.device;
     match view {
@@ -5589,7 +5986,7 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                if !fits(texture, false, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
                 // Levels on demand (`crate::tiles`): a texture made level by
@@ -5681,7 +6078,7 @@ fn make_twinned(
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            if !fits(texture, false, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
@@ -6650,6 +7047,25 @@ mod tests {
         assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
         assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
+    }
+
+    /// A raw twin's bias (`VICTORY_TWIN_BIAS=1`, mandy 1bb188cf5) goes in bits 24..27 of its
+    /// slot's stride word, beside the stride and the format kind, and a word without a twin
+    /// carries none: what translated programs read back (`VIEW_BIAS_MASK`).
+    #[test]
+    fn a_twins_bias_goes_beside_the_stride_and_kind() {
+        use victory_shader::emit::{VIEW_BIAS_MASK, VIEW_BIAS_SHIFT, VIEW_INTEGER, VIEW_SIGNED};
+        let word = 8 | VIEW_INTEGER | VIEW_SIGNED;
+        for bias in [0, 4, 8, 12] {
+            let biased = with_twin_bias(word, bias);
+            assert_eq!(biased & !VIEW_BIAS_MASK, word, "bias {bias}");
+            assert_eq!((biased & VIEW_BIAS_MASK) >> VIEW_BIAS_SHIFT, bias);
+            assert_eq!(with_twin_bias(biased, 0), word, "cleared");
+        }
+        // (the bias left by the twin this thread made, taken once)
+        TWIN_BIAS.with(|b| b.set(12));
+        assert_eq!(take_twin_bias(), 12);
+        assert_eq!(take_twin_bias(), 0);
     }
 
     /// What may stand for a texture that is not there yet: one of its kind in
@@ -8585,6 +9001,13 @@ struct ListViews {
     step: usize,
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Of those, R9G9B9E5 views read in place: the serial of the host copy
+    /// each was made on ([`view_cast_serial`]).
+    cast_serials: std::collections::HashMap<
+        [u32; 3],
+        u64,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
 }
 
 impl ListViews {
@@ -8604,7 +9027,14 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews {
+                recording: 0,
+                heap,
+                step,
+                start,
+                made: Default::default(),
+                cast_serials: Default::default(),
+            })
         }
     }
 
