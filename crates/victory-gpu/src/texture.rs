@@ -2718,17 +2718,18 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
         return false;
     };
-    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
+    let Some((memory, _)) = crate::resource::texture_memory(resource) else {
         return false;
     };
-    let Some(layout) = crate::resource::texture_layout(&desc) else {
+    // The texture's own copy of its layout (per-frame review 2026-12-01):
+    // the same as `texture_layout` of the description just asked for.
+    let size = crate::resource::with_layout(resource, |layout| {
+        (from <= crate::resource::read_from(layout, first).max(copy.base))
+            .then(|| layout.bytes_from(from) as usize)
+    });
+    let Some(Some(size)) = size else {
         return false;
     };
-    let layout = &layout.planes[0].layout;
-    if from > crate::resource::read_from(layout, first).max(copy.base) {
-        return false;
-    }
-    let size = layout.bytes_from(from) as usize;
     with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
@@ -2740,10 +2741,11 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
 /// Where the levels from `first` on of a title texture are: address and
 /// bytes.
 pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
-    let (memory, desc) = crate::resource::texture_memory(resource)?;
-    let layout = crate::resource::texture_layout(&desc)?;
-    let layout = &layout.planes[0].layout;
-    Some((memory as u64, layout.bytes_from(crate::resource::read_from(layout, first))))
+    let (memory, _) = crate::resource::texture_memory(resource)?;
+    // The texture's own copy of its layout (per-frame review 2026-12-01).
+    crate::resource::with_layout(resource, |layout| {
+        (memory as u64, layout.bytes_from(crate::resource::read_from(layout, first)))
+    })
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {

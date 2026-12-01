@@ -1389,6 +1389,9 @@ struct Hosted {
     slot_returned: std::sync::atomic::AtomicU64,
     /// Whether lazy depth-UAV twin creation was already attempted.
     twin_tried: std::sync::atomic::AtomicBool,
+    /// [`texture_layout`] of its description, worked out at the first
+    /// question ([`Resource::layout`]).
+    layout: std::sync::OnceLock<Option<texture::Texture>>,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1430,9 +1433,15 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
 
 /// The level a host copy begins at for views that start at `first`: one the
 /// host can have as a texture's level 0 ([`read_from`]; block-compressed
-/// formats in whole blocks).
+/// formats in whole blocks). `layout` gives [`texture_layout`] of `desc`
+/// (the resource's own copy, [`Resource::layout`]), asked only past the
+/// checks of the description.
 #[cfg(windows)]
-fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
+fn base_level<'a>(
+    desc: &ResourceDesc,
+    first: u32,
+    layout: impl FnOnce() -> Option<&'a texture::Texture>,
+) -> u32 {
     const TEXTURE_2D: u32 = 3;
     if first == 0
         || !fills(desc)
@@ -1443,7 +1452,7 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     {
         return 0;
     }
-    let Some(t) = texture_layout(desc).filter(|t| t.planes.len() == 1) else {
+    let Some(t) = layout().filter(|t| t.planes.len() == 1) else {
         return 0;
     };
     let layout = &t.planes[0].layout;
@@ -1462,18 +1471,31 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
 /// The bytes of title memory a placed texture with the resource description
 /// `desc` is read from for a view that starts at level `first`; `None` as
 /// [`placed_bytes`]. Remembered: asked for every slot that is looked at.
+///
+/// Views from level 0 (most of them) were not remembered: each asked
+/// [`placed_bytes`], which works the layout out anew. They are now, as
+/// [`placed_bytes`] itself, a function of the description alone; and the
+/// table, which is only looked up and added to, hashes its keys of words
+/// with [`WordHash`] where std's SipHash was (per-frame review 2026-12-01).
 #[cfg(windows)]
 pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
-    if first == 0 || !held_only() {
+    if !held_only() {
         return placed_bytes(desc);
     }
-    type Known = std::collections::HashMap<([u32; 14], u32), Option<u64>>;
+    type Known = std::collections::HashMap<
+        ([u32; 14], u32),
+        Option<u64>,
+        std::hash::BuildHasherDefault<WordHash>,
+    >;
     thread_local! {
         static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::default();
     }
     KNOWN.with(|known| {
         *known.borrow_mut().entry((*desc, first)).or_insert_with(|| {
             let whole = placed_bytes(desc)?;
+            if first == 0 {
+                return Some(whole);
+            }
             // SAFETY: 56 bytes in the description's layout.
             let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
             let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
@@ -1516,7 +1538,7 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    if host.base == 0 || host.base <= base_level(&r.desc, first, || r.layout()) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -1973,7 +1995,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
             if first != u32::MAX {
-                base = base_level(&r.desc, first);
+                base = base_level(&r.desc, first, || r.layout());
             }
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
@@ -4004,6 +4026,22 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// `f` of texture `this`'s console layout (its first plane), as
+/// [`texture_layout`] gives it for the description [`texture_memory`]
+/// gives, from the resource's own copy of it ([`Resource::layout`]);
+/// `None` for null, a buffer, or a description without a layout.
+#[cfg(windows)]
+pub(crate) fn with_layout<R>(this: This, f: impl FnOnce(&texture::Layout) -> R) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    r.layout().map(|t| f(&t.planes[0].layout))
+}
+
 /// Whether resource `this` lies in memory the title mapped itself (made at
 /// an address): the only resource memory that can be unmapped while the
 /// resource lives. A committed resource's memory and a heap's are ours,
@@ -4067,6 +4105,18 @@ impl Resource {
         take_if_unmapped(address as usize, size, made)
     }
 
+    /// [`texture_layout`] of its description, worked out once: a resource's
+    /// description never changes, and the layout (two allocations and the
+    /// sums of every level) was worked out anew on paths asked for every
+    /// view a draw reads ([`base_level`] under the texture's lock,
+    /// `crate::texture::unchanged`, `crate::texture::title_span`; per-frame
+    /// review 2026-12-01). Kept while the resource lives: about a kilobyte
+    /// for a texture with a full chain of levels.
+    #[cfg(windows)]
+    fn layout(&self) -> Option<&texture::Texture> {
+        self.host.layout.get_or_init(|| texture_layout(&self.desc)).as_ref()
+    }
+
     fn data(&self) -> *mut u8 {
         match self.backing {
             Backing::Committed(ref memory) => memory.ptr.as_ptr(),
@@ -4124,6 +4174,7 @@ fn hand_out_resource(
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
+            layout: std::sync::OnceLock::new(),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -7074,5 +7125,240 @@ mod per_frame_review {
         assert_eq!(resource_release(third), 0);
         assert_eq!(crate::texture::written_at(at), None);
         assert!(!crate::texture::host_wrote(third as usize));
+    }
+
+    /// `base_level` before the review, as it was: the layout worked out
+    /// anew.
+    fn old_base_level(desc: &ResourceDesc, first: u32) -> u32 {
+        const TEXTURE_2D: u32 = 3;
+        if first == 0
+            || !fills(desc)
+            || desc.dimension != TEXTURE_2D
+            || desc.depth_or_array_size != 1
+            || desc.mip_levels <= 1
+            || desc.sample_count > 1
+        {
+            return 0;
+        }
+        let Some(t) = texture_layout(desc).filter(|t| t.planes.len() == 1) else {
+            return 0;
+        };
+        let layout = &t.planes[0].layout;
+        if layout.desc.swizzle.xor() {
+            return 0;
+        }
+        let block = u64::from(layout.desc.block.max(1));
+        let mut base = read_from(layout, first).min(u32::from(desc.mip_levels) - 1);
+        let whole = |side: u64| side != 0 && side.is_multiple_of(block);
+        while base > 0 && !(whole(desc.width >> base) && whole(u64::from(desc.height) >> base)) {
+            base -= 1;
+        }
+        base
+    }
+
+    /// `placed_bytes_from` before the review, as it was (with its own
+    /// table).
+    fn old_placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
+        if first == 0 || !held_only() {
+            return placed_bytes(desc);
+        }
+        type Known = std::collections::HashMap<([u32; 14], u32), Option<u64>>;
+        thread_local! {
+            static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::default();
+        }
+        KNOWN.with(|known| {
+            *known.borrow_mut().entry((*desc, first)).or_insert_with(|| {
+                let whole = placed_bytes(desc)?;
+                // SAFETY: 56 bytes in the description's layout.
+                let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+                let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
+                    return Some(whole);
+                };
+                let layout = &t.planes[0].layout;
+                Some(layout.bytes_from(read_from(layout, first)).min(whole))
+            })
+        })
+    }
+
+    /// `crate::texture::title_span` before the review, as it was.
+    fn old_title_span(resource: This, first: u32) -> Option<(u64, u64)> {
+        let (memory, desc) = crate::resource::texture_memory(resource)?;
+        let layout = crate::resource::texture_layout(&desc)?;
+        let layout = &layout.planes[0].layout;
+        Some((
+            memory as u64,
+            layout.bytes_from(crate::resource::read_from(layout, first)),
+        ))
+    }
+
+    /// A random resource description: textures of every dimension, shape
+    /// and kind of layout, some with formats or layouts the console's
+    /// library has no layout for, some buffers; sides up to `most`.
+    fn random_desc(rng: &mut Rng, most: u64) -> ResourceDesc {
+        let pick = |rng: &mut Rng, of: &[u32]| of[rng.below(of.len() as u64) as usize];
+        let side = |rng: &mut Rng| {
+            if rng.below(2) == 0 {
+                1 << rng.below(u64::from(most.ilog2()) + 1)
+            } else {
+                1 + rng.below(most)
+            }
+        };
+        let formats = [
+            2, 10, 24, 28, 41, 49, 61, 71, 74, 77, 80, 83, 95, 98, 99, 116, 118, 189, 191, 0, 300,
+        ];
+        ResourceDesc {
+            dimension: pick(rng, &[1, 2, 3, 3, 3, 3, 4]),
+            alignment: [0, 0, 0, 4096, 65536][rng.below(5) as usize],
+            width: side(rng),
+            height: side(rng) as u32,
+            depth_or_array_size: pick(rng, &[1, 1, 1, 2, 6, 8]) as u16,
+            mip_levels: rng.below(14) as u16,
+            format: pick(rng, &formats),
+            sample_count: pick(rng, &[1, 1, 1, 1, 2, 4]),
+            sample_quality: 0,
+            layout: pick(
+                rng,
+                &[0, 0, 0, 1, 0x101, 0x105, 0x106, 0x109, 0x119, 0x11b, 0x7],
+            ),
+            flags: pick(rng, &[0, 0, 0, 1, 2, 4, 6, 8]),
+        }
+    }
+
+    /// The first levels asked about: every one a view can start at, and
+    /// some no view can.
+    const FIRSTS: [u32; 26] = [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        31,
+        32,
+        1000,
+        u32::MAX - 1,
+        u32::MAX,
+    ];
+
+    /// A layout worked out once answers as one worked out anew: for 4,000
+    /// random descriptions, `base_level` from the kept layout equals the
+    /// old `base_level` at every first level (the layout asked for only
+    /// past the description's checks, as the old one worked it out), the
+    /// kept layout equals `texture_layout`'s, and `placed_bytes_from` from
+    /// its table (level 0 now included) equals the old one, asked twice.
+    #[test]
+    fn a_layout_worked_out_once_answers_as_one_worked_out_anew() {
+        let mut rng = Rng(0xC2B2_AE3D_27D4_EB4F);
+        let mut layouts = 0;
+        for i in 0..4000 {
+            let d = random_desc(&mut rng, 4096);
+            let kept = std::sync::OnceLock::new();
+            for first in FIRSTS {
+                let new = base_level(&d, first, || {
+                    kept.get_or_init(|| texture_layout(&d)).as_ref()
+                });
+                assert_eq!(new, old_base_level(&d, first), "{i}: {d:?} from {first}");
+            }
+            if let Some(kept) = kept.get() {
+                assert_eq!(*kept, texture_layout(&d), "{i}: {d:?}");
+                layouts += usize::from(kept.is_some());
+            }
+            // SAFETY: 56 bytes in the description's layout.
+            let mut words = unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() };
+            // The filler words as the title leaves them.
+            words[1] = rng.next() as u32;
+            words[13] = rng.next() as u32;
+            for first in FIRSTS {
+                let old = old_placed_bytes_from(&words, first);
+                assert_eq!(
+                    placed_bytes_from(&words, first),
+                    old,
+                    "{i}: {d:?} from {first}"
+                );
+                assert_eq!(
+                    placed_bytes_from(&words, first),
+                    old,
+                    "{i}: {d:?} from {first}, again"
+                );
+            }
+        }
+        assert!(
+            layouts > 100,
+            "{layouts} descriptions got as far as their layout"
+        );
+    }
+
+    /// A texture's own copy of its layout is its description's: through
+    /// `with_layout` (which `crate::texture::unchanged` and `title_span` ask)
+    /// every level's bytes and every first level read from are as
+    /// `texture_layout` gives them, and `title_span` answers as before, for
+    /// 300 random textures made at an address; buffers and null have none.
+    #[test]
+    fn a_textures_own_layout_is_its_descriptions() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        let null: This = std::ptr::null();
+        const BYTES: usize = 64 << 20;
+        // SAFETY: memory of our own that stays.
+        let at =
+            unsafe { VirtualAlloc(null.cast(), BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }
+                as u64;
+        assert_ne!(at, 0);
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut made = 0;
+        while made < 300 {
+            // Textures the title fills (no target, depth or unordered
+            // access): the others have records of their own at the address.
+            let d = ResourceDesc {
+                flags: 0,
+                ..random_desc(&mut rng, 512)
+            };
+            if d.dimension == BUFFER || footprint(&d).is_none_or(|f| f.size > BYTES as u64) {
+                continue;
+            }
+            let mut r = null;
+            if create_at_address(null, at, &d, 0, null.cast(), &RESOURCE_IIDS[0], &mut r) != S_OK {
+                continue;
+            }
+            made += 1;
+            let fresh = texture_layout(&d).map(|t| t.planes[0].layout.clone());
+            assert_eq!(with_layout(r, |l| l.clone()), fresh, "{d:?}");
+            assert_eq!(resource(r).layout(), texture_layout(&d).as_ref());
+            for level in FIRSTS {
+                assert_eq!(
+                    with_layout(r, |l| (l.bytes_from(level), read_from(l, level))),
+                    fresh
+                        .as_ref()
+                        .map(|l| (l.bytes_from(level), read_from(l, level))),
+                    "{d:?} level {level}"
+                );
+                assert_eq!(
+                    crate::texture::title_span(r, level),
+                    old_title_span(r, level)
+                );
+            }
+            assert_eq!(resource_release(r), 0);
+        }
+        let buffer = test_buffer(4096);
+        assert_eq!(with_layout(buffer, |_| ()), None);
+        assert_eq!(crate::texture::title_span(buffer, 0), None);
+        assert_eq!(with_layout(null, |_| ()), None);
+        assert_eq!(resource_release(buffer), 0);
     }
 }
