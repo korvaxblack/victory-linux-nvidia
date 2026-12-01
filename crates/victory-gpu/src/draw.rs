@@ -3107,7 +3107,8 @@ impl State {
     /// The lists name the title's own containers; a pipeline made from pieces
     /// is taken for its program (`Shader::is`).
     fn is_bake_draw(&self, p: &HostPipeline) -> bool {
-        if p.stages.iter().any(|s| bake_shader(&s.shader)) {
+        // (The pipeline keeps the answer of its first draw: `HostPipeline::bakes`.)
+        if *p.bakes.get_or_init(|| p.stages.iter().any(|s| bake_shader(&s.shader))) {
             return true;
         }
         self.depth == 0
