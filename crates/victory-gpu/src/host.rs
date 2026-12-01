@@ -1660,8 +1660,10 @@ pub(crate) struct HostList {
     /// back when the list is reset (every submission of it has run).
     /// With it, when its allocator was made ([`allocator_trim`]).
     prelude: Mutex<Option<(Prelude, u64)>>,
-    /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// The pipelines the list binds, for reports of slow submissions: their
+    /// names, shared with the pipelines (per-frame review 2026-12-01: a copy
+    /// of each made per list before), which order and print as the text.
+    pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<std::sync::Arc<str>>>>,
     /// What its indirect executions ran, for the report of a removed device.
     #[cfg(feature = "diagnostics")]
     indirects: indirects::Shared,
@@ -2319,7 +2321,7 @@ static LIST_NOTES: Mutex<
         u32,
         (
             std::sync::Weak<Mutex<Vec<Note>>>,
-            std::sync::Weak<Mutex<std::collections::BTreeSet<String>>>,
+            std::sync::Weak<Mutex<std::collections::BTreeSet<std::sync::Arc<str>>>>,
             std::sync::Weak<Mutex<indirects::Indirects>>,
         ),
     >,
@@ -2332,6 +2334,102 @@ fn list_number(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("victory host list ")?;
     let digits = rest.split(' ').next()?;
     (rest.len() == digits.len() || rest[digits.len()..].starts_with(" (")).then(|| digits.parse().ok()).flatten()
+}
+
+/// Notes `name` in a list's pipelines ([`HostList::used_pipeline`]), the
+/// first time: the pipeline's own name, shared (per-frame review 2026-12-01:
+/// a copy of the text before, some 2,000-3,000 a frame, one per pipeline a
+/// list binds). A shared name orders, compares and prints as its text.
+fn note_pipeline(pipelines: &mut std::collections::BTreeSet<std::sync::Arc<str>>, name: &std::sync::Arc<str>) {
+    if !pipelines.contains(&**name) {
+        pipelines.insert(name.clone());
+    }
+}
+
+/// The pipelines of lists, each once, in order: for the reports of slow
+/// submissions.
+fn pipelines_of<'a>(
+    lists: impl Iterator<Item = &'a Mutex<std::collections::BTreeSet<std::sync::Arc<str>>>>,
+) -> std::collections::BTreeSet<std::sync::Arc<str>> {
+    lists.flat_map(|p| p.lock().unwrap_or_else(|e| e.into_inner()).clone()).collect()
+}
+
+/// Tests of the per-frame review 2026-12-01's shared pipeline names.
+#[cfg(test)]
+mod pipeline_names_review {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    /// `HostList::used_pipeline` before the review, on its set.
+    fn old_used_pipeline(pipelines: &mut BTreeSet<String>, name: &str) {
+        if !pipelines.contains(name) {
+            pipelines.insert(name.to_owned());
+        }
+    }
+
+    /// The reports' union of the lists' pipelines before the review.
+    fn old_pipelines_of(lists: &[Mutex<BTreeSet<String>>]) -> BTreeSet<String> {
+        lists.iter().flat_map(|l| l.lock().unwrap_or_else(|e| e.into_inner()).clone()).collect()
+    }
+
+    /// Random binds of random names (as pipelines are named, and with
+    /// quotes, backslashes, control and wide characters, names that are
+    /// prefixes of others, the empty one) into a few lists, the same on
+    /// sets of copies and of shared names; after every bind each list's set
+    /// holds the same names in the same order, and every report's text is
+    /// the same: the device-removed report's (`{:?}` of one list's), the
+    /// slow submission's (`{:?}` of the union) and the card-wait line's
+    /// (its first 1,200 characters). Lists are emptied now and then, as a
+    /// reset does.
+    #[test]
+    fn the_reports_name_the_same_pipelines_in_the_same_words() {
+        let mut state = 0xA076_1D64_78BD_642F_u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let pieces = ["vertex ", "pixel ", "mesh ", "compute ", "-mask", "\"", "\\", "\n", "\u{0}", "é", "日本", " ", "a", ""];
+        let names: Vec<Arc<str>> = (0..200)
+            .map(|i| {
+                let mut name = match i % 3 {
+                    0 => format!("[vertex {:016x}, pixel {:016x}]", next(u64::MAX), next(u64::MAX)),
+                    1 => format!("[compute {:016x}]", next(u64::MAX)),
+                    _ => String::new(),
+                };
+                for _ in 0..next(4) {
+                    name.push_str(pieces[next(pieces.len() as u64) as usize]);
+                }
+                Arc::from(name)
+            })
+            .collect();
+        let lists = 6;
+        let old: Vec<Mutex<BTreeSet<String>>> = (0..lists).map(|_| Mutex::default()).collect();
+        let new: Vec<Mutex<BTreeSet<Arc<str>>>> = (0..lists).map(|_| Mutex::default()).collect();
+        for step in 0..5000 {
+            let list = next(lists as u64) as usize;
+            if next(200) == 0 {
+                old[list].lock().unwrap().clear();
+                new[list].lock().unwrap().clear();
+            } else {
+                let name = &names[next(names.len() as u64) as usize];
+                old_used_pipeline(&mut old[list].lock().unwrap(), name);
+                note_pipeline(&mut new[list].lock().unwrap(), name);
+            }
+            let (was, now) = (old[list].lock().unwrap(), new[list].lock().unwrap());
+            assert!(was.iter().map(String::as_str).eq(now.iter().map(|n| &**n)), "step {step}");
+            assert_eq!(format!(", its pipelines {was:?}"), format!(", its pipelines {now:?}"), "step {step}");
+            drop((was, now));
+            if step % 50 == 0 {
+                let (was, now) = (old_pipelines_of(&old), pipelines_of(new.iter()));
+                let (was, now) = (format!("{lists} lists, pipelines {was:?}"), format!("{lists} lists, pipelines {now:?}"));
+                assert_eq!(was, now, "step {step}");
+                assert_eq!(was.chars().take(1200).collect::<String>(), now.chars().take(1200).collect::<String>());
+            }
+        }
+    }
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -3826,15 +3924,18 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 }
 
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
-/// holds, for every piece of every range of the plan, the copy, the
+/// gives, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
 /// did not run). The pieces to fetch, under whichever range, in order: all
 /// of them flagged under any. Two ranges of a plan may hold parts of the same
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
-fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
-    let mut pieces: Vec<(usize, u32)> = flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+///
+/// Only the flagged ones are gathered (per-frame review 2026-12-01: a list
+/// of every piece compared was made first, at every landing).
+fn flagged_pieces(flags: impl IntoIterator<Item = (usize, u32, bool)>) -> Vec<(usize, u32)> {
+    let mut pieces: Vec<(usize, u32)> = flags.into_iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
     pieces.sort_unstable();
     pieces.dedup();
     pieces
@@ -3842,7 +3943,135 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable};
+    use super::{flagged_pieces, join_joined, join_ranges, joined, landable, touches};
+
+    /// A seeded xorshift.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+
+        /// Up to `most` ranges as flights declare them: near one another, over
+        /// one another, touching, empty (and a few backwards, which nothing
+        /// declares but the join leaves out all the same), some at the top of
+        /// the address space.
+        fn ranges(&mut self, most: u64) -> Vec<(usize, usize)> {
+            (0..self.below(most + 1))
+                .map(|_| {
+                    let base = [0usize, 0x2_6000_0000, 0x7ff0_0000_0000, usize::MAX - 0x4000][self.below(4) as usize];
+                    let from = base + self.below(0x4000) as usize;
+                    let len = match self.below(8) {
+                        0 => 0,
+                        1 => 1,
+                        2 => 0x1000,
+                        _ => self.below(0x800) as usize,
+                    };
+                    if self.below(50) == 0 { (from, from.saturating_sub(len)) } else { (from, from.saturating_add(len)) }
+                })
+                .collect()
+        }
+    }
+
+    /// A landing's `written` before the per-frame review of 2026-12-01: the
+    /// raw ranges of every flight still in the air, joined anew.
+    fn old_landing_written(flights: &[Vec<(usize, usize)>]) -> Vec<(usize, usize)> {
+        let mut written = Vec::new();
+        let mut ranges = Vec::new();
+        for flight in flights {
+            ranges.extend(flight.iter().copied());
+        }
+        join_ranges(&mut written, ranges);
+        written
+    }
+
+    /// Two joined lists put together in one pass are what `join_ranges`
+    /// makes of them, and of the raw ranges they were joined from.
+    #[test]
+    fn joined_lists_join_as_their_ranges_do() {
+        let mut rng = Rng(0x243F_6A88_85A3_08D3);
+        for round in 0..6000 {
+            let (a, b) = (rng.ranges(24), rng.ranges(24));
+            let (ja, jb) = (joined(a.iter().copied()), joined(b.iter().copied()));
+            let mut new = ja.clone();
+            join_joined(&mut new, &jb);
+            let mut old = ja.clone();
+            join_ranges(&mut old, jb.iter().copied());
+            assert_eq!(new, old, "round {round}");
+            assert_eq!(new, joined(a.iter().chain(&b).copied()), "round {round}");
+        }
+        // Edges: empty sides, the same list, touching ends, one inside another, the top.
+        let top = usize::MAX;
+        for (a, b) in [
+            (vec![], vec![]),
+            (vec![(1, 2)], vec![]),
+            (vec![], vec![(1, 2)]),
+            (vec![(1, 5), (9, 12)], vec![(1, 5), (9, 12)]),
+            (vec![(1, 5)], vec![(5, 9)]),
+            (vec![(5, 9)], vec![(1, 5)]),
+            (vec![(1, 5)], vec![(6, 9)]),
+            (vec![(0, 100)], vec![(10, 20), (30, 40)]),
+            (vec![(10, 20), (30, 40)], vec![(20, 30)]),
+            (vec![(top - 5, top)], vec![(top - 9, top - 5)]),
+        ] {
+            let mut new = a.clone();
+            join_joined(&mut new, &b);
+            let mut old = a.clone();
+            join_ranges(&mut old, b.iter().copied());
+            assert_eq!(new, old, "{a:?} {b:?}");
+        }
+    }
+
+    /// The line's `written` as flights are sent (one or several, as
+    /// `send_late` and `execute_own` add them), land from the front (as the
+    /// relay lands them, `written` worked out from those still in the air)
+    /// and are all settled: after every step it holds what it held before
+    /// the review, and answers every `touches` the same.
+    #[test]
+    fn the_lines_written_is_what_it_was() {
+        for seed in 1..=24u64 {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            // Each flight's raw ranges, and its joined ones (`Flight::written`).
+            let mut flights: std::collections::VecDeque<(Vec<(usize, usize)>, Vec<(usize, usize)>)> = Default::default();
+            let (mut old, mut new): (Vec<(usize, usize)>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
+            for step in 0..600 {
+                match rng.below(10) {
+                    0..=5 => {
+                        let most = if rng.below(4) == 0 { 300 } else { 40 };
+                        let raw = rng.ranges(most);
+                        join_ranges(&mut old, raw.iter().copied());
+                        let flight = joined(raw.iter().copied());
+                        join_joined(&mut new, &flight);
+                        flights.push_back((raw, flight));
+                    }
+                    6..=8 => {
+                        let n = rng.below(flights.len() as u64 + 1) as usize;
+                        flights.drain(..n);
+                        let raw: Vec<Vec<(usize, usize)>> = flights.iter().map(|f| f.0.clone()).collect();
+                        old = old_landing_written(&raw);
+                        new.clear();
+                        for (_, flight) in &flights {
+                            join_joined(&mut new, flight);
+                        }
+                    }
+                    _ => {
+                        flights.clear();
+                        old.clear();
+                        new.clear();
+                    }
+                }
+                assert_eq!(new, old, "seed {seed}, step {step}");
+                for _ in 0..8 {
+                    let at = rng.ranges(1).first().copied().unwrap_or((0, 0));
+                    assert_eq!(touches(&new, at.0, at.1), touches(&old, at.0, at.1));
+                }
+            }
+        }
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -3872,12 +4101,59 @@ mod relay_tests {
         // Copy a: piece 3 under two ranges, flagged under the first only;
         // piece 4 not flagged; copy b: piece 3 not flagged, piece 9 flagged.
         let flags = [(a, 3, true), (a, 4, false), (a, 3, false), (b, 3, false), (b, 9, true)];
-        let fetch = flagged_pieces(&flags);
+        let fetch = flagged_pieces(flags);
         assert!(fetch.contains(&(a, 3)));
         assert!(!fetch.contains(&(a, 4)));
         assert!(!fetch.contains(&(b, 3)));
         assert!(fetch.contains(&(b, 9)));
         assert_eq!(fetch.len(), 2);
+    }
+
+    /// `flagged_pieces` before the per-frame review of 2026-12-01, as
+    /// `Host::relay_card_back` gave it every piece compared, gathered first.
+    fn old_flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
+        let mut pieces: Vec<(usize, u32)> = flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+        pieces.sort_unstable();
+        pieces.dedup();
+        pieces
+    }
+
+    /// Random plans as `relay_card_back` walks them (ranges of a few
+    /// copies, of up to 40 pieces from a random first one, some ranges
+    /// over the same pieces, flagged at random, none, or all): the pieces
+    /// to fetch are the same, in the same order, whether every piece is
+    /// gathered first (the old way) or only the flagged ones; and the
+    /// flags are worked out for the same pieces in the same order.
+    #[test]
+    fn only_the_flagged_pieces_gathered_are_the_same_pieces() {
+        let mut state = 0xC2B2_AE3D_27D4_EB4F_u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        assert_eq!(flagged_pieces([]), old_flagged_pieces(&[]));
+        assert_eq!(flagged_pieces([(1, 2, false)]), old_flagged_pieces(&[(1, 2, false)]));
+        for round in 0..3000 {
+            let copies = [0x2_0000_1000usize, 0x2_0000_2000, 0x2_0000_3000, 0x7_ffff_f000];
+            // (copy, first piece, pieces, how flagged: 0 none, 1 all, else at random).
+            let ranges: Vec<(usize, u32, u32, u64)> = (0..next(12))
+                .map(|_| (copies[next(4) as usize], next(64) as u32, next(41) as u32, next(4)))
+                .collect();
+            let flags: Vec<(usize, u32, bool)> = ranges
+                .iter()
+                .flat_map(|&(copy, first, pieces, how)| (0..pieces).map(move |p| (copy, first + p, how)))
+                .map(|(copy, piece, how)| (copy, piece, how == 1 || (how > 1 && next(3) == 0)))
+                .collect();
+            let mut asked = Vec::new();
+            let fetched = flagged_pieces(flags.iter().map(|&f| {
+                asked.push((f.0, f.1));
+                f
+            }));
+            assert_eq!(fetched, old_flagged_pieces(&flags), "round {round}");
+            assert!(asked.iter().copied().eq(flags.iter().map(|f| (f.0, f.1))), "round {round}");
+        }
     }
 }
 
@@ -3939,7 +4215,10 @@ struct Flight {
     back: Vec<Declared>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
-    texture_back_ranges: Vec<(usize, usize)>,
+    /// The title memory its shaders and its texture read-backs may write
+    /// (`back`'s ranges and the submission's texture read-back ranges), in
+    /// order and joined ([`flight_writes`]): its part of [`Line::written`].
+    written: Vec<(usize, usize)>,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -3977,7 +4256,7 @@ struct Line {
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
-    landing: Vec<card_steps::Writer>,
+    landing: card_steps::Writers,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -3993,7 +4272,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     poke: false,
     landed: Vec::new(),
     in_hand: Vec::new(),
-    landing: Vec::new(),
+    landing: card_steps::Writers::new(),
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -4047,6 +4326,55 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
         }
     }
     *ranges = out;
+}
+
+/// `ranges` with `more`, both in order and joined (as [`join_ranges`] leaves
+/// them): in order and joined, in one pass over the two. What
+/// [`join_ranges`] gives for the two, or for whatever ranges the two were
+/// joined from: a joined list is the runs of addresses its ranges cover,
+/// and the runs of a union are the same whichever ranges it is told in.
+fn join_joined(ranges: &mut Vec<(usize, usize)>, more: &[(usize, usize)]) {
+    if more.is_empty() {
+        return;
+    }
+    if ranges.is_empty() {
+        ranges.extend_from_slice(more);
+        return;
+    }
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len() + more.len());
+    let (mut a, mut b) = (ranges.iter().copied().peekable(), more.iter().copied().peekable());
+    loop {
+        let next = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) if x <= y => a.next(),
+            (Some(_), Some(_)) => b.next(),
+            _ => a.next().or_else(|| b.next()),
+        };
+        let Some((from, to)) = next else {
+            break;
+        };
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    *ranges = out;
+}
+
+/// What a submission sent ahead writes in title memory, for its flight
+/// ([`Flight::written`]): the ranges its shaders declared and its texture
+/// read-backs' ranges, in order and joined, worked out outside [`LINE`]'s
+/// lock (per-frame review 2026-12-01: every landing joined the ranges of
+/// every flight in the air anew under the lock, and every send joined
+/// all that was in the air again with the new flight's).
+fn flight_writes(back: &[Declared], texture_back_ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    joined(back.iter().flat_map(|(_, ranges)| ranges.iter().copied()).chain(texture_back_ranges.iter().copied()))
+}
+
+/// `ranges` in order and joined ([`join_ranges`] into an empty list).
+fn joined(ranges: impl IntoIterator<Item = (usize, usize)>) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    join_ranges(&mut out, ranges);
+    out
 }
 
 /// Whether anything is in the air.
@@ -4438,20 +4766,151 @@ pub(crate) fn frame_drew(total: u64) {
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
-pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
+///
+/// `known` is what the first of `ahead` write, as an earlier call left it
+/// (empty at first): only the lists after those are looked at, and added
+/// to it. `ahead` comes in the same order at every call, and only grows at
+/// its end (`crate::queue`'s joined parts).
+pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList], known: &mut JoinedWrites) -> bool {
     if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
         return false;
     }
-    let ahead: Vec<&HostList> = ahead.collect();
-    let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
-    for list in &ahead {
+    let more: Vec<&HostList> = ahead.skip(known.lists).collect();
+    if !more.is_empty() {
+        known.add(more.len(), part_writes(&more));
+    }
+    blocked_by(&known.ranges, next, false).is_none()
+}
+
+/// What the parts of submissions joined so far write in title memory
+/// ([`joinable`]), kept with them (per-frame review 2026-12-01: each part
+/// joined looked anew at every list of the parts before it, its shaders'
+/// declared writes, its bottom-of-pipe writes and its read-backs, and
+/// joined them all). A list's steps do not change while it waits in the
+/// line (it is closed, and taken from the title's), so what it writes is
+/// what it wrote when it was first looked at.
+#[derive(Default)]
+pub(crate) struct JoinedWrites {
+    /// In order and joined.
+    ranges: Vec<(usize, usize)>,
+    /// How many lists, from the front of the joined parts' order, `ranges`
+    /// is of.
+    lists: usize,
+}
+
+impl JoinedWrites {
+    /// The next `lists` lists write `raw`: joined, and put with the rest.
+    fn add(&mut self, lists: usize, raw: impl IntoIterator<Item = (usize, usize)>) {
+        self.lists += lists;
+        join_joined(&mut self.ranges, &joined(raw));
+    }
+}
+
+/// What `lists` write in title memory, as [`joinable`] looks at it: their
+/// shaders' declared writes, their bottom-of-pipe writes and their
+/// read-backs (not joined).
+fn part_writes(lists: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut written: Vec<(usize, usize)> = declared_writes(lists).into_iter().flat_map(|(_, ranges)| ranges).collect();
+    for list in lists {
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
     }
-    let mut joined = Vec::new();
-    join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    written
+}
+
+/// Tests of the per-frame review 2026-12-01's [`JoinedWrites`].
+#[cfg(test)]
+mod joins_review {
+    use super::*;
+
+    /// `joinable`'s ranges before the review: everything the lists ahead
+    /// write (here each list's ranges as `part_writes` gives them), joined
+    /// anew at every call.
+    fn old_ahead_written(ahead: &[Vec<(usize, usize)>]) -> Vec<(usize, usize)> {
+        let written: Vec<(usize, usize)> = ahead.iter().flatten().copied().collect();
+        let mut joined = Vec::new();
+        join_ranges(&mut joined, written);
+        joined
+    }
+
+    /// `joinable`'s ranges now: the lists after those `known` holds added to
+    /// it, as `joinable` adds them.
+    fn new_ahead_written(ahead: &[Vec<(usize, usize)>], known: &mut JoinedWrites) -> Vec<(usize, usize)> {
+        let more = &ahead[known.lists..];
+        if !more.is_empty() {
+            known.add(more.len(), more.iter().flatten().copied());
+        }
+        known.ranges.clone()
+    }
+
+    /// The line's joining as `crate::queue`'s `take_along` does it: a
+    /// submission alone (nothing kept, worked out at each look) or with
+    /// parts joined (kept); signals and waits taken along before any part
+    /// (kept, empty); a part asked about, joined or not (then the joining
+    /// ends and the next submission begins); parts of several lists, a list
+    /// named twice, lists writing nothing, the same ranges in several
+    /// lists. At every look the ranges are those of before.
+    #[test]
+    fn joined_parts_write_what_all_their_lists_write() {
+        let mut state = 0xD6E8_FEB8_6659_FD93_u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        // A list's ranges: up to five, near, over and touching one another's,
+        // empty ones, some at the top of the address space.
+        fn list(next: &mut dyn FnMut(u64) -> u64) -> Vec<(usize, usize)> {
+            (0..next(6))
+                .map(|_| {
+                    let from = [0x1000usize, 0x2_6000_0000, usize::MAX - 0x10_0000][next(3) as usize] + next(0x8000) as usize * 8;
+                    (from, from.saturating_add(next(0x1000) as usize))
+                })
+                .collect()
+        }
+        let mut looks = 0;
+        for _ in 0..800 {
+            // The submission's lists, in order (a list named twice is there twice).
+            let mut ahead: Vec<Vec<(usize, usize)>> = (0..1 + next(3)).map(|_| list(&mut next)).collect();
+            if next(4) == 0 {
+                let again = ahead[0].clone();
+                ahead.push(again);
+            }
+            // None while it is a submission alone.
+            let mut kept: Option<JoinedWrites> = None;
+            loop {
+                match next(5) {
+                    0 => {
+                        // A signal or a met wait taken along: it is joined from then on.
+                        kept.get_or_insert_with(JoinedWrites::default);
+                    }
+                    _ => {
+                        let mut alone = JoinedWrites::default();
+                        let known = kept.as_mut().unwrap_or(&mut alone);
+                        let was = old_ahead_written(&ahead);
+                        assert_eq!(new_ahead_written(&ahead, known), was);
+                        assert_eq!(known.lists, ahead.len());
+                        looks += 1;
+                        if next(6) == 0 {
+                            // Not joinable: the next submission begins.
+                            break;
+                        }
+                        let part: Vec<Vec<(usize, usize)>> = (0..1 + next(4)).map(|_| list(&mut next)).collect();
+                        ahead.extend(part);
+                        if kept.is_none() {
+                            kept = Some(alone);
+                        }
+                    }
+                }
+                if ahead.len() > 48 {
+                    break;
+                }
+            }
+        }
+        assert!(looks > 2000, "{looks}");
+    }
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
@@ -5527,7 +5986,7 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
-            let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
+            let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<std::sync::Arc<str>>>>::default();
             #[cfg(feature = "diagnostics")]
             let indirects = indirects::Shared::default();
             #[cfg(feature = "diagnostics")]
@@ -6097,7 +6556,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
-                let flags: Vec<(usize, u32, bool)> = plan
+                let flags = plan
                     .ranges
                     .iter()
                     .filter(|r| !r.picked)
@@ -6107,9 +6566,8 @@ impl Host {
                             let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
                             (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
                         })
-                    })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                    });
+                let fetched = flagged_pieces(flags);
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
@@ -6442,18 +6900,16 @@ impl Host {
             kept.extend(landed);
             in_hand.clear();
             landing.clear();
-            // What is still in the air, from the flights that are.
+            // What is still in the air, from the flights that are (each
+            // joined when it was sent).
             written.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
-                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
+                    join_joined(written, &flight.written);
                 }
             }
-            join_ranges(written, ranges);
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -6664,16 +7120,11 @@ impl Host {
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let flight_written = flight_writes(&sent.back, &sent.texture_back_ranges);
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
-            );
+            join_joined(written, &flight_written);
             *flying += order.len();
             *target = *submitted;
             items.push(Late::Run(Flight {
@@ -6684,7 +7135,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
-                texture_back_ranges: sent.texture_back_ranges,
+                written: flight_written,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -6720,16 +7171,11 @@ impl Host {
             return 0;
         };
         let number = sent.number;
+        let flight_written = flight_writes(&sent.back, &sent.texture_back_ranges);
         {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
-            );
+            join_joined(written, &flight_written);
             *flying += 1;
             *target = *submitted;
             items.push(Late::Run(Flight {
@@ -6740,7 +7186,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
-                texture_back_ranges: sent.texture_back_ranges,
+                written: flight_written,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -7374,19 +7820,13 @@ impl Host {
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
-            let pipelines: std::collections::BTreeSet<String> = runs
-                .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
-                .collect();
+            let pipelines = pipelines_of(runs.iter().map(|l| &*l.pipelines));
             let text = format!("{} lists, pipelines {pipelines:?}", runs.len());
             text.chars().take(1200).collect()
         });
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
-            let pipelines: std::collections::BTreeSet<String> = runs
-                .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
-                .collect();
+            let pipelines = pipelines_of(runs.iter().map(|l| &*l.pipelines));
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "slow host submission");
         }
         // SAFETY: a plain query.
@@ -7557,7 +7997,7 @@ impl Host {
                     });
                     #[cfg(not(feature = "diagnostics"))]
                     #[allow(clippy::type_complexity)]
-                    let by_name: Option<(Option<()>, Option<std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>>)> = None;
+                    let by_name: Option<(Option<()>, Option<std::sync::Arc<Mutex<std::collections::BTreeSet<std::sync::Arc<str>>>>>)> = None;
                     #[cfg(feature = "diagnostics")]
                     let noted = run.map(|r| r.notes.clone()).or_else(|| by_name.as_ref().and_then(|b| b.0.clone()));
                     let bound = run.map(|r| r.pipelines.clone()).or_else(|| by_name.as_ref().and_then(|b| b.1.clone()));
@@ -8678,17 +9118,14 @@ impl HostList {
     }
 
     /// Notes a pipeline the list binds.
-    pub(crate) fn used_pipeline(&self, name: &str) {
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
-        }
+    pub(crate) fn used_pipeline(&self, name: &std::sync::Arc<str>) {
+        note_pipeline(&mut self.pipelines.lock().unwrap_or_else(|e| e.into_inner()), name);
     }
 
     /// The list binds a pipeline: it and its root signature are kept until
     /// the list is reset, and its name noted, the first time only (a kept
     /// pipeline's address names no other).
-    pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
+    pub(crate) fn bind_pipeline(&self, name: &std::sync::Arc<str>, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
         {
             let mut deferred = self.deferred();
             if !deferred.bound.insert(pso.as_raw() as usize) {

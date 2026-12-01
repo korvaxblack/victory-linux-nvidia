@@ -3107,7 +3107,8 @@ impl State {
     /// The lists name the title's own containers; a pipeline made from pieces
     /// is taken for its program (`Shader::is`).
     fn is_bake_draw(&self, p: &HostPipeline) -> bool {
-        if p.stages.iter().any(|s| bake_shader(&s.shader)) {
+        // (The pipeline keeps the answer of its first draw: `HostPipeline::bakes`.)
+        if *p.bakes.get_or_init(|| p.stages.iter().any(|s| bake_shader(&s.shader))) {
             return true;
         }
         self.depth == 0
@@ -4352,7 +4353,7 @@ impl State {
         let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
         if size.is_some() {
             if !crate::pipeline::is_builder(self.pipeline as This) {
-                once!(pipeline = p.name, "a dispatch counted in threads that is not the structure builder's");
+                once!(pipeline = &*p.name, "a dispatch counted in threads that is not the structure builder's");
             }
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
@@ -4672,7 +4673,7 @@ impl State {
                 crate::ambient::note_miss(if bound { MissNote::Bound } else { MissNote::NotReady });
                 // Once per program: what its tables hold, so one run names
                 // the place of the rays' image and of the depth.
-                static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                static SEEN: std::sync::Mutex<Vec<std::sync::Arc<str>>> = std::sync::Mutex::new(Vec::new());
                 let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
                 if seen.len() < 16 && !seen.contains(&p.name) {
                     seen.push(p.name.clone());
