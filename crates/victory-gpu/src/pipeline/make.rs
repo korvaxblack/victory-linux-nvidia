@@ -624,6 +624,31 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// What a wait for a pipeline of frame `frame` may take of the frame's
+/// budget `budget`, `spent` being the frame the budget belongs to and what was
+/// waited of it (taken now with `shared`). A recording thread samples its
+/// frame before it takes the budget's lock: one that comes with an older
+/// frame than the budget's waits for nothing. It reset the budget to its
+/// own frame, and the newer frame then spent it again (mandy 233602088).
+fn reserve_frame_wait(
+    spent: &mut (u64, Duration),
+    frame: u64,
+    budget: Duration,
+    shared: bool,
+) -> Duration {
+    if frame < spent.0 {
+        return Duration::ZERO;
+    }
+    if frame > spent.0 {
+        *spent = (frame, Duration::ZERO);
+    }
+    let left = budget.saturating_sub(spent.1);
+    if shared {
+        spent.1 += left;
+    }
+    left
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
@@ -633,22 +658,18 @@ fn wait(p: &Pending, frame: u64) {
     }
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
+    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((0, Duration::ZERO)) }; 2];
     let spent_of = &SPENT[usize::from(screen)];
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = budget.saturating_sub(spent.1);
-        if shared {
-            spent.1 += left;
-        }
-        left
+        reserve_frame_wait(&mut spent, frame, budget, shared)
     };
     if left.is_zero() {
         return;
+    }
+    if awaited_first() {
+        promote(p);
     }
     let started = Instant::now();
     let (lock, done) = &DONE;
@@ -688,10 +709,38 @@ fn wait(p: &Pending, frame: u64) {
     );
 }
 
+/// Whether a pipeline a frame waits for goes before the others asked for
+/// ([`AWAITED`]; `VICTORY_PIPELINE_AWAITED=0`: in the order asked, as
+/// before). A draw's pipeline went to the back of the queue, and its frame
+/// waited its budget for it with all those asked before still ahead: on a
+/// first visit to the world about 1,700 were queued at once (562 of them
+/// took over a second each), and every frame waited its whole budget for a
+/// pipeline a thousand others stood before, then dropped its draws anyway:
+/// 0.35 fps for three and a half minutes (mandy ffd3681b2, RTX 3080, 8
+/// workers). Frames on a cold cache still wait up to their budget; the waits
+/// now end with the pipeline made, so a frame spends it on pipelines it then
+/// draws.
+fn awaited_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_AWAITED").is_none_or(|v| v != "0"))
+}
+
+/// Moves `p`, asked for and not taken by a worker yet, to the front of its
+/// list as a frame begins to wait for it ([`Queue::promote`]). A frame
+/// waiting again for one moved already or being made takes no lock.
+fn promote(p: &Pending) {
+    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).promote(p);
+    }
+}
+
 const NOT_QUEUED: u8 = 0;
 const EARLY: u8 = 1;
 const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+/// Requested, and a frame waits for it: at the front of its list, after
+/// those awaited before it ([`Queue::promote`]).
+const AWAITED: u8 = 3;
+const MAKING: u8 = 4;
 
 /// How many workers may make pipelines at once that are known to take long
 /// and that no draw has asked for: a quarter of them. On a fresh cache (a
@@ -757,6 +806,35 @@ impl Queue {
             self.early.push_back(p.clone());
         }
         Some(prev == NOT_QUEUED)
+    }
+
+    /// Moves `p` from its place among those asked for to the front, after
+    /// those awaited before it; whether it moved (not if a worker has it, it
+    /// is not asked for, or it was moved already). Behind the earlier ones,
+    /// not before them: taken in turn, none waits for ever. A make a worker
+    /// has begun goes on: the next free worker takes this one.
+    fn promote(&mut self, p: &Pending) -> bool {
+        if p.queue_state.load(Ordering::Relaxed) != REQUESTED {
+            return false;
+        }
+        let list = if p.screen && screens_first() {
+            &mut self.screen
+        } else {
+            &mut self.requested
+        };
+        let Some(at) = list.iter().position(|q| std::ptr::eq(Arc::as_ptr(q), p)) else {
+            return false;
+        };
+        let Some(q) = list.remove(at) else {
+            return false;
+        };
+        q.queue_state.store(AWAITED, Ordering::Relaxed);
+        let front = list
+            .iter()
+            .position(|q| q.queue_state.load(Ordering::Relaxed) != AWAITED)
+            .unwrap_or(list.len());
+        list.insert(front, q);
+        true
     }
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
@@ -1297,6 +1375,88 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    fn in_order(queue: &mut Queue, screens_only: bool, expected: &[&Arc<Pending>]) {
+        let made: Vec<_> = std::iter::from_fn(|| queue.pop(screens_only, 1)).collect();
+        assert_eq!(made.len(), expected.len());
+        for (i, (got, want)) in made.iter().zip(expected).enumerate() {
+            assert!(Arc::ptr_eq(got, want), "pipeline {i} out of order");
+        }
+    }
+
+    /// A pipeline a frame waits for is made next, before those asked for
+    /// earlier; those awaited keep their order among themselves (mandy
+    /// ffd3681b2's tests).
+    #[test]
+    fn an_awaited_pipeline_is_made_before_those_asked_earlier() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (a, b, c, d, e) = (new(), new(), new(), new(), new());
+        let mut queue = Queue::new();
+        for p in [&a, &b, &c, &d] {
+            assert_eq!(queue.push_as(p, REQUESTED, false), Some(true));
+        }
+        // c, then a, are waited for: they go first, c before a, once each.
+        assert!(queue.promote(&c));
+        assert!(queue.promote(&a));
+        assert!(!queue.promote(&a));
+        // One a draw has not asked for, or that a worker has, stays where it is.
+        assert!(!queue.promote(&e));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &c));
+        assert!(!queue.promote(&c));
+        in_order(&mut queue, false, &[&a, &b, &d]);
+    }
+
+    #[test]
+    fn an_awaited_early_pipeline_is_claimed_once() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (early, asked) = (new(), new());
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&early, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&asked, REQUESTED, false), Some(true));
+        assert_eq!(queue.push_as(&early, REQUESTED, false), Some(false));
+        assert!(queue.promote(&early));
+        // Already past asked for: a draw asking again changes nothing.
+        assert_eq!(queue.push_as(&early, REQUESTED, false), None);
+        // (The early list's stale entry is passed over.)
+        in_order(&mut queue, false, &[&early, &asked]);
+    }
+
+    #[test]
+    fn an_awaited_pass_over_the_screen_goes_first_among_them() {
+        let pass = || {
+            let mut p = Pending::new(Vec::new(), None);
+            p.screen = true;
+            Arc::new(p)
+        };
+        let (first, second) = (pass(), pass());
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&first, REQUESTED), Some(true));
+        assert_eq!(queue.push(&second, REQUESTED), Some(true));
+        assert!(queue.promote(&second));
+        in_order(&mut queue, true, &[&second, &first]);
+    }
+
+    /// A thread that comes with an older frame than the budget's waits for
+    /// nothing, and leaves the newer frame's budget as it was (mandy
+    /// 233602088's test).
+    #[test]
+    fn older_frames_cannot_reopen_a_pipeline_wait_budget() {
+        let budget = Duration::from_millis(500);
+        for shared in [true, false] {
+            let mut spent = (0, Duration::ZERO);
+            let reserve = |spent: &mut _, frame| reserve_frame_wait(spent, frame, budget, shared);
+            assert_eq!(reserve(&mut spent, 0), budget);
+            assert_eq!(reserve(&mut spent, 42), budget);
+            if !shared {
+                // Without a reservation, the wait is charged when it finishes.
+                spent.1 += budget;
+            }
+            let delayed = reserve(&mut spent, 41);
+            let same_frame = reserve(&mut spent, 42);
+            assert_eq!((delayed, same_frame), (Duration::ZERO, Duration::ZERO));
+            assert_eq!(reserve(&mut spent, 43), budget);
+        }
     }
 
     #[test]
