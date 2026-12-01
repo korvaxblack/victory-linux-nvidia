@@ -759,6 +759,23 @@ fn store_waiting(library: &Library) {
     }
 }
 
+/// Held by a save and by [`compact`]: one at a time in this process. A save
+/// while busy that finds another under way leaves it to that one; the save
+/// at the end waits for it (Vice-Tay e9b0d0e0).
+static SNAPSHOT_SAVE: Mutex<()> = Mutex::new(());
+
+/// A save that wrote `captured` of the pipelines `added` counts: they are
+/// taken off once its library took the file's place (`published`); a
+/// rename that failed leaves them counted, with those stored since, for
+/// the next save. (Zeroed before the rename, a save that failed to replace
+/// the file left the pipelines it wrote counted as saved, and the next
+/// saves wrote nothing of them: Vice-Tay e9b0d0e0.)
+fn acknowledge_snapshot(added: &AtomicU64, captured: u64, published: bool) {
+    if published {
+        added.fetch_sub(captured, Ordering::Relaxed);
+    }
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
 ///
@@ -770,6 +787,15 @@ fn store_waiting(library: &Library) {
 /// faults. The save at exit (`now`) is unchanged, so nothing made is lost
 /// unless the process ends without one.
 pub(crate) fn save(now: bool) {
+    let _publication = if now {
+        SNAPSHOT_SAVE.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        match SNAPSHOT_SAVE.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        }
+    };
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
@@ -796,7 +822,8 @@ pub(crate) fn save(now: bool) {
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
     // of the library again: run 60's second save).
-    let bytes = {
+    // (And the pipelines counted as added that it holds.)
+    let (bytes, captured) = {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
@@ -807,19 +834,18 @@ pub(crate) fn save(now: bool) {
             return;
         }
         if added == 0 {
-            0
+            (0, 0)
         } else {
             // SAFETY: a plain query.
             let size = unsafe { library.library.GetSerializedSize() };
             let _call = call("serialise", "the whole library");
             if let Err(e) = serialise(&library.library, &tmp, size) {
+                USED_CHANGED.store(true, Ordering::Relaxed);
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
                 return;
             }
-            library.added.store(0, Ordering::Relaxed);
-            SAVED.store(size as u64, Ordering::Relaxed);
-            size
+            (size, added)
         }
     };
     // Through `used`: a process that asked for none yet (`victory shaders`)
@@ -827,7 +853,11 @@ pub(crate) fn save(now: bool) {
     let used: Vec<String> = used().iter().flatten().cloned().collect();
     store_waiting(library);
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    if bytes > 0 {
+        acknowledge_snapshot(&library.added, captured, library_written.is_ok());
+    }
     if bytes > 0 && library_written.is_ok() {
+        SAVED.store(bytes as u64, Ordering::Relaxed);
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
@@ -854,7 +884,11 @@ pub(crate) fn save(now: bool) {
             started_early = EARLY.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+        Err(e) => {
+            // The early list is written again at the next save.
+            USED_CHANGED.store(true, Ordering::Relaxed);
+            tracing::warn!(error = %e, "host pipeline library not saved");
+        }
     }
 }
 
@@ -937,6 +971,7 @@ fn rebuild(
 /// the library are compiled then, which the driver's own cache on disk
 /// makes quick where it holds them (`victory warm` fills it).
 fn compact() {
+    let _publication = SNAPSHOT_SAVE.lock().unwrap_or_else(|e| e.into_inner());
     let (Some(dir), Some(library), Some(host)) = (DIR.get(), library(), crate::host::host()) else {
         return;
     };
@@ -1196,6 +1231,20 @@ mod tests {
         serialise(&fresh, &tmp, size).unwrap();
         let reopened = open(&device, Blob::Held(std::fs::read(&tmp).unwrap())).expect("a library");
         assert!(!matches!(reopened._blob, Blob::None), "the rebuilt library was refused");
+    }
+
+    /// A save takes off the pipelines it wrote once its library took the
+    /// file's place; a failed one leaves them counted, and those stored
+    /// meanwhile stay counted either way (Vice-Tay e9b0d0e0).
+    #[test]
+    fn snapshot_receipt_keeps_new_stores_and_failed_publications_dirty() {
+        let added = AtomicU64::new(2);
+        let captured = added.load(Ordering::Relaxed);
+        added.fetch_add(3, Ordering::Relaxed);
+        acknowledge_snapshot(&added, captured, false);
+        assert_eq!(added.load(Ordering::Relaxed), 5);
+        acknowledge_snapshot(&added, captured, true);
+        assert_eq!(added.load(Ordering::Relaxed), 3);
     }
 
     #[test]
