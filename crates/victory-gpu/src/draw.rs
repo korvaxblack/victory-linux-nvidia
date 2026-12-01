@@ -411,6 +411,16 @@ pub(crate) fn bake_pipeline(pipeline: This) -> bool {
     early_budgets().1 > 0 && crate::pipeline::shaders_any(pipeline, bake_shader)
 }
 
+/// Whether `frame` is new to `seen` (the frame the call before saw), noting
+/// it: [`State::early_textures`] asks at every draw on every recording
+/// thread, and a swap each time took the line from the other threads
+/// (per-frame review 2026-12-01). Read first, and swapped only when it
+/// differs: where the read finds `frame`, the swap would have written the
+/// same value and given back `frame`.
+fn first_of_frame(seen: &AtomicU64, frame: u64) -> bool {
+    seen.load(Ordering::Relaxed) != frame && seen.swap(frame, Ordering::Relaxed) != frame
+}
+
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -3337,7 +3347,7 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        let first = first_of_frame(&FRAME, frame);
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
@@ -7833,6 +7843,51 @@ mod allocation_tests {
             );
             assert_eq!(old.len(), new.len());
             assert!(old.iter().zip(&new).all(|(a, b)| Weak::ptr_eq(a, b)));
+        }
+    }
+}
+
+/// [`first_of_frame`] against the swap it replaced (per-frame review
+/// 2026-12-01).
+#[cfg(test)]
+mod first_of_frame_tests {
+    use super::*;
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// `early_textures`'s test of a new frame before the review.
+    fn old_first_of_frame(seen: &AtomicU64, frame: u64) -> bool {
+        seen.swap(frame, Ordering::Relaxed) != frame
+    }
+
+    /// Seeded frames, mostly the same again, at times the next, an older
+    /// one (a thread behind) or the very first: the same answers and the
+    /// same frame noted as before, every step.
+    #[test]
+    fn first_of_frame_as_before() {
+        let mut seed = 0xF2A3_E000_0000_0001;
+        let (old, new) = (AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX));
+        let mut frame = 0u64;
+        for _ in 0..20_000 {
+            let r = xorshift(&mut seed);
+            let asked = match r % 16 {
+                0..=9 => frame,
+                10..=12 => {
+                    frame += 1;
+                    frame
+                }
+                13 | 14 => frame.saturating_sub(1 + (r >> 8) % 3),
+                _ => [0, u64::MAX][((r >> 8) % 2) as usize],
+            };
+            assert_eq!(old_first_of_frame(&old, asked), first_of_frame(&new, asked));
+            assert_eq!(old.load(Ordering::Relaxed), new.load(Ordering::Relaxed));
         }
     }
 }
