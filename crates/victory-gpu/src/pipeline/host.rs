@@ -649,6 +649,7 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                Err(_) if super::library::naming_only() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
@@ -728,6 +729,7 @@ impl HostPipeline {
             );
             let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
                 Ok(pso) => pso,
+                Err(_) if super::library::naming_only() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
                     host.log_messages();
@@ -824,6 +826,9 @@ impl HostPipeline {
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
+        if made.is_err() && super::library::naming_only() {
+            return None;
+        }
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
@@ -890,6 +895,18 @@ impl HostPipeline {
                     b.RenderTargetWriteMask
                 )
             },
+        })
+    }
+}
+
+impl HostPipeline {
+    /// The library name [`HostPipeline::new`] would give this pipeline (the
+    /// hash of its translated code, root signature and state), found without
+    /// asking the driver for anything but the root signature; `None` where it
+    /// would have none (upstream dc31a059).
+    pub(crate) fn name_of(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<String> {
+        super::library::name_only(|| {
+            let _ = HostPipeline::new(shaders, g);
         })
     }
 }

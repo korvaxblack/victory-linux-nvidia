@@ -1,7 +1,7 @@
 //! `victory warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -26,6 +26,70 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
+/// This program's path, lowercased: the driver keeps what it makes by it.
+fn program() -> String {
+    std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// Whether the pipelines made are marked done by what is in them (their
+/// names in the library, `known::names`), so that a change of the translator
+/// or of its settings makes again only the pipelines whose translated code
+/// or root signature it changed (upstream dc31a059: a switch that changed a
+/// few programs made all 83,564 again, 33.7 minutes on an RTX 4090; here
+/// 96,327 in 1,589 s on 32 threads). `VICTORY_WARM_BY_NAME=0`: by the
+/// title's key under the translator's fingerprint, as before.
+fn by_name() -> bool {
+    std::env::var_os("VICTORY_WARM_BY_NAME").is_none_or(|v| v != "0")
+}
+
+/// What the done marks are made under, as 16 hex digits: `base`
+/// (`known::made_for`, the driver and the samplers' order; with
+/// `VICTORY_WARM_BY_NAME=0`, `known::fingerprint`, which also holds the
+/// translator), this program's path and the card. The driver keeps what is
+/// made here by program path and card: made by another copy of this
+/// program, or on the other card of a PC with two, a pipeline is not made
+/// for this one (v2026.11.27.8 made them all on an RTX 5060 Ti while the
+/// runs played on the RTX 5070 beside it: black parts in the picture where
+/// the 5070 had not made a pipeline yet).
+fn mark_fingerprint(base: &str, program: &str, card: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(base.as_bytes());
+    h.update(program.as_bytes());
+    h.update(card.as_bytes());
+    h.finalize().to_hex()[..16].to_owned()
+}
+
+/// The names `warm-done.txt` (`text`) marks done under `marks`: lines
+/// `<marks> <name>`. The marks of builds before this one (the title's keys
+/// under a fingerprint that holds the translator) are under other
+/// fingerprints and count for nothing.
+fn done_names<'a>(text: &'a str, marks: &str) -> HashSet<&'a str> {
+    text.lines().filter_map(|line| line.split_once(' ').filter(|(of, _)| *of == marks).map(|(_, name)| name)).collect()
+}
+
+/// The pipelines of `candidates` (numbers in the file) to make: those whose
+/// name (`names`, beside `candidates`) is not in `done` (unless `again`),
+/// each name once, and those with no name (made as before: one that has no
+/// host pipeline is not marked, so a warm with other switches still makes
+/// it). Also how many were made before and how many share a name with an
+/// earlier one.
+fn to_make(
+    candidates: &[usize],
+    names: &[Option<String>],
+    done: &HashSet<&str>,
+    again: bool,
+) -> (Vec<usize>, usize, usize) {
+    let (mut seen, mut all, mut reused, mut twins) = (HashSet::new(), Vec::new(), 0, 0);
+    for (&n, name) in candidates.iter().zip(names) {
+        match name {
+            Some(name) if !again && done.contains(name.as_str()) => reused += 1,
+            Some(name) if !seen.insert(name.as_str()) => twins += 1,
+            _ => all.push(n),
+        }
+    }
+    (all, reused, twins)
+}
+
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
@@ -35,55 +99,65 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
-    // The driver keeps what is made here by program path and card: made by
-    // another copy of this program, or on the other card of a PC with two, a
-    // pipeline is not made for this one (v2026.11.27.8 made them all on an RTX
-    // 5060 Ti while the runs played on the RTX 5070 beside it: black parts in
-    // the picture where the 5070 had not made a pipeline yet).
-    let fingerprint = {
-        let program = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let card = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
-        let mut h = blake3::Hasher::new();
-        h.update(known::fingerprint().as_bytes());
-        h.update(program.as_bytes());
-        h.update(card.as_bytes());
-        (h.finalize().to_hex()[..16].to_owned(), card)
-    };
-    let (fingerprint, card) = fingerprint;
+    let card = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
+    let by_name = by_name();
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
-    let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
-    let mut done: HashSet<&str> = HashSet::new();
-    for line in listed.lines() {
-        if let Some((of, key)) = line.split_once(' ')
-            && of == fingerprint
-        {
-            done.insert(key);
-        }
-    }
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
     // Those earlier runs drew with first, the others in no order (by key).
-    let mut all: Vec<usize> = (0..keys.len())
+    let mut candidates: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
+            !bad.contains(key) && (!used || early.contains(key))
         })
         .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    all.truncate(limit.unwrap_or(usize::MAX));
+    candidates.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    // Each pipeline is named as the library names it (`by_name`): one whose
+    // code a change of the translator left as it was keeps its name and is
+    // not made again; one whose code changed has a new name and is made.
+    // `VICTORY_WARM_BY_NAME=0`: its key is its name, under the translator's
+    // fingerprint, as before.
+    let naming = Instant::now();
+    let names: Vec<Option<String>> = if by_name {
+        known::names(&dir, &candidates, jobs)
+    } else {
+        candidates.iter().map(|&n| Some(keys[n].clone())).collect()
+    };
+    // Taken after the naming, which adds a static sampler it meets to the
+    // cache's list as the processes would: they make the samplers in the
+    // list's order.
+    let base = if by_name { known::made_for() } else { known::fingerprint() };
+    let marks = mark_fingerprint(&base, &program(), &card);
+    let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
+    let done = done_names(&listed, &marks);
+    let unnamed = names.iter().filter(|n| n.is_none()).count();
+    let (mut all, reused, twins) = to_make(&candidates, &names, &done, again);
+    all.truncate(limit.unwrap_or(usize::MAX));
+    let names: HashMap<usize, String> =
+        candidates.iter().copied().zip(names).filter_map(|(n, name)| Some((n, name?))).collect();
+    let by = if by_name { "by what is in them" } else { "by key (VICTORY_WARM_BY_NAME=0)" };
     println!(
-        "{} pipelines known, {} made before ({fingerprint}, on {card}), {} bad; {} to make, {jobs} processes",
+        "{} pipelines known, {} to warm, named in {:.1} s ({unnamed} have no host pipeline here); \
+         {reused} made before {by} ({marks}, on {card}), {twins} the same as another, {} bad; {} to make, {jobs} processes",
         keys.len(),
-        done.len(),
+        candidates.len(),
+        naming.elapsed().as_secs_f64(),
         bad.len(),
         all.len()
     );
+    if by_name && done.is_empty() && !listed.trim().is_empty() {
+        // The first warm after the marks by key, or with another driver, program or card.
+        println!(
+            "no mark in warm-done.txt is by what is in a pipeline for this driver, program and card: this warm makes \
+             each once (what the driver kept comes back quickly), the next ones only those a change of the translator changed"
+        );
+    }
     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
     let next = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
@@ -114,8 +188,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             // `CS_RaytracingResolve` without the structure
                             // builder) or refused: not done, so that a warm
                             // with other switches still makes it.
-                            if there {
-                                let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                            if there && let Some(name) = names.get(&n) {
+                                let _ = writeln!(lock(&done_out), "{marks} {name}");
                             }
                         });
                         rest = &rest[made.min(rest.len())..];
@@ -138,7 +212,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
     println!(
-        "{} made in {:.0} s ({refused} have no host pipeline, {crashed} ended their process); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
+        "{} made in {:.0} s ({refused} have no host pipeline, {crashed} ended their process, {reused} made before {by}); \
+         ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
         times.len(),
         began.elapsed().as_secs_f64(),
         at(0.5),
@@ -284,4 +359,95 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(c: char) -> Option<String> {
+        Some(c.to_string().repeat(32))
+    }
+
+    /// Done marks are read by name under this warm's fingerprint only: those
+    /// of another driver, program or card do not count.
+    #[test]
+    fn done_marks_are_read_by_name_under_their_fingerprint() {
+        let (a, b) = (name('a').unwrap(), name('b').unwrap());
+        let text = format!("1111111111111111 {a}\n2222222222222222 {b}\n\nfffffffffffffff {b}\n");
+        assert_eq!(done_names(&text, "1111111111111111"), HashSet::from([a.as_str()]));
+        assert!(done_names(&text, "3333333333333333").is_empty());
+    }
+
+    /// A pipeline whose name (what is in it) was made before is not made
+    /// again; one whose translated code changed has another name and is made;
+    /// the same name twice is made once; one with no name is made, as before
+    /// (upstream dc31a059's test).
+    #[test]
+    fn only_pipelines_whose_contents_changed_are_made_again() {
+        let made_before = name('a').unwrap();
+        let done = HashSet::from([made_before.as_str()]);
+        // 10: unchanged; 11: its code changed (a new name); 12: the same as 11;
+        // 13: no host pipeline here; 14: unchanged as 10.
+        let candidates = [10, 11, 12, 13, 14];
+        let names = [name('a'), name('c'), name('c'), None, name('a')];
+        let (all, reused, twins) = to_make(&candidates, &names, &done, false);
+        assert_eq!((all, reused, twins), (vec![11, 13], 2, 1));
+        // `--again`: every name once, done or not.
+        let (all, reused, twins) = to_make(&candidates, &names, &done, true);
+        assert_eq!((all, reused, twins), (vec![10, 11, 13], 0, 2));
+        // Nothing marked (another driver, program or card): all made, each name once.
+        let (all, ..) = to_make(&candidates, &names, &HashSet::new(), false);
+        assert_eq!(all, vec![10, 11, 13]);
+    }
+
+    /// A change of the translator after a warm by name and a warm of a build
+    /// before (by key, under a fingerprint holding the translator): a pipeline
+    /// whose code the change left keeps its name and is not made, one whose
+    /// code it changed is made, and the marks by key count neither as done.
+    #[test]
+    fn a_change_of_the_translator_makes_only_the_pipelines_it_changed() {
+        let (program, card) = ("c:\\victory\\victory.exe", "the card");
+        let marks = mark_fingerprint("driver+samplers", program, card);
+        let by_key = |translator: &str| mark_fingerprint(&format!("{translator}+driver+samplers"), program, card);
+        // The title's pipelines 1 and 2: their keys stay; their names were
+        // 'a' and 'b', and after the change are 'a' (its code as it was) and
+        // 'c' (its code changed).
+        let (key1, key2) = ("1".repeat(32), "2".repeat(32));
+        let (a, b) = (name('a').unwrap(), name('b').unwrap());
+        let old = by_key("before");
+        let listed = format!("{old} {key1}\n{old} {key2}\n{marks} {a}\n{marks} {b}\n");
+        let done = done_names(&listed, &marks);
+        assert_eq!(done, HashSet::from([a.as_str(), b.as_str()]), "a mark by key was read");
+        let (all, reused, twins) = to_make(&[1, 2], &[name('a'), name('c')], &done, false);
+        assert_eq!((all, reused, twins), (vec![2], 1, 0));
+        // Only marks by key (the first warm by name): both are made.
+        let listed = format!("{old} {key1}\n{old} {key2}\n");
+        let done = done_names(&listed, &marks);
+        assert!(done.is_empty());
+        assert_eq!(to_make(&[1, 2], &[name('a'), name('c')], &done, false).0, vec![1, 2]);
+        // `VICTORY_WARM_BY_NAME=0`: the keys under the translator's
+        // fingerprint, as before: both made after the change, neither without it.
+        let keys = [Some(key1), Some(key2)];
+        assert_eq!(to_make(&[1, 2], &keys, &done_names(&listed, &by_key("after")), false).0, vec![1, 2]);
+        assert!(to_make(&[1, 2], &keys, &done_names(&listed, &old), false).0.is_empty());
+    }
+
+    /// The marks follow `base` (by name the driver and the samplers' order;
+    /// with `VICTORY_WARM_BY_NAME=0` the translator too), the program and the
+    /// card, and are made as the builds before this one made them, so that
+    /// their marks by key still count with `VICTORY_WARM_BY_NAME=0`.
+    #[test]
+    fn marks_follow_base_program_and_card() {
+        let a = mark_fingerprint("driver+samplers", "p", "card");
+        assert_eq!(a, mark_fingerprint("driver+samplers", "p", "card"));
+        assert_ne!(a, mark_fingerprint("driver2+samplers", "p", "card"));
+        assert_ne!(a, mark_fingerprint("driver+samplers", "p2", "card"));
+        assert_ne!(a, mark_fingerprint("driver+samplers", "p", "card2"));
+        let mut h = blake3::Hasher::new();
+        h.update(b"driver+samplers");
+        h.update(b"p");
+        h.update(b"card");
+        assert_eq!(a, h.finalize().to_hex()[..16]);
+    }
 }
