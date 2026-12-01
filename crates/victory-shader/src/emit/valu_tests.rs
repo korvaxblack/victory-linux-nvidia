@@ -878,6 +878,72 @@ fn v_med3_f32_matches_rdna2_with_nan() {
     });
 }
 
+/// The two exact float rewrites (`VICTORY_MINMAX_NONZERO`, `VICTORY_MED3_CLAMP`; mandy
+/// 52db6f8d4): a maximum or minimum with a constant that is not a zero, and a median of a value
+/// and two normal constants, store the same bits rewritten as in the general form, on the card
+/// and on WARP, over signed zeros, denormals, NaNs and infinities. (That they are smaller, and
+/// that a zero bound is left alone: `lower/dxil_tests.rs`.)
+#[test]
+fn float_max_min_and_med3_with_constants_store_the_same_bits_rewritten() {
+    // VOP3 inline constants: 0 (128), 1.0 (242), -1.0 (243), 2.0 (244).
+    let (zero, one, minus_one, two) = (128u16, 242u16, 243u16, 244u16);
+    let programs: [(&str, [u32; 2]); 5] = [
+        ("v_max_f32 x, 1.0", vop3(0x110, 0, vgpr(1), one, 0)),
+        ("v_min_f32 x, -1.0", vop3(0x10F, 0, vgpr(1), minus_one, 0)),
+        (
+            "v_med3_f32 x, -1.0, 2.0",
+            vop3(0x157, 0, vgpr(1), minus_one, two),
+        ),
+        (
+            "v_med3_f32 2.0, x, -1.0",
+            vop3(0x157, 0, two, vgpr(1), minus_one),
+        ),
+        ("v_med3_f32 x, 0, 1.0", vop3(0x157, 0, vgpr(1), zero, one)),
+    ];
+    let f = f32::to_bits;
+    let xs = [
+        0,
+        0x8000_0000,
+        1,
+        0x8000_0001,
+        0x007F_FFFF,
+        f(0.5),
+        f(1.0),
+        f(1.5),
+        f(2.0),
+        f(3.0),
+        f(-0.5),
+        f(-1.0),
+        f(-7.0),
+        f32::INFINITY.to_bits(),
+        f32::NEG_INFINITY.to_bits(),
+        f32::NAN.to_bits(),
+        0xFFC0_0001,
+    ];
+    let cases: Vec<[u32; 4]> = xs.iter().map(|&x| [x, 0, 0, 0]).collect();
+    for (name, body) in programs {
+        let build = |on: bool| {
+            lower::TEST_FLOAT_REWRITES.set(Some((on, on)));
+            let shader = build_valu_cs(&body);
+            lower::TEST_FLOAT_REWRITES.set(None);
+            shader
+        };
+        let (rewritten, general) = (build(true), build(false));
+        let mut stored = std::collections::HashMap::new();
+        run_cases(&general, &cases, |backend, i, _, got| {
+            stored.insert((backend.to_owned(), i), got);
+        });
+        run_cases(&rewritten, &cases, |backend, i, inp, got| {
+            let want = stored[&(backend.to_owned(), i)];
+            assert_eq!(
+                got, want,
+                "{backend}: {name} with x = {:#010x}: {got:#010x}, the general form {want:#010x}",
+                inp[0]
+            );
+        });
+    }
+}
+
 /// RDNA2 orders -0 below +0 in its maximums and minimums; DXIL's FMax and
 /// FMin compare and select, which can give either zero.
 #[test]

@@ -43,6 +43,11 @@ mod int_edges;
 #[cfg(test)]
 pub(super) use int_edges::{TEST_CVT_SATURATE, TEST_LSHL_ADD_SCC};
 use int_edges::{cvt_saturate, lshl_add_scc};
+/// Exact rewrites of float maximums, minimums and medians with constants, a child module so it
+/// shares the emitter's state.
+mod float_rewrites;
+#[cfg(test)]
+pub(super) use float_rewrites::TEST_FLOAT_REWRITES;
 
 type Why = &'static str;
 
@@ -5568,7 +5573,8 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if host_rdna() & super::rdna::MAX_MIN != 0 {
+        // (`VICTORY_MINMAX_NONZERO=1`: no test for two zeros beside a constant that is none)
+        if host_rdna() & super::rdna::MAX_MIN != 0 || self.never_two_zeros(a, b) {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -5748,6 +5754,10 @@ impl<'a> Lower<'a> {
                 let t = self.binary(35, v, low);
                 return self.binary(36, t, high);
             }
+        }
+        // (`VICTORY_MED3_CLAMP=1`: between two normal constants, a clamp)
+        if let Some(r) = self.med3_clamp(a, b, third) {
+            return r;
         }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);

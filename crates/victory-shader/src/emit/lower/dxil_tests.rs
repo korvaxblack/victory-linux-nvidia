@@ -350,3 +350,38 @@ fn the_legacy_product_asks_its_factor_with_the_zero_sign_kept() {
     assert_eq!(preds(LEGACY | ZERO_SIGN), [pred::OEQ]);
     assert_eq!(preds(0), [pred::OEQ, pred::OEQ]);
 }
+
+/// The two exact float rewrites (mandy 52db6f8d4, off unless `VICTORY_MINMAX_NONZERO=1`,
+/// `VICTORY_MED3_CLAMP=1`): a maximum or minimum with a constant that is not a zero, and a
+/// median of a value and two normal constants, are smaller rewritten; a zero bound is left to
+/// the general form, so that program is the same either way. (That they store the same bits:
+/// `valu_tests`, on the card.)
+#[test]
+fn float_max_min_and_med3_with_constants_are_smaller_rewritten() {
+    // VOP3 `op v0, src0, src1, src2`; inline constants 0 (128), 1.0 (242), -1.0 (243), 2.0 (244)
+    let vop3 =
+        |op: u32, s0: u32, s1: u32, s2: u32| [0xD400_0000 | op << 16, s0 | s1 << 9 | s2 << 18];
+    let x = 0x101; // v1
+    let programs = [
+        ("v_max_f32 x, 1.0", vop3(0x110, x, 242, 0), true),
+        ("v_min_f32 x, -1.0", vop3(0x10F, x, 243, 0), true),
+        ("v_med3_f32 x, -1.0, 2.0", vop3(0x157, x, 243, 244), true),
+        ("v_med3_f32 2.0, x, -1.0", vop3(0x157, 244, x, 243), true),
+        ("v_med3_f32 x, 0, 1.0", vop3(0x157, x, 128, 242), false),
+    ];
+    for (name, body, smaller) in programs {
+        let build = |on: Option<bool>| {
+            super::TEST_FLOAT_REWRITES.set(on.map(|on| (on, on)));
+            let dxil = lower_valu(&body).unwrap().dxil;
+            super::TEST_FLOAT_REWRITES.set(None);
+            dxil
+        };
+        let (rewritten, general, unset) = (build(Some(true)), build(Some(false)), build(None));
+        assert_eq!(general, unset, "{name}: off unless the switch says so");
+        if smaller {
+            assert!(rewritten.len() < general.len(), "{name}: not rewritten");
+        } else {
+            assert_eq!(rewritten, general, "{name}: a zero bound was rewritten");
+        }
+    }
+}
