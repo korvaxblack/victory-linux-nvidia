@@ -256,19 +256,78 @@ pub(super) struct Writer {
     copy: bool,
 }
 
+/// [`Writer`]s, in order, each naming its host copy by its place in
+/// `shadows`, which holds each copy once for all the ranges a flight
+/// declared in it (per-frame review 2026-12-01: [`writers`] cloned the
+/// copy's `Arc` for every range declared, thousands under LINE's lock, at
+/// every landing and for every submission whose steps go to the card).
+#[derive(Default)]
+pub(super) struct Writers {
+    shadows: Vec<Arc<Shadow>>,
+    ranges: Vec<Held>,
+}
+
+/// One range of [`Writers`]: a [`Writer`] whose host copy is the one at
+/// that place of `shadows`.
+#[derive(Clone, Copy)]
+struct Held {
+    shadow: Option<usize>,
+    from: usize,
+    to: usize,
+    copy: bool,
+}
+
+impl Writers {
+    /// None (for [`LINE`]'s start).
+    pub(super) const fn new() -> Writers {
+        Writers { shadows: Vec::new(), ranges: Vec::new() }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.shadows.clear();
+        self.ranges.clear();
+    }
+
+    /// `w` after the others.
+    fn push(&mut self, w: Writer) {
+        let shadow = w.shadow.map(|s| {
+            self.shadows.push(s);
+            self.shadows.len() - 1
+        });
+        self.ranges.push(Held { shadow, from: w.from, to: w.to, copy: w.copy });
+    }
+
+    /// `ranges` written through `shadow`, after the others: one clone of it.
+    fn push_ranges(&mut self, shadow: &Arc<Shadow>, ranges: &[(usize, usize)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        self.shadows.push(shadow.clone());
+        let at = self.shadows.len() - 1;
+        self.ranges.extend(ranges.iter().map(|&(from, to)| Held { shadow: Some(at), from, to, copy: false }));
+    }
+
+    /// Those of `other` after these.
+    fn append(&mut self, other: &Writers) {
+        let base = self.shadows.len();
+        self.shadows.extend(other.shadows.iter().cloned());
+        self.ranges.extend(other.ranges.iter().map(|h| Held { shadow: h.shadow.map(|s| base + s), ..*h }));
+    }
+
+    /// The host copy `held` goes through.
+    fn shadow(&self, held: &Held) -> Option<&Arc<Shadow>> {
+        held.shadow.map(|s| &self.shadows[s])
+    }
+}
+
 /// What `items` of the line write.
-pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
-    let mut out = Vec::new();
+pub(super) fn writers(items: &[Late]) -> Writers {
+    let mut out = Writers::default();
     for item in items {
         match item {
             Late::Run(flight) => {
                 for (shadow, ranges) in &flight.back {
-                    out.extend(ranges.iter().map(|&(from, to)| Writer {
-                        shadow: Some(shadow.clone()),
-                        from,
-                        to,
-                        copy: false,
-                    }));
+                    out.push_ranges(shadow, ranges);
                 }
                 for &i in &flight.order {
                     for &(_, at, [row, rows, pitch]) in &flight.lists[i].host().deferred().backs {
@@ -280,7 +339,9 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         });
                     }
                 }
-                out.extend(flight.own.iter().flat_map(Taken::copied));
+                for w in flight.own.iter().flat_map(Taken::copied) {
+                    out.push(w);
+                }
             }
             Late::Write(at, _, bytes) => out.push(Writer {
                 shadow: None,
@@ -303,11 +364,18 @@ pub(super) fn copies(line: &Line) -> Vec<Writer> {
         Late::Run(flight) => flight.own.as_ref(),
         _ => None,
     });
-    let landing = line.landing.iter().filter(|w| w.copy).map(|w| Writer {
-        shadow: w.shadow.clone(),
-        ..*w
-    });
-    flying.flat_map(Taken::copied).chain(landing).collect()
+    flying.flat_map(Taken::copied).chain(landing_copies(&line.landing)).collect()
+}
+
+/// The destinations of copies done here among what the flights being landed
+/// write.
+fn landing_copies(landing: &Writers) -> impl Iterator<Item = Writer> + '_ {
+    landing.ranges.iter().filter(|w| w.copy).map(|w| Writer {
+        shadow: landing.shadow(w).cloned(),
+        from: w.from,
+        to: w.to,
+        copy: w.copy,
+    })
 }
 
 /// Whether `runs` refresh another host copy of a destination in `copies`,
@@ -586,10 +654,10 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
 /// The host copy that holds `[from, to)` on the card once what `writers`
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
-fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+fn holder(writers: &Writers, from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
     let mut found: Option<&Arc<Shadow>> = None;
-    for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
-        match (&w.shadow, found) {
+    for w in writers.ranges.iter().filter(|w| meet((w.from, w.to), (from, to))) {
+        match (writers.shadow(w), found) {
             (None, _) => return Err("a read-back or a value behind a flight is written there"),
             (Some(s), Some(f)) if !Arc::ptr_eq(s, f) => return Err("flights write it through two host copies"),
             (Some(s), _) => found = Some(s),
@@ -989,10 +1057,7 @@ impl Host {
         let mut writers = {
             let line = line();
             let mut all = writers(&line.line);
-            all.extend(line.landing.iter().map(|w| Writer {
-                shadow: w.shadow.clone(),
-                ..*w
-            }));
+            all.append(&line.landing);
             all
         };
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
@@ -1551,8 +1616,197 @@ mod tests {
     /// before it lands.
     #[test]
     fn what_no_host_copy_holds_is_refused() {
-        let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
+        let mut writers = Writers::default();
+        writers.push(Writer { shadow: None, from: 100, to: 108, copy: false });
         assert!(holder(&writers, 104, 120).is_err());
+    }
+
+    /// `writers` before the per-frame review of 2026-12-01: a clone of the
+    /// host copy for every range.
+    fn old_writers(items: &[Late]) -> Vec<Writer> {
+        let mut out = Vec::new();
+        for item in items {
+            match item {
+                Late::Run(flight) => {
+                    for (shadow, ranges) in &flight.back {
+                        out.extend(ranges.iter().map(|&(from, to)| Writer {
+                            shadow: Some(shadow.clone()),
+                            from,
+                            to,
+                            copy: false,
+                        }));
+                    }
+                    for &i in &flight.order {
+                        for &(_, at, [row, rows, pitch]) in &flight.lists[i].host().deferred().backs {
+                            out.push(Writer {
+                                shadow: None,
+                                from: at,
+                                to: at + rows.saturating_sub(1) * pitch + row,
+                                copy: false,
+                            });
+                        }
+                    }
+                    out.extend(flight.own.iter().flat_map(Taken::copied));
+                }
+                Late::Write(at, _, bytes) => out.push(Writer {
+                    shadow: None,
+                    from: *at,
+                    to: *at + *bytes,
+                    copy: false,
+                }),
+                Late::Signal(..) => {}
+            }
+        }
+        out
+    }
+
+    /// `holder` before the review, on the writers as they were.
+    fn old_holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+        let mut found: Option<&Arc<Shadow>> = None;
+        for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
+            match (&w.shadow, found) {
+                (None, _) => return Err("a read-back or a value behind a flight is written there"),
+                (Some(s), Some(f)) if !Arc::ptr_eq(s, f) => return Err("flights write it through two host copies"),
+                (Some(s), _) => found = Some(s),
+            }
+        }
+        let shadow = match found {
+            Some(s) => s.clone(),
+            None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
+        };
+        let (start, len) = shadow.span();
+        if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
+            return Err("no host copy holds all of it");
+        }
+        Ok(shadow)
+    }
+
+    /// A writer as the tests compare it: its host copy by address.
+    fn seen(w: &Writer) -> (Option<usize>, usize, usize, bool) {
+        (w.shadow.as_ref().map(|s| Arc::as_ptr(s) as usize), w.from, w.to, w.copy)
+    }
+
+    /// The writers of `Writers`, as the tests compare them.
+    fn seen_all(writers: &Writers) -> Vec<(Option<usize>, usize, usize, bool)> {
+        writers.ranges.iter().map(|h| (writers.shadow(h).map(|s| Arc::as_ptr(s) as usize), h.from, h.to, h.copy)).collect()
+    }
+
+    /// Random lines of flights (each declaring ranges in a few of six host
+    /// copies, a copy without ranges among them, the same copies in several
+    /// flights), bottom-of-pipe writes and signals, with flights being
+    /// landed besides, and copies done here added as `take_steps` adds
+    /// them: the writers are the same ranges in the same order through the
+    /// same host copies, the landing's copies the same, and every
+    /// `holder` asked answers the same: the same copy, or the same refusal
+    /// (a read-back or value, two copies, no copy, a copy that does not
+    /// hold it all).
+    #[test]
+    fn writers_name_each_host_copy_once_and_answer_as_before() {
+        const BASE: usize = 0x9000_0000_0000_0000;
+        const SPAN: usize = 0x10_0000;
+        let data = Box::leak(vec![0u8; 64].into_boxed_slice()).as_mut_ptr();
+        let shadows: Vec<Arc<Shadow>> = (0..6).map(|k| Shadow::unbacked((BASE + k * SPAN) as u64, data, SPAN as u64, false)).collect();
+        let mut state = 0xBF58_476D_1CE4_E5B9_u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        // An address in the copies' spans, or just past the last.
+        let at = |next: &mut dyn FnMut(u64) -> u64| BASE + next(7 * SPAN as u64 / 0x100) as usize * 0x100;
+        let line = |next: &mut dyn FnMut(u64) -> u64, shadows: &[Arc<Shadow>]| -> Vec<Late> {
+            (0..next(6))
+                .map(|_| match next(5) {
+                    0 => {
+                        let from = at(next);
+                        Late::Write(from, crate::queue::Written::Value(7), 1 + next(0x400) as usize)
+                    }
+                    1 => Late::Signal(0x1000, next(9)),
+                    _ => {
+                        let back: Vec<Declared> = (0..next(4))
+                            .map(|_| {
+                                let k = next(6) as usize;
+                                let ranges = (0..next(30))
+                                    .map(|_| {
+                                        // Mostly in the copy's own span, now and then over its end.
+                                        let from = BASE + k * SPAN + next(SPAN as u64 + 0x1000) as usize;
+                                        (from, from + 1 + next(0x2000) as usize)
+                                    })
+                                    .collect();
+                                (shadows[k].clone(), ranges)
+                            })
+                            .collect();
+                        Late::Run(Flight {
+                            number: 1,
+                            fence: 1,
+                            lists: Vec::new(),
+                            order: Vec::new(),
+                            card: None,
+                            back,
+                            own: None,
+                            written: Vec::new(),
+                        })
+                    }
+                })
+                .collect()
+        };
+        let mut answers = std::collections::HashMap::<&str, usize>::new();
+        for round in 0..1500 {
+            let (items, landed) = (line(&mut next, &shadows), line(&mut next, &shadows));
+            // The flights being landed, and the line, as `take_steps` puts them together.
+            let (old_landing, new_landing) = (old_writers(&landed), writers(&landed));
+            let mut old: Vec<Writer> = old_writers(&items);
+            old.extend(old_landing.iter().map(|w| Writer {
+                shadow: w.shadow.clone(),
+                ..*w
+            }));
+            let mut new = writers(&items);
+            new.append(&new_landing);
+            assert_eq!(seen_all(&new_landing), old_landing.iter().map(seen).collect::<Vec<_>>(), "round {round}");
+            // Copies done here, added as `take_steps` adds them, between askings.
+            for _ in 0..24 {
+                if next(4) == 0 {
+                    let copy = Writer {
+                        shadow: (next(5) != 0).then(|| shadows[next(6) as usize].clone()),
+                        from: at(&mut next),
+                        to: 0,
+                        copy: true,
+                    };
+                    let copy = Writer { to: copy.from + 1 + next(0x800) as usize, ..copy };
+                    old.push(Writer { shadow: copy.shadow.clone(), ..copy });
+                    new.push(copy);
+                }
+                let from = at(&mut next);
+                let most = if next(2) == 0 { 0x100 } else { 0x4_0000 };
+                let to = from + 1 + next(most) as usize;
+                let was = old_holder(&old, from, to).map(|s| Arc::as_ptr(&s) as usize);
+                let now = holder(&new, from, to).map(|s| Arc::as_ptr(&s) as usize);
+                assert_eq!(now, was, "round {round}: {from:#x}..{to:#x}");
+                *answers.entry(match was {
+                    Ok(_) => "a copy",
+                    Err(why) => why,
+                })
+                .or_default() += 1;
+            }
+            assert_eq!(seen_all(&new), old.iter().map(seen).collect::<Vec<_>>(), "round {round}");
+            // The landing's copies done here (`copies`): only `take_steps`' kind has them.
+            let mut landing_old = old_writers(&landed);
+            let mut landing_new = writers(&landed);
+            for _ in 0..next(4) {
+                let from = at(&mut next);
+                let w = Writer { shadow: (next(3) != 0).then(|| shadows[next(6) as usize].clone()), from, to: from + 64, copy: next(2) == 0 };
+                landing_old.push(Writer { shadow: w.shadow.clone(), ..w });
+                landing_new.push(w);
+            }
+            let was: Vec<_> = landing_old.iter().filter(|w| w.copy).map(|w| Writer { shadow: w.shadow.clone(), ..*w }).map(|w| seen(&w)).collect();
+            let now: Vec<_> = landing_copies(&landing_new).map(|w| seen(&w)).collect();
+            assert_eq!(now, was, "round {round}");
+        }
+        // Every answer `holder` gives was given, many times.
+        for why in ["a copy", "a read-back or a value behind a flight is written there", "flights write it through two host copies", "no host copy of it", "no host copy holds all of it"] {
+            assert!(answers.get(why).is_some_and(|&n| n > 100), "{why}: {answers:?}");
+        }
     }
 
     /// `fill_to` before the per-frame review of 2026-12-01, on stand-ins for

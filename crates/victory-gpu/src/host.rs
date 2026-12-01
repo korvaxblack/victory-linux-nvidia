@@ -4256,7 +4256,7 @@ struct Line {
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
-    landing: Vec<card_steps::Writer>,
+    landing: card_steps::Writers,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -4272,7 +4272,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     poke: false,
     landed: Vec::new(),
     in_hand: Vec::new(),
-    landing: Vec::new(),
+    landing: card_steps::Writers::new(),
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
