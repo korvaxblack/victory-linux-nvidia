@@ -58,7 +58,7 @@ impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        let before = self.written.insert(page, now).unwrap_or(0);
+        let before = self.written.insert(page, now);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
             return before;
@@ -78,6 +78,138 @@ impl Journal {
             Some(all) => all.iter().enumerate().filter(|(_, at)| **at > taken).fold(0, |m, (k, _)| m | 1 << k),
             None => WHOLE,
         }
+    }
+
+    /// The pages of `[first, last)` written since tracking began and the
+    /// asking that last found each written, in page order.
+    fn of(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        self.written.range(first, last).collect()
+    }
+
+    /// What the journal answers for `[first, last)` if the range lies in
+    /// one asked ahead ([`ask_ahead`], [`ask_once`]): the asking that stands
+    /// and [`Journal::of`].
+    fn ahead_answer(&self, first: usize, last: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+        self.ahead.holds(first, last).then(|| (self.ahead_asked, self.of(first, last)))
+    }
+
+    /// Whether no page of `[first, last)` was written after `taken` (by
+    /// page from `first` on) or `ranged`, whichever is later.
+    fn none_after(&self, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
+        self.written.range(first, last).all(|(page, write)| write <= taken[page - first].max(ranged))
+    }
+}
+
+/// The journal's pages: a word for each, the asking that last found it
+/// written (0: none), in pieces made when first needed and never let go,
+/// as [`Landed`] keeps its pages (per-frame review 2026-12-01).
+///
+/// A map of every page ever found written, never thinned, did it before:
+/// [`nothing_new`] (some 8,000 times a frame on the submitting thread) went
+/// down the tree for each look, and every answer of [`writes`] and every
+/// note walked it under the journal's lock. Here a look is the range's
+/// words. An asking's number is never 0 ([`next_asking`]), so 0 can stand
+/// for "never".
+struct Written {
+    /// Piece `k` holds pages `k * PAGES..(k + 1) * PAGES`.
+    pieces: Vec<Option<Box<[u64]>>>,
+    /// Pages past [`Written::NEAR`], where no memory of the process lies,
+    /// in a map as before (so any number a caller gives is kept).
+    far: BTreeMap<usize, u64>,
+}
+
+impl Written {
+    /// 4 GiB of memory a piece (512 KiB of words).
+    const PAGES: usize = 1 << 16;
+    /// 128 TiB, what a process has.
+    const NEAR: usize = (1 << 47) / PAGE;
+
+    const fn new() -> Written {
+        Written { pieces: Vec::new(), far: BTreeMap::new() }
+    }
+
+    /// The asking that last found `page` written (0: none).
+    #[cfg(test)]
+    fn get(&self, page: usize) -> u64 {
+        if page >= Written::NEAR {
+            return self.far.get(&page).copied().unwrap_or(0);
+        }
+        self.pieces.get(page / Written::PAGES).and_then(Option::as_deref).map_or(0, |words| words[page % Written::PAGES])
+    }
+
+    /// `page` was found written by asking `now` (never 0); the asking that
+    /// found it written before (0: none).
+    fn insert(&mut self, page: usize, now: u64) -> u64 {
+        debug_assert_ne!(now, 0, "askings are numbered from 1");
+        if page >= Written::NEAR {
+            return self.far.insert(page, now).unwrap_or(0);
+        }
+        let k = page / Written::PAGES;
+        if self.pieces.len() <= k {
+            self.pieces.resize_with(k + 1, || None);
+        }
+        // (Made on the heap: half a megabyte is too much for some stacks.)
+        let words = self.pieces[k].get_or_insert_with(|| vec![0; Written::PAGES].into_boxed_slice());
+        std::mem::replace(&mut words[page % Written::PAGES], now)
+    }
+
+    /// The pages of `[first, last)` found written, and the asking that last
+    /// did, in page order. (`first` past `last` panics, as the map's range
+    /// did.)
+    fn range(&self, first: usize, last: usize) -> impl Iterator<Item = (usize, u64)> + '_ {
+        assert!(first <= last, "range start is greater than range end");
+        let (a, b) = (first.min(Written::NEAR), last.min(Written::NEAR));
+        let near = (a / Written::PAGES..b.div_ceil(Written::PAGES).min(self.pieces.len()))
+            .filter_map(move |k| self.pieces[k].as_deref().map(|words| (k * Written::PAGES, words)))
+            .flat_map(move |(base, words)| {
+                let (from, to) = (a.max(base) - base, b.min(base + Written::PAGES) - base);
+                words[from..to].iter().enumerate().filter(|w| *w.1 != 0).map(move |(i, &w)| (base + from + i, w))
+            });
+        near.chain(self.far.range(first.max(Written::NEAR)..last.max(Written::NEAR)).map(|(&page, &w)| (page, w)))
+    }
+}
+
+/// The page ranges asked ahead ([`Journal`]'s `ahead`), in order of their
+/// starts, with the furthest end so far beside each: whether one holds a
+/// range is a binary search, not a look at each (per-frame review
+/// 2026-12-01). Only whether one holds a range is asked of them, and
+/// whether there are any, so their order is no one's concern.
+#[derive(Clone)]
+struct Ahead {
+    ranges: Vec<(usize, usize)>,
+    /// `reach[i]`: the furthest end of `ranges[..=i]`.
+    reach: Vec<usize>,
+}
+
+impl Ahead {
+    const fn new() -> Ahead {
+        Ahead { ranges: Vec::new(), reach: Vec::new() }
+    }
+
+    /// They are `ranges` now.
+    fn set(&mut self, mut ranges: Vec<(usize, usize)>) {
+        ranges.sort_unstable();
+        self.reach.clear();
+        let mut far = 0;
+        self.reach.extend(ranges.iter().map(|r| {
+            far = far.max(r.1);
+            far
+        }));
+        self.ranges = ranges;
+    }
+
+    fn clear(&mut self) {
+        self.ranges.clear();
+        self.reach.clear();
+    }
+
+    /// Whether one of them holds `[first, last)`: as
+    /// `ranges.iter().any(|&(a, b)| a <= first && last <= b)`. Those that
+    /// begin at `first` or before are the first ones, and one of them ends
+    /// at `last` or after if the furthest does.
+    fn holds(&self, first: usize, last: usize) -> bool {
+        let n = self.ranges.partition_point(|r| r.0 <= first);
+        n > 0 && self.reach[n - 1] >= last
     }
 }
 
@@ -194,7 +326,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 
 struct Journal {
     /// Page number → the asking that last found it written.
-    written: BTreeMap<usize, u64>,
+    written: Written,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -202,7 +334,7 @@ struct Journal {
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
-    ahead: Vec<(usize, usize)>,
+    ahead: Ahead,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
     /// other ahead asking is made, and `ahead` stays, until
@@ -217,9 +349,9 @@ struct Journal {
 /// the submitting thread, and one in six of those at the six threads beside
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
-    written: BTreeMap::new(),
+    written: Written::new(),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
-    ahead: Vec::new(),
+    ahead: Ahead::new(),
     ahead_asked: 0,
     kept: false,
 });
@@ -769,7 +901,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     note_hot(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
-    j.ahead = asked;
+    j.ahead.set(asked);
     let now = j.ahead_asked;
     for (page, parts) in written {
         j.note(page, parts, now);
@@ -1055,7 +1187,7 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
     // (Outside the journal's lock: `published` has locks of its own.)
     let all_held = ranges.iter().all(|&(start, end)| {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        start >= end || published(start, end) || held.iter().any(|&(a, b)| a <= first && last <= b)
+        start >= end || published(start, end) || held.holds(first, last)
     });
     if all_held {
         return false;
@@ -1070,7 +1202,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // (Read, not taken: holding only its own pages ([`hold_pages`]), this
     // asking lets other threads ask meanwhile, and the journal goes on
     // answering them for what `ask_ahead` asked.)
-    let mut ahead = journal().ahead.clone();
+    let mut ahead = journal().ahead.ranges.clone();
     // The ranges it asks about: those `ask_ahead` left, held until the
     // answers are in the journal.
     let alone: Vec<(usize, usize)> = ranges
@@ -1109,7 +1241,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         j.note(page, parts, now);
     }
     j.kept = !ahead.is_empty();
-    j.ahead = ahead;
+    j.ahead.set(ahead);
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -1182,12 +1314,11 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    let of = |j: &Journal| j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
-    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
-        return Some((j.ahead_asked, of(&j)));
+    if let Some(known) = j.ahead_answer(first, last) {
+        return Some(known);
     }
     // Its owner tells its writes: an asking of its own, with nothing asked.
-    owned(first, last).then(|| (next_asking(), of(&j)))
+    owned(first, last).then(|| (next_asking(), j.of(first, last)))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -1208,9 +1339,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+    let of = |j: &Journal| j.of(first, last);
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| j.ahead_answer(first, last);
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -1309,15 +1440,19 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let known = known || owned(first, last);
-    let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    nothing_new_in(&journal(), known, first, last, base, copied, ranged)
+}
+
+/// [`nothing_new`] of the pages `[first, last)` by the journal `j`, `known`
+/// if the bits or the owner of the memory answer for it.
+fn nothing_new_in(j: &Journal, known: bool, first: usize, last: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+    if !known && !j.ahead.holds(first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    (ranged != 0 || taken.iter().all(|&at| at != 0)) && j.none_after(first, last, taken, ranged)
 }
 
 impl Tracked {
@@ -2986,7 +3121,7 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
     {
         // What the kernel answered stands in the journal.
         let j = journal();
-        pieces.retain(|&(first, last)| !j.ahead.iter().any(|&(a, b)| a <= first && last <= b));
+        pieces.retain(|&(first, last)| !j.ahead.holds(first, last));
     }
     if pieces.len() < 2 {
         return;
@@ -4221,9 +4356,9 @@ mod parts_tests {
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
         let mut j = Journal {
-            written: BTreeMap::new(),
+            written: Written::new(),
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
-            ahead: Vec::new(),
+            ahead: Ahead::new(),
             ahead_asked: 0,
             kept: false,
         };
@@ -4243,6 +4378,209 @@ mod parts_tests {
         // A page never written before: what was not named was never written.
         assert_eq!(j.note(9, 0b100, 9), 0);
         assert_eq!(j.parts_since(9, 5), 0b100);
+    }
+}
+
+/// The journal's pages and the ranges asked ahead against the map and the
+/// list they were before the per-frame review of 2026-12-01: the same
+/// operations on both, every answer compared after every step.
+#[cfg(test)]
+mod journal_model_tests {
+    use super::*;
+
+    /// The journal as it was.
+    struct OldJournal {
+        written: BTreeMap<usize, u64>,
+        parts: std::collections::HashMap<usize, [u64; PARTS], std::hash::BuildHasherDefault<PageHash>>,
+        ahead: Vec<(usize, usize)>,
+        ahead_asked: u64,
+    }
+
+    impl OldJournal {
+        fn new() -> OldJournal {
+            OldJournal {
+                written: BTreeMap::new(),
+                parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+                ahead: Vec::new(),
+                ahead_asked: 0,
+            }
+        }
+
+        /// `Journal::note` before.
+        fn old_note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+            let before = self.written.insert(page, now).unwrap_or(0);
+            if parts == WHOLE || !parts_on() {
+                self.parts.remove(&page);
+                return before;
+            }
+            let all = self.parts.entry(page).or_insert([before; PARTS]);
+            for (k, at) in all.iter_mut().enumerate() {
+                if parts >> k & 1 != 0 {
+                    *at = now;
+                }
+            }
+            before
+        }
+
+        /// `Journal::parts_since` before.
+        fn old_parts_since(&self, page: usize, taken: u64) -> u16 {
+            match self.parts.get(&page) {
+                Some(all) => all.iter().enumerate().filter(|(_, at)| **at > taken).fold(0, |m, (k, _)| m | 1 << k),
+                None => WHOLE,
+            }
+        }
+    }
+
+    /// `writes`' closure `of` before (`asked`'s was the same).
+    fn old_of(j: &OldJournal, first: usize, last: usize) -> Vec<(usize, u64)> {
+        let of = |j: &OldJournal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+        of(j)
+    }
+
+    /// `writes`' closure `ahead` before (`asked`'s first answer the same).
+    fn old_ahead(j: &OldJournal, first: usize, last: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+        let of = |j: &OldJournal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+        let ahead = |j: &OldJournal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+        ahead(j)
+    }
+
+    /// `nothing_new` before, from its look at the journal on (`known`: what
+    /// the bits and the owner said).
+    fn old_nothing_new(j: &OldJournal, known: bool, first: usize, last: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+        if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+            return false;
+        }
+        let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+            return false;
+        };
+        (ranged != 0 || taken.iter().all(|&at| at != 0))
+            && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Pages around the places the new books change: their start, the
+    /// edges of pieces, the end of a process's memory, the top.
+    fn pages() -> Vec<usize> {
+        let mut pages: Vec<usize> = (0..40).collect();
+        for at in [Written::PAGES, 3 * Written::PAGES, Written::NEAR, usize::MAX / PAGE, usize::MAX - 8] {
+            pages.extend(at - 6..at + 6);
+        }
+        pages.extend([usize::MAX - 1, usize::MAX]);
+        pages
+    }
+
+    #[test]
+    fn the_journal_answers_as_the_map_and_the_list_did() {
+        let pool = pages();
+        for seed in [0x9e37_79b9_7f4a_7c15_u64, 1, 0xdead_beef, 0x1234_5678_9abc_def0] {
+            let mut state = seed;
+            let mut rng = move || xorshift(&mut state);
+            let mut old = OldJournal::new();
+            let mut new = Journal {
+                written: Written::new(),
+                parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+                ahead: Ahead::new(),
+                ahead_asked: 0,
+                kept: false,
+            };
+            let mut now = 0u64;
+            // How often `nothing_new` said no and yes.
+            let mut answers = [0; 2];
+            for step in 0..3000 {
+                let page = |r: u64| pool[r as usize % pool.len()];
+                // A range of pages: nearby ones mostly, now and then across the pool.
+                let span = |r: u64, s: u64| {
+                    let first = page(r);
+                    let last = if s.is_multiple_of(16) { page(s).max(first) } else { first.saturating_add((s % 24) as usize) };
+                    (first, last)
+                };
+                match rng() % 8 {
+                    0..=2 => {
+                        now += 1 + rng() % 3;
+                        let (page, parts) = (page(rng()), if rng() % 3 == 0 { WHOLE } else { rng() as u16 });
+                        assert_eq!(old.old_note(page, parts, now), new.note(page, parts, now), "step {step}: note {page}");
+                    }
+                    3 => {
+                        let ranges: Vec<(usize, usize)> = (0..rng() % 6).map(|_| (page(rng()), page(rng()))).collect();
+                        let asked = if rng() % 2 == 0 { now } else { rng() % (now + 1) };
+                        old.ahead = ranges.clone();
+                        old.ahead_asked = asked;
+                        new.ahead.set(ranges);
+                        new.ahead_asked = asked;
+                    }
+                    4 => {
+                        old.ahead.clear();
+                        new.ahead.clear();
+                    }
+                    5 => {
+                        let (first, last) = span(rng(), rng());
+                        assert_eq!(old_of(&old, first, last), new.of(first, last), "step {step}: {first}..{last}");
+                        assert_eq!(old_ahead(&old, first, last), new.ahead_answer(first, last), "step {step}: {first}..{last}");
+                        // Whether one holds it, of any two pages (either order).
+                        let (a, b) = (page(rng()), page(rng()));
+                        let held = old.ahead.iter().any(|&(x, y)| x <= a && b <= y);
+                        assert_eq!(held, new.ahead.holds(a, b), "step {step}: {a}..{b} in {:?}", old.ahead);
+                    }
+                    6 => {
+                        let first = page(rng());
+                        let last = first.saturating_add((rng() % 6) as usize);
+                        let base = first.saturating_sub((rng() % 4) as usize).saturating_add(usize::from(rng() % 8 == 0));
+                        let len = (last.saturating_sub(base) + (rng() % 3) as usize).saturating_sub(1);
+                        let ranged = rng() % 2 == 1;
+                        // Taken at the page's last write, or just before or after it, mostly.
+                        let at = |page: usize| old.written.get(&page).copied().unwrap_or(0);
+                        let mut near = |write: u64| match rng() % 10 {
+                            0 => 0,
+                            1..=5 => write,
+                            6 => write.saturating_sub(1),
+                            7 => write + 1,
+                            _ => rng() % (now + 2),
+                        };
+                        let copied: Vec<u64> = (0..len).map(|i| near(at(base.saturating_add(i)))).collect();
+                        let ranged = if ranged { near(at(first)) } else { 0 };
+                        let known = rng() % 2 == 0;
+                        let same = old_nothing_new(&old, known, first, last, base, &copied, ranged);
+                        let now_same = nothing_new_in(&new, known, first, last, base, &copied, ranged);
+                        assert_eq!(same, now_same, "step {step}: {first}..{last} from {base}");
+                        answers[usize::from(same)] += 1;
+                    }
+                    _ => {
+                        let (page, taken) = (page(rng()), rng() % (now + 2));
+                        assert_eq!(old.old_parts_since(page, taken), new.parts_since(page, taken), "step {step}: {page}");
+                    }
+                }
+            }
+            assert!(answers.iter().all(|&n| n > 30), "both answers looked at: {answers:?}");
+            // Every page, the same.
+            for &page in &pool {
+                assert_eq!(old.written.get(&page).copied().unwrap_or(0), new.written.get(page));
+            }
+            assert_eq!(old_of(&old, 0, usize::MAX), new.of(0, usize::MAX));
+        }
+    }
+
+    /// A range that ends before it begins: the map panicked when asked for
+    /// its pages, and so do the new books; whether one asked ahead holds it
+    /// is answered as before.
+    #[test]
+    fn a_range_backwards_panics_as_before() {
+        let mut old = OldJournal::new();
+        let mut new = Written::new();
+        old.written.insert(5, 1);
+        new.insert(5, 1);
+        assert!(std::panic::catch_unwind(|| old_of(&old, 6, 4)).is_err());
+        assert!(std::panic::catch_unwind(|| new.range(6, 4).count()).is_err());
+        let mut ahead = Ahead::new();
+        ahead.set(vec![(3, 2), (1, 9)]);
+        for (a, b) in [(6, 4), (3, 2), (4, 1), (10, 0), (0, 0), (2, 9), (1, 10)] {
+            assert_eq!(ahead.holds(a, b), [(3, 2), (1, 9)].iter().any(|&(x, y)| x <= a && b <= y), "{a}..{b}");
+        }
     }
 }
 
@@ -4636,7 +4974,7 @@ mod tests {
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
         ask_rest(&ranges);
-        let last = journal().written.get(&(p / PAGE + 1)).copied();
+        let last = Some(journal().written.get(p / PAGE + 1)).filter(|&last| last != 0);
         ask_once_end();
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
         // SAFETY: our allocation.
@@ -4661,11 +4999,11 @@ mod tests {
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
         ask_first(vec![(p, p + 4 * PAGE)]).wait();
-        assert!(journal().written.contains_key(&(p / PAGE + 1)), "the first asking did not note the page written");
+        assert_ne!(journal().written.get(p / PAGE + 1), 0, "the first asking did not note the page written");
         // SAFETY: committed pages of ours.
         unsafe { ((q + 2 * PAGE) as *mut u8).write_volatile(1) };
         assert!(ask_more(&[(p, p + 4 * PAGE), (q, q + 4 * PAGE)]), "a range nobody held was not asked about");
-        assert!(journal().written.contains_key(&(q / PAGE + 2)), "the asking for more did not note the page written");
+        assert_ne!(journal().written.get(q / PAGE + 2), 0, "the asking for more did not note the page written");
         ask_once_end();
         // An empty asking is waited for like any other.
         ask_first(Vec::new()).wait();
