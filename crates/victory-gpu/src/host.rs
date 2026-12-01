@@ -1642,9 +1642,18 @@ const STAMPS: u32 = 4096;
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
+/// [`HostList::states`]: by host copy (its `Arc` pointer), the states the
+/// list starts and ends it in, and the copy. With the hash for addresses of
+/// ours, where std's SipHash was (per-frame review 2026-12-01): asked for
+/// every texture transition a list records. Its order reaches the prelude's
+/// barriers (`HostList::prelude`) and `two_queues::probe`; neither depends
+/// on it (one barrier per copy, in one call, from that entry alone; the
+/// probe sorts what it collects and ORs the rest), and std's order was
+/// random per process anyway.
 type States = std::collections::HashMap<
     usize,
     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
+    std::hash::BuildHasherDefault<AddressHash>,
 >;
 
 /// What a list does with a depth texture that has a colour twin
@@ -2930,8 +2939,12 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
-    /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    /// Textures whose contents the list brings up to date
+    /// ([`HostList::first_use`], [`HostList::used`]): asked for every
+    /// texture a draw reads, and never iterated, so with the hash for
+    /// addresses as the sets above, where std's SipHash was (per-frame
+    /// review 2026-12-01).
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -2986,6 +2999,165 @@ impl Drop for Deferred {
         give_uploads(std::mem::take(&mut self.pooled));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+    }
+}
+
+/// Tests of the per-frame review 2026-12-01's changes to a list's tables
+/// ([`States`], [`Deferred`]): each against the code it replaced.
+#[cfg(test)]
+mod deferred_review {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+
+    /// A seeded xorshift, for the random cases.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// A host copy as `HostList::prelude` reads it from the list's states.
+    struct HostCopy {
+        id: usize,
+        state: AtomicU32,
+        aliased_rt: bool,
+    }
+
+    /// `HostList::prelude`'s two uses of the list's states, as they are
+    /// there, on stand-ins: the aliasing barriers (by copy) and the
+    /// transitions (copy, from, to), in the table's order.
+    fn prelude_barriers<S: std::hash::BuildHasher>(
+        states: &HashMap<usize, (u32, u32, Arc<HostCopy>), S>,
+        copying: &HashMap<usize, u32>,
+    ) -> (Vec<usize>, Vec<(usize, u32, u32)>) {
+        let mut aliasing = Vec::new();
+        for (_, _, copy) in states.values() {
+            if copy.aliased_rt {
+                aliasing.push(copy.id);
+            }
+        }
+        let barriers = states
+            .iter()
+            .filter_map(|(key, (first, last, copy))| {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                let real = if copying.is_empty() {
+                    real
+                } else {
+                    copying.get(key).copied().unwrap_or(real)
+                };
+                (real != *first).then(|| (copy.id, real, *first))
+            })
+            .collect();
+        (aliasing, barriers)
+    }
+
+    /// The prelude gives the same barriers, as a set, and leaves every
+    /// copy in the same state, whether the list's states are hashed with
+    /// std's SipHash or with the hash for addresses: only their order in
+    /// the one call differs, which was random per process before. Random
+    /// lists of up to 300 copies, with and without copies of twins and
+    /// uploads (`copying`) in the prelude.
+    #[test]
+    fn the_prelude_gives_the_same_barriers_whatever_the_hash() {
+        for seed in 1..=40u64 {
+            let mut rng = Rng(0x8EBC_6AF0_9C88_C6E3 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let n = rng.below(300) as usize;
+            // Keys as the list's: the copies' addresses, one each.
+            let copies: Vec<(usize, u32, u32, u32, bool)> = (0..n)
+                .map(|i| {
+                    let state = |rng: &mut Rng| {
+                        [0, 0x8, 0x40 | 0x80, 0x400, 0x800, 0x10][rng.below(6) as usize]
+                    };
+                    (
+                        0x2_6000_0000 + i * 0xC0,
+                        state(&mut rng),
+                        state(&mut rng),
+                        state(&mut rng),
+                        rng.below(5) == 0,
+                    )
+                })
+                .collect();
+            let copying: HashMap<usize, u32> = if rng.below(2) == 0 {
+                HashMap::new()
+            } else {
+                copies
+                    .iter()
+                    .filter(|_| rng.below(4) == 0)
+                    .map(|c| (c.0, 0x400))
+                    .collect()
+            };
+            let run = |sip: bool| {
+                let made: Vec<Arc<HostCopy>> = copies
+                    .iter()
+                    .map(|&(id, real, _, _, aliased_rt)| {
+                        Arc::new(HostCopy {
+                            id,
+                            state: AtomicU32::new(real),
+                            aliased_rt,
+                        })
+                    })
+                    .collect();
+                let entries = copies
+                    .iter()
+                    .zip(&made)
+                    .map(|(&(id, _, first, last, _), copy)| (id, (first, last, copy.clone())));
+                let (mut aliasing, mut barriers) = if sip {
+                    let states: HashMap<_, _> = entries.collect();
+                    prelude_barriers(&states, &copying)
+                } else {
+                    let states: HashMap<_, _, std::hash::BuildHasherDefault<AddressHash>> =
+                        entries.collect();
+                    prelude_barriers(&states, &copying)
+                };
+                aliasing.sort_unstable();
+                barriers.sort_unstable();
+                let left: Vec<u32> = made
+                    .iter()
+                    .map(|c| c.state.load(Ordering::Relaxed))
+                    .collect();
+                (aliasing, barriers, left)
+            };
+            let (old, new) = (run(true), run(false));
+            assert_eq!(new, old, "seed {seed}");
+        }
+    }
+
+    /// The list's set of textures brought up to date answers every
+    /// `first_use` (an insertion) and `used` (a lookup) as with std's hash.
+    #[test]
+    fn the_lists_textures_answer_as_before() {
+        for seed in 1..=8u64 {
+            let mut rng = Rng(0xE703_7ED1_A0B4_28DB ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut old = HashSet::<usize>::new();
+            let mut new = HashSet::<usize, std::hash::BuildHasherDefault<AddressHash>>::default();
+            for step in 0..5000 {
+                // Resource addresses, and `crate::texture::upload_key`s of them.
+                let r = 0x1_8000_0000 + rng.below(200) as usize * 0x140;
+                let key = if rng.below(2) == 0 {
+                    r
+                } else {
+                    1 << 63 | r << 4 | rng.below(16) as usize
+                };
+                let (a, b) = if rng.below(2) == 0 {
+                    (old.insert(key), new.insert(key))
+                } else {
+                    (old.contains(&key), new.contains(&key))
+                };
+                assert_eq!(a, b, "seed {seed} step {step}");
+                assert_eq!(old.len(), new.len());
+            }
+        }
     }
 }
 
