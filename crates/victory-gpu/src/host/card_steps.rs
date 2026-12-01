@@ -28,10 +28,10 @@ use crate::shadow::Shadow;
 /// What is done: a list of ours goes to the card in front of the
 /// submission's lists, in the same call. It copies the bytes read from the
 /// host copy that the flights write into a buffer of ours, and from there
-/// to the destination's host copy (a copy), or the fill's descriptor slot
-/// is pointed at that buffer (a fill; the slot is the fill's alone, the
+/// to the destination's host copy (a copy), or the fill's descriptor slots
+/// are pointed at that buffer (a fill; the slots are the fill's alone, the
 /// root signatures say such descriptors are volatile, and the list that
-/// names it has not gone to the card).
+/// names them has not gone to the card).
 ///
 /// Why that is the value the CPU would have read after the wait. After the
 /// wait title memory holds, for every byte read, what the title wrote, or
@@ -242,8 +242,37 @@ pub(super) enum FillTo {
     /// A descriptor slot that shows the fill's memory, and nothing else does
     /// (title heap, slot): it is made to show our buffer instead.
     Slot(usize, u32),
+    /// The same for several slots, in the order they were asked: tables of
+    /// the list that showed the same bytes, filled once
+    /// (`VICTORY_CONSTANTS_ONCE=1`, [`super::HostList::constants`]). Each is
+    /// made to show our buffer.
+    Slots(Vec<(usize, u32)>),
     /// A buffer the card can write, filled from its beginning.
     Buffer(ID3D12Resource),
+}
+
+impl FillTo {
+    /// `slot` shows the fill's memory too; false, and nothing changed, for
+    /// a buffer.
+    pub(super) fn add_slot(&mut self, slot: (usize, u32)) -> bool {
+        match self {
+            FillTo::Slot(heap, index) => *self = FillTo::Slots(vec![(*heap, *index), slot]),
+            FillTo::Slots(slots) => slots.push(slot),
+            FillTo::Buffer(_) => return false,
+        }
+        true
+    }
+
+    /// Each descriptor slot that shows the fill's memory (title heap,
+    /// slot), in the order they were asked: those the card makes show its
+    /// bytes. None for a buffer.
+    pub(super) fn each_slot(&self, mut each: impl FnMut(usize, u32)) {
+        match self {
+            FillTo::Slot(heap, index) => each(*heap, *index),
+            FillTo::Slots(slots) => slots.iter().for_each(|&(heap, index)| each(heap, index)),
+            FillTo::Buffer(_) => {}
+        }
+    }
 }
 
 /// Title memory something in the air writes: the host copy it goes through
@@ -837,10 +866,9 @@ fn show_placed(
         let Does::Fill { src, len, .. } = does[i] else {
             continue;
         };
-        let slot = match fills[i] {
-            Some(FillTo::Slot(heap, index)) => Some((heap, index)),
-            _ => None,
-        };
+        // Its slots: one, or more where tables of its list showed the same
+        // bytes (`VICTORY_CONSTANTS_ONCE=1`); none for a buffer.
+        let slots = fills[i].as_ref().filter(|to| !matches!(to, FillTo::Buffer(_)));
         let placed = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[p].0).and_then(|list| {
             match list.deferred().copies.get(steps[p].1) {
                 Some(Step::Placed(placed)) => Some((placed.shadow.clone(), matches!(placed.waits(written), place::Waits::Yes))),
@@ -848,14 +876,22 @@ fn show_placed(
             }
         });
         let view = (len as u64).min(64 << 10).next_multiple_of(ALIGN);
-        match (slot, placed) {
-            (Some((heap, index)), Some((shadow, false)))
+        match (slots, placed) {
+            (Some(slots), Some((shadow, false)))
                 if !shadow.in_place()
                     && shadow.gpu(src as u64).is_multiple_of(ALIGN)
                     && shadow.offset(src as u64) + view <= shadow.width() =>
             {
                 let gpu = shadow.gpu(src as u64);
-                shown.push(Shown { heap, index, shadow, gpu, len: len as u32 });
+                slots.each_slot(|heap, index| {
+                    shown.push(Shown {
+                        heap,
+                        index,
+                        shadow: shadow.clone(),
+                        gpu,
+                        len: len as u32,
+                    });
+                });
             }
             _ => return Err("a fill behind a copy at its place cannot be shown that copy's bytes"),
         }
@@ -1123,9 +1159,23 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fills[i].clone() {
-                    Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
-                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
+                _ => match &fills[i] {
+                    Some(FillTo::Slot(heap, index)) => To::Slot(*heap, *index),
+                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer.clone()),
+                    // A fill several slots show (`VICTORY_CONSTANTS_ONCE=1`):
+                    // each of them, at the same place of the buffer between.
+                    Some(slots @ FillTo::Slots(_)) => {
+                        slots.each_slot(|heap, index| {
+                            ops.push(Op {
+                                from: (from.clone(), src),
+                                len,
+                                at,
+                                level,
+                                to: To::Slot(heap, index),
+                            });
+                        });
+                        continue;
+                    }
                     None => continue,
                 },
             };
@@ -1875,12 +1925,66 @@ mod tests {
         (does, steps)
     }
 
-    /// A fill's slot, as the tests can compare it (no buffer is made here).
-    fn slot_of(to: &Option<FillTo>) -> Option<Option<(usize, u32)>> {
+    /// A fill's slots, as the tests can compare them (no buffer is made
+    /// here).
+    fn slot_of(to: &Option<FillTo>) -> Option<Option<Vec<(usize, u32)>>> {
         to.as_ref().map(|to| match to {
-            FillTo::Slot(heap, index) => Some((*heap, *index)),
+            FillTo::Slot(heap, index) => Some(vec![(*heap, *index)]),
+            FillTo::Slots(slots) => Some(slots.clone()),
             FillTo::Buffer(_) => None,
         })
+    }
+
+    /// `show_placed`'s and `Host::take_steps`'s slot of a fill before
+    /// `VICTORY_CONSTANTS_ONCE` (mandy 357c71023; upstream review
+    /// 2026-12-01): the one a `FillTo::Slot` names.
+    fn old_slot(to: &Option<FillTo>) -> Option<(usize, u32)> {
+        match *to {
+            Some(FillTo::Slot(heap, index)) => Some((heap, index)),
+            _ => None,
+        }
+    }
+
+    /// The slots of a fill are those it was made with and those added after,
+    /// in that order, each once: what `show_placed` and `Host::take_steps`
+    /// point at the fill's bytes. Of a fill with one slot, the one slot the
+    /// code before took ([`old_slot`]), and nothing of none.
+    #[test]
+    fn a_fills_slots_are_every_one_added_in_order() {
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let slots_of = |to: &FillTo| {
+            let mut all = Vec::new();
+            to.each_slot(|heap, index| all.push((heap, index)));
+            all
+        };
+        for round in 0..2000 {
+            let first = (0x5_0000_0000 + next(4) as usize * 0x1000, next(4096) as u32);
+            let mut to = FillTo::Slot(first.0, first.1);
+            assert_eq!(
+                slots_of(&to),
+                [old_slot(&Some(to.clone())).unwrap()],
+                "round {round}"
+            );
+            let mut wanted = vec![first];
+            for _ in 0..next(6) {
+                let slot = (0x5_0000_0000 + next(4) as usize * 0x1000, next(4096) as u32);
+                assert!(to.add_slot(slot), "round {round}");
+                wanted.push(slot);
+            }
+            assert_eq!(slots_of(&to), wanted, "round {round}");
+            assert_eq!(
+                slot_of(&Some(to.clone())),
+                Some(Some(wanted)),
+                "round {round}"
+            );
+        }
+        assert_eq!(old_slot(&None), None);
     }
 
     /// Random submissions of up to six lists, some named twice, of copies,

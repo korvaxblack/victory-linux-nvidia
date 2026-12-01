@@ -611,7 +611,7 @@ class Playtest(unittest.TestCase):
             "cardall": ["VICTORY_CARD_ALL=1"], "waterlight0": ["VICTORY_WATER_LIGHT=0"],
             "hostfloat": ["VICTORY_HOST_FLOAT=1"], "floatshort": ["VICTORY_MINMAX_NONZERO=1", "VICTORY_MED3_CLAMP=1"],
             "shadowlit": ["VICTORY_SHADOW_RAYS_LIT=1"], "fenceglobal0": ["VICTORY_UAV_FENCE_GLOBAL=0"],
-            "twinbias": ["VICTORY_TWIN_BIAS=1"],
+            "twinbias": ["VICTORY_TWIN_BIAS=1"], "constonce": ["VICTORY_CONSTANTS_ONCE=1"],
         }
         for name, switches in batch.items():
             self.assertEqual(runs[name], switches, name)
