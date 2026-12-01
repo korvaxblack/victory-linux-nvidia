@@ -22,6 +22,18 @@
 //! ([`super::lds_bounds`]) and the group's first thread's set-up of shared memory
 //! ([`Lower::first_thread_init`]), and a lane read of what a whole-wave section left takes the
 //! section's value as the other forms do.
+//!
+//! Made exact in more of the console's code after mandy #2662 (e10e9d007, 55c6dcbb2,
+//! 53a6ec172), 0bc6e21a1 and 9899a9801: LDS accesses of two to four dwords, `2st64` pairs,
+//! bytes and halves, atomics with the old value back and the compare-and-store
+//! ([`Lower::paired_lds`]); one console lane's value read in a whole-wave section
+//! (`wave::Shape::Lane`) and a scalar parked in a lane ([`Lower::paired_cross`]); programs
+//! counted in threads, each lane inside the count or not on its own
+//! ([`Lower::paired_counted`]); and groups of several waves that branch, their LDS accesses
+//! fenced ([`Lower::paired_inst`]). mandy's other changes there, to the forms every program
+//! takes (its loop regions, `LOOPS_WAVE` on by default, partial groups in `host_wide` loops,
+//! a lane read in a section in every form) are not taken: a program no one names translates
+//! as before.
 
 use super::*;
 
@@ -33,16 +45,67 @@ pub(in super::super) fn accesses_lds(inst: &Inst) -> bool {
         && !name.contains("permute")
 }
 
-/// The LDS operations the paired form lowers ([`Lower::paired_lds`]).
-pub(in super::super) fn supports_paired_lds(name: &str) -> bool {
-    matches!(
-        name,
-        "ds_read_b32" | "ds_write_b32" | "ds_read2_b32" | "ds_write2_b32"
-    ) || paired_rmw(name).is_some()
+/// Sub-dword LDS reads and writes (`ds_read_u8`/`_i8`/`_u16`/`_i16`, `ds_write_b8`/`_b16`
+/// and their `_d16` / `_d16_hi` forms): their bit width and base mnemonic.
+fn paired_subdword(name: &str) -> Option<(u32, &str)> {
+    let base = name.trim_end_matches("_hi").trim_end_matches("_d16");
+    let bits = match base {
+        "ds_read_u8" | "ds_read_i8" | "ds_write_b8" => 8u32,
+        "ds_read_u16" | "ds_read_i16" | "ds_write_b16" => 16,
+        _ => return None,
+    };
+    let ok = base == name
+        || name.ends_with("_d16") && base.starts_with("ds_read")
+        || name.ends_with("_d16_hi");
+    ok.then_some((bits, base))
 }
 
-/// The LDS atomics without a returned value the paired form takes: each lane's is a host
-/// atomic of its own, and these integer operations give the same dword in any order
+/// The LDS operations the paired form lowers ([`Lower::paired_lds`]): reads and writes of one
+/// to four dwords (in pairs too, the `st64` ones 64 elements apart: [`paired_elements`]),
+/// sub-dword reads and writes ([`paired_subdword`]), the atomics of [`paired_rmw`] with or
+/// without the old value back (`_rtn`), and `ds_cmpst_rtn_b32`. Each lane's atomic is a host
+/// atomic of its own, in an order among the lanes the console may take too (the decal heap's
+/// relocations: a slot counter and a compare-and-store loop). (ProjectLeonida/mandy 0bc6e21a1
+/// and #2662, after voidopcode/vilocity add4873 and TaynanGT/Vice-Tay 5e588e8.)
+pub(in super::super) fn supports_paired_lds(name: &str) -> bool {
+    paired_elements(name, 0, 0).is_some()
+        || name == "ds_cmpst_rtn_b32"
+        || paired_subdword(name).is_some()
+        || paired_rmw(&name.replace("_rtn", "")).is_some()
+}
+
+/// The (byte offset, dwords) of each element of a dword read or write the paired form takes,
+/// from the instruction's offsets: one of one to four dwords (`_b32` to `_b128`), or the two
+/// of a `2` form (`_b32`, `_b64`), whose offsets count elements (64 of them in the `st64`
+/// forms), as the other forms take them (`Lower::ds`). None for any other operation.
+pub(super) fn paired_elements(name: &str, offset0: u8, offset1: u8) -> Option<Vec<(u32, u32)>> {
+    let rest = name
+        .strip_prefix("ds_read")
+        .or(name.strip_prefix("ds_write"))?;
+    let width = match rest.rsplit('_').next() {
+        Some("b32") => 1,
+        Some("b64") => 2,
+        Some("b96") => 3,
+        Some("b128") => 4,
+        _ => return None,
+    };
+    Some(match rest {
+        "_b32" | "_b64" | "_b96" | "_b128" => {
+            vec![(u32::from(offset0) | u32::from(offset1) << 8, width)]
+        }
+        "2_b32" | "2_b64" | "2st64_b32" | "2st64_b64" => {
+            let scale = 4 * width * if rest.contains("st64") { 64 } else { 1 };
+            vec![
+                (u32::from(offset0) * scale, width),
+                (u32::from(offset1) * scale, width),
+            ]
+        }
+        _ => return None,
+    })
+}
+
+/// The LDS atomics the paired form takes, with or without the old value back: each lane's is
+/// a host atomic of its own, and these integer operations give the same dword in any order
 /// (`ds_add_u32`: counters; `ds_min_u32`, `ds_max_u32`: a tile's bounds; `ds_or_b32`: flags).
 fn paired_rmw(name: &str) -> Option<Rmw> {
     Some(match name {
@@ -92,11 +155,44 @@ pub(super) fn lane_scalars(p: &Program, res: &Resources) -> HashSet<Value> {
 }
 
 impl<'a> Lower<'a> {
-    /// An LDS access of the paired form, of the lane being lowered: `ds_read_b32`,
-    /// `ds_write_b32`, their `2` forms and the atomics of [`paired_rmw`], guarded by EXEC.
-    /// With `bound` (the program's own dwords, where [`super::lds_bounds`] asks for them) a
-    /// dword outside reads 0 and is not written, as on the console; its place is taken as the
-    /// last dword inside, as the other forms do. Without it every address is taken as inside.
+    /// The LDS dword at `bytes` past `address` in the paired form, and whether the lane being
+    /// lowered reaches it: its EXEC `guard` and, with `bound` (the program's own dwords, where
+    /// [`super::lds_bounds`] asks for them), the dword inside them. A place outside is taken as
+    /// the last dword inside, as the other forms do; without `bound` every place as inside.
+    fn paired_dword(
+        &mut self,
+        address: V,
+        bytes: u32,
+        guard: Option<V>,
+        bound: Option<u32>,
+    ) -> (V, Option<V>) {
+        let c = self.cur;
+        let off = self.s.m.i32(bytes);
+        let at = self.s.m.bin(c, Bin::Add, address, off);
+        let two = self.s.m.i32(2);
+        let index = self.s.m.bin(c, Bin::LShr, at, two);
+        match bound {
+            Some(dwords) if dwords > 0 => {
+                let end = self.s.m.i32(dwords);
+                let inside = self.s.m.cmp(c, pred::IULT, index, end);
+                let last = self.s.m.i32(dwords - 1);
+                let index = self.s.m.select(c, inside, index, last);
+                let on = guard.map_or(inside, |g| self.s.m.bin(c, Bin::And, g, inside));
+                (index, Some(on))
+            }
+            _ => (index, guard),
+        }
+    }
+
+    /// An LDS access of the paired form, of the lane being lowered ([`supports_paired_lds`]),
+    /// guarded by EXEC: each dword a read or write takes ([`paired_elements`]) on its own, a
+    /// byte or half within its dword (a write as two atomics, clearing and setting its bits, so
+    /// that the other lane writing another part of the dword keeps it), an atomic with its old
+    /// value back where it asks for it (a subtract as a compare-exchange loop,
+    /// [`Lower::lds_subtrahend`]). With `bound` ([`Self::paired_dword`]) a dword outside the
+    /// program's own reads 0 and is not written, as on the console. (ProjectLeonida/mandy
+    /// #2662, 0bc6e21a1 and 9899a9801; after TaynanGT/Vice-Tay 5e588e8, fxceless/victory-fork
+    /// and voidopcode/vilocity add4873.)
     pub(super) fn paired_lds(
         &mut self,
         inst: &Inst,
@@ -118,68 +214,152 @@ impl<'a> Lower<'a> {
         if !supports_paired_lds(name) {
             return Err("an LDS operation the paired form does not take");
         }
-        let pair = matches!(name, "ds_read2_b32" | "ds_write2_b32");
-        let offsets = if pair {
-            [u32::from(*offset0) * 4, u32::from(*offset1) * 4]
-        } else {
-            [u32::from(*offset0) | u32::from(*offset1) << 8, 0]
+        let offset = u32::from(*offset0) | u32::from(*offset1) << 8;
+        let dst = match *dst {
+            Some(Operand::Vector { reg, .. }) => Some(reg),
+            _ => None,
         };
-        let read = name.starts_with("ds_read");
-        let rmw = paired_rmw(name);
-        let dst = if read {
-            let Some(Operand::Vector { reg, .. }) = dst else {
-                return Err("an LDS result");
-            };
-            Some(*reg)
-        } else {
-            None
-        };
-        for (n, offset) in offsets
-            .into_iter()
-            .take(if pair { 2 } else { 1 })
-            .enumerate()
-        {
-            let value = if read {
-                None
-            } else {
-                Some(self.vgprs(inst, data.get(n).ok_or("an LDS write")?, 1)?[0])
-            };
+        if let Some((bits, base)) = paired_subdword(name) {
+            // (naturally aligned: never across two dwords)
+            let (index, on) = self.paired_dword(address, offset, guard, bound);
             let c = self.cur;
             let off = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, address, off);
-            let two = self.s.m.i32(2);
-            let index = self.s.m.bin(c, Bin::LShr, at, two);
-            let (index, on) = match bound {
-                Some(dwords) if dwords > 0 => {
-                    let end = self.s.m.i32(dwords);
-                    let inside = self.s.m.cmp(c, pred::IULT, index, end);
-                    let last = self.s.m.i32(dwords - 1);
-                    let index = self.s.m.select(c, inside, index, last);
-                    let on = guard.map_or(inside, |g| self.s.m.bin(c, Bin::And, g, inside));
-                    (index, Some(on))
+            let three = self.s.m.i32(3);
+            let byte = self.s.m.bin(c, Bin::And, at, three);
+            let sh = self.s.m.bin(c, Bin::Shl, byte, three);
+            let mask = self.s.m.i32((1u32 << bits) - 1);
+            if name.starts_with("ds_read") {
+                let reg = dst.ok_or("an LDS result")?;
+                let join = self.begin_guarded(on);
+                let lds = self.s.lds();
+                let ptr = self.s.m.element(self.cur, lds, index);
+                let loaded = self.s.m.load(self.cur, ptr);
+                let zero = self.s.m.i32(0);
+                let w = self.end_guarded(join, &[(loaded, zero)])[0];
+                let c = self.cur;
+                let x = self.s.m.bin(c, Bin::LShr, w, sh);
+                let x = if base.contains("_i") {
+                    let k = self.s.m.i32(32 - bits);
+                    let x = self.s.m.bin(c, Bin::Shl, x, k);
+                    self.s.m.bin(c, Bin::AShr, x, k)
+                } else {
+                    self.s.m.bin(c, Bin::And, x, mask)
+                };
+                // (`_d16` fills the register's low half, `_d16_hi` its high half, and keeps
+                // the other)
+                let x = if base == name {
+                    x
+                } else {
+                    let old = match inst.read(Reg::V(reg)) {
+                        Some(v) => self.i32_of(v)?,
+                        None => self.s.m.i32(0),
+                    };
+                    let half = self.s.m.i32(0xFFFF);
+                    let x = self.s.m.bin(c, Bin::And, x, half);
+                    let (x, keep) = if name.ends_with("_hi") {
+                        let k16 = self.s.m.i32(16);
+                        (self.s.m.bin(c, Bin::Shl, x, k16), half)
+                    } else {
+                        (x, self.s.m.i32(0xFFFF_0000))
+                    };
+                    let old = self.s.m.bin(c, Bin::And, old, keep);
+                    self.s.m.bin(c, Bin::Or, old, x)
+                };
+                self.write(inst, Reg::V(reg), x, guard);
+            } else {
+                let mut x = self.vgprs(inst, data.first().ok_or("an LDS write")?, 1)?[0];
+                if name != base {
+                    // (`_d16_hi`: the data's high half)
+                    let k16 = self.s.m.i32(16);
+                    x = self.s.m.bin(c, Bin::LShr, x, k16);
                 }
-                _ => (index, guard),
+                let x = self.s.m.bin(c, Bin::And, x, mask);
+                let x = self.s.m.bin(c, Bin::Shl, x, sh);
+                let m = self.s.m.bin(c, Bin::Shl, mask, sh);
+                let ones = self.s.m.i32(u32::MAX);
+                let keep = self.s.m.bin(c, Bin::Xor, m, ones);
+                let join = self.begin_guarded(on);
+                let lds = self.s.lds();
+                let ptr = self.s.m.element(self.cur, lds, index);
+                self.s.m.atomic(self.cur, Rmw::And, ptr, keep);
+                self.s.m.atomic(self.cur, Rmw::Or, ptr, x);
+                self.end_guarded(join, &[]);
+            }
+            return Ok(());
+        }
+        let rmw = paired_rmw(&name.replace("_rtn", ""));
+        let cmpst = name == "ds_cmpst_rtn_b32";
+        if cmpst || rmw.is_some() {
+            let back = if name.contains("_rtn") {
+                Some(dst.ok_or("an LDS result")?)
+            } else {
+                None
             };
+            let value = self.vgprs(inst, data.first().ok_or("an LDS atomic")?, 1)?[0];
+            // (the compare-and-store: compared with data0, data1 stored)
+            let new = if cmpst {
+                Some(self.vgprs(inst, data.get(1).ok_or("an LDS compare-and-store")?, 1)?[0])
+            } else {
+                None
+            };
+            let (index, on) = self.paired_dword(address, offset, guard, bound);
             let join = self.begin_guarded(on);
             let lds = self.s.lds();
             let ptr = self.s.m.element(self.cur, lds, index);
-            if let Some(value) = value {
-                if let Some(op) = rmw {
-                    self.s.m.atomic(self.cur, op, ptr, value);
-                } else {
-                    self.s.m.store(self.cur, ptr, value);
+            let old = match (new, rmw) {
+                (Some(new), _) => self.s.m.cmpxchg(self.cur, ptr, value, new),
+                // (a subtract is a compare-exchange loop: `Lower::lds_subtrahend`)
+                (None, Some(op)) => match self.lds_subtrahend(op, value) {
+                    Some(x) => self.lds_int_sub(ptr, x),
+                    None => self.s.m.atomic(self.cur, op, ptr, value),
+                },
+                (None, None) => return Err("a paired LDS atomic"),
+            };
+            match back {
+                Some(reg) => {
+                    let zero = self.s.m.i32(0);
+                    let result = self.end_guarded(join, &[(old, zero)])[0];
+                    self.write(inst, Reg::V(reg), result, guard);
                 }
+                None => {
+                    self.end_guarded(join, &[]);
+                }
+            }
+            return Ok(());
+        }
+        let elements = paired_elements(name, *offset0, *offset1).ok_or("a paired LDS operation")?;
+        if name.starts_with("ds_read") {
+            let reg = dst.ok_or("an LDS result")?;
+            let mut n = 0u8;
+            for (bytes, w) in elements {
+                for k in 0..w {
+                    let (index, on) = self.paired_dword(address, bytes + 4 * k, guard, bound);
+                    let join = self.begin_guarded(on);
+                    let lds = self.s.lds();
+                    let ptr = self.s.m.element(self.cur, lds, index);
+                    let loaded = self.s.m.load(self.cur, ptr);
+                    let zero = self.s.m.i32(0);
+                    let result = self.end_guarded(join, &[(loaded, zero)])[0];
+                    self.write(inst, Reg::V(reg + n), result, guard);
+                    n += 1;
+                }
+            }
+        } else {
+            let mut stores = Vec::new();
+            for (e, (bytes, w)) in elements.into_iter().enumerate() {
+                let vals = self.vgprs(inst, data.get(e).ok_or("an LDS write")?, w as u8)?;
+                for (k, x) in vals.into_iter().enumerate() {
+                    stores.push((bytes + 4 * k as u32, x));
+                }
+            }
+            for (bytes, x) in stores {
+                let (index, on) = self.paired_dword(address, bytes, guard, bound);
+                let join = self.begin_guarded(on);
+                let lds = self.s.lds();
+                let ptr = self.s.m.element(self.cur, lds, index);
+                self.s.m.store(self.cur, ptr, x);
                 self.end_guarded(join, &[]);
-            } else {
-                let result = self.s.m.load(self.cur, ptr);
-                let zero = self.s.m.i32(0);
-                let result = self.end_guarded(join, &[(result, zero)])[0];
-                self.write(
-                    inst,
-                    Reg::V(dst.ok_or("an LDS result")? + n as u8),
-                    result,
-                    guard,
-                );
             }
         }
         Ok(())
@@ -201,6 +381,7 @@ impl<'a> Lower<'a> {
         std::mem::swap(&mut self.handles, &mut t.handles);
         std::mem::swap(&mut self.strides, &mut t.strides);
         std::mem::swap(&mut self.clane, &mut t.clane);
+        std::mem::swap(&mut self.partial_active, &mut t.partial_active);
         self.upper = !self.upper;
     }
 
@@ -232,9 +413,46 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The paired form of a program dispatched by a count of threads (`counted_in_threads`):
+    /// each console lane of the thread is inside the count or not on its own, its own
+    /// `partial_active` ([`Self::swap_lanes`]), and every thread stays, for the group barriers
+    /// before LDS accesses and the host wave's wave-wide branches, which need every thread.
+    /// The count is of the console's group, `x` of each lane's console thread.
+    /// (ProjectLeonida/mandy #2662, e10e9d007.)
+    pub(super) fn paired_counted(&mut self) -> Result<(), Stop> {
+        let StageIo::Cs(cs) = self.x.native.io else {
+            return Err(unsupported(0, "a paired program outside compute"));
+        };
+        let original = self.s.entry;
+        let width = cs.threads[0];
+        let limit = self.host_word(
+            RootType::Other(super::super::shader::USER_DISPATCH_THREADS_X),
+            0,
+            width,
+        );
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        let width = self.s.m.i32(width);
+        let first = self.s.m.bin(original, Bin::Mul, group, width);
+        let zero = self.s.m.i32(0);
+        let all = self.s.m.cmp(original, pred::EQ, limit, zero);
+        self.both(|l| {
+            let Val::I32(thread) = l.thread_id(0) else {
+                return Err("a paired thread id");
+            };
+            let x = l.s.m.bin(original, Bin::Add, first, thread);
+            let inside = l.s.m.cmp(original, pred::IULT, x, limit);
+            l.partial_active = Some(l.s.m.bin(original, Bin::Or, all, inside));
+            Ok(())
+        })
+        .map_err(|why| unsupported(0, why))?;
+        Ok(())
+    }
+
     /// `on` for a lane of a mask the structure tracks, with the lanes past a count of threads
-    /// left out (none in the paired form, which takes no program counted in threads).
-    fn launched(&mut self, at: usize, on: V, mask: Value) -> V {
+    /// left out (each lane's own: [`Self::paired_counted`]).
+    pub(super) fn launched(&mut self, at: usize, on: V, mask: Value) -> V {
         match self.partial_active {
             Some(a) if self.x.st.active.contains(&mask) => self.s.m.bin(at, Bin::And, on, a),
             _ => on,
@@ -288,7 +506,23 @@ impl<'a> Lower<'a> {
         if accesses_lds(inst) {
             let write = !name.starts_with("ds_read");
             if write || self.lds_last != Some(false) {
-                self.group_sync(self.cur);
+                if self.halves.is_some() && self.x.p.blocks.len() > 1 {
+                    // A group of several host waves that branch (`emit::barriers_on_every_way`:
+                    // they meet only at the title's barriers): a group barrier here would meet
+                    // another wave's at another place (the decal heap's relocations walk the
+                    // heap each wave in its own loop), and the host wave is the whole console
+                    // wave, every branch the wave's. A fence of the group's memory alone keeps
+                    // the host compiler from moving the access past another lane's, or keeping
+                    // an LDS dword in a register. (ProjectLeonida/mandy 0bc6e21a1, after
+                    // voidopcode/vilocity add4873; there for every group of several waves, here
+                    // for those that branch: a straight program's waves keep the barrier they
+                    // had.)
+                    let (fence, void) = (self.s.m.i32(8), self.s.t.void);
+                    self.s
+                        .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+                } else {
+                    self.group_sync(self.cur);
+                }
             }
             self.lds_last = Some(write);
         }
@@ -315,8 +549,25 @@ impl<'a> Lower<'a> {
     /// The paired form: an instruction that reads other lanes of the console wave, any of its
     /// 64: `v_readlane_b32` and `v_readfirstlane_b32` (scalar results, the same in both lanes of
     /// the thread), and `ds_bpermute_b32`, which stays within its own 32-lane half on GFX10.
-    /// Lane n and lane n + 32 are the lower and the upper lane of host lane n.
+    /// Lane n and lane n + 32 are the lower and the upper lane of host lane n. A lane past a
+    /// count of threads ([`Self::paired_counted`]) is no first lane and gives a permute 0, as
+    /// one outside EXEC.
     fn paired_cross(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        if inst.name() == "v_readlane_b32"
+            && let Some(&source) = self.x.res.restored_lanes.get(&(b, i))
+        {
+            // A uniform scalar the program parked in one lane of a scratch VGPR, read back
+            // (`Resources::restored_lanes`): the scalar, as the other forms take it
+            // (`Self::valu`), in both lanes. (ProjectLeonida/mandy #2662, 55c6dcbb2.)
+            self.both(|l| {
+                let word = match source {
+                    crate::resource::Moved::Value(v) => l.i32_of(v)?,
+                    crate::resource::Moved::Const(k) => l.s.m.i32(k),
+                };
+                l.write_i(inst, word, None)
+            })?;
+            return Ok(());
+        }
         self.cross_lane(false)?;
         let c = self.cur;
         let (k31, k32, z) = (self.s.m.i32(31), self.s.m.i32(32), self.s.m.i32(0));
@@ -357,7 +608,7 @@ impl<'a> Lower<'a> {
             "v_readfirstlane_b32" => {
                 let [(lo, in_lo), (hi, in_hi)] = self.both(|l| {
                     let x = l.src(inst, 0)?;
-                    let guard = l.guard(b, i)?;
+                    let guard = l.effect_guard(b, i)?;
                     Ok(l.first_lane(x, guard))
                 })?;
                 // the first lane in EXEC is a lower one if there is one; with none, lane 0
@@ -384,7 +635,7 @@ impl<'a> Lower<'a> {
                 let [(from_lo, x_lo, g_lo), (from_hi, x_hi, g_hi)] = self.both(|l| {
                     let at = l.vgprs(inst, addr, 1)?[0];
                     let x = l.vgprs(inst, data, 1)?[0];
-                    let guard = l.guard(b, i)?;
+                    let guard = l.effect_guard(b, i)?;
                     let (o, two) = (l.s.m.i32(offset), l.s.m.i32(2));
                     let at = l.s.m.bin(c, Bin::Add, at, o);
                     let from = l.s.m.bin(c, Bin::LShr, at, two);
@@ -463,7 +714,7 @@ impl<'a> Lower<'a> {
             Shape::ActiveF64(lo, hi, mask, high) => {
                 self.paired_f64_constant_sum(b, start, lo, hi, mask, high)
             }
-            sh @ (Shape::Active(..) | Shape::Prefix(..)) => self.paired_shape(sh),
+            sh @ (Shape::Active(..) | Shape::Prefix(..) | Shape::Lane(..)) => self.paired_shape(sh),
             sh => self.both(|l| l.shape(sh, false)),
         }
     }
@@ -492,6 +743,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let [lo_on, hi_on] = self.both(|l| {
             let on = l.boolean(m, c)?;
+            let on = l.launched(c, on, mask);
             let (one, zero) = (l.s.m.i32(1), l.s.m.i32(0));
             Ok(l.s.m.select(c, on, one, zero))
         })?;
@@ -676,6 +928,16 @@ impl<'a> Lower<'a> {
     /// fxceless #1419); not taken here.
     fn paired_shape(&mut self, shape: super::super::wave::Shape) -> Result<[V; 2], Why> {
         use super::super::wave::{Op, Shape};
+        if let Shape::Lane(src, lane) = shape {
+            // One console lane's value in every lane (a `v_readlane_b32` broadcast inside the
+            // section): host lane `lane & 31`'s lower or upper value. (ProjectLeonida/mandy
+            // #2662, after edsuuu/VI-BR-PORT cf3394b and TaynanGT/Vice-Tay 5e588e8.)
+            self.cross_lane(false)?;
+            let [lo, hi] = self.both(|l| l.i32_of(src))?;
+            let k = self.s.m.i32(lane & 31);
+            let r = self.read_lane(if lane < 32 { lo } else { hi }, k);
+            return Ok([r, r]);
+        }
         let (op, src, mask, ident, prefix) = match shape {
             Shape::ActiveF64(..) => return Err("a paired FP64 reduction"),
             Shape::Prefix(Op::AddF | Op::AddH | Op::MinF | Op::MaxF, ..) => {
@@ -911,16 +1173,21 @@ fn exact_f64_terms_sum_alike_in_any_order() {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::paired_lower_tests::{NAMED, emitted, lane_read};
+    use super::super::super::paired_lower_tests::{
+        NAMED, emitted, emitted_on, lane_broadcast_in_a_section, lane_read, lds_subtracts,
+    };
+    use crate::native::NativeProgram;
 
     thread_local! {
         /// The host lanes the lane reads of the last lowering read, where they are constants.
         static READS: std::cell::RefCell<Vec<Option<u32>>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The `atomicrmw` operations and the `cmpxchg` count of the last lowering.
+        static ATOMICS: std::cell::RefCell<(Vec<super::Rmw>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
     }
 
-    /// The host lanes `v_readlane_b32` of console lane `lane` reads in the paired form (one
-    /// read of the lower lanes' value and one of the upper lanes').
-    fn host_lanes(lane: u32) -> Vec<Option<u32>> {
+    /// The host lanes the lane reads of `native` read in the paired form, where they are
+    /// constants.
+    fn host_lanes_of(native: &NativeProgram) -> Vec<Option<u32>> {
         super::super::tests::INSPECT_OFFSETS.set(Some(|m| {
             let lanes = m
                 .call_args("dx.op.waveReadLaneAt.i32")
@@ -928,10 +1195,60 @@ mod tests {
                 .collect();
             READS.set(lanes);
         }));
-        let (_, did) = emitted(&lane_read(lane), NAMED);
+        let (_, did) = emitted(native, NAMED);
         assert!(matches!(did, Some(Ok((Some(32), 0)))), "{did:?}");
         assert!(super::super::tests::INSPECT_OFFSETS.get().is_none(), "the paired form was lowered");
         READS.take()
+    }
+
+    /// The host lanes `v_readlane_b32` of console lane `lane` reads in the paired form (one
+    /// read of the lower lanes' value and one of the upper lanes').
+    fn host_lanes(lane: u32) -> Vec<Option<u32>> {
+        host_lanes_of(&lane_read(lane))
+    }
+
+    /// A broadcast of one lane inside a whole-wave section (`wave::Shape::Lane`) reads that
+    /// lane's host lane alone, of the lower or the upper value (ProjectLeonida/mandy #2662).
+    #[test]
+    fn a_lane_broadcast_in_a_section_reads_that_lane() {
+        for lane in [0, 19, 37, 63] {
+            let reads = host_lanes_of(&lane_broadcast_in_a_section(lane));
+            assert!(!reads.is_empty(), "lane {lane}");
+            assert!(
+                reads.iter().all(|&r| r == Some(lane & 31)),
+                "lane {lane}: {reads:?}"
+            );
+        }
+    }
+
+    /// The `atomicrmw` operations and the `cmpxchg` count of `native` lowered on a host of
+    /// `host_wave`-lane waves, named for the paired form or not.
+    fn atomics_of(native: &NativeProgram, named: bool, host_wave: u32) -> (Vec<super::Rmw>, usize) {
+        super::super::tests::INSPECT_OFFSETS.set(Some(|m| ATOMICS.set(m.atomics())));
+        let (shader, _) = emitted_on(native, if named { NAMED } else { None }, host_wave);
+        shader.expect("translated");
+        assert!(
+            super::super::tests::INSPECT_OFFSETS.get().is_none(),
+            "lowered"
+        );
+        ATOMICS.take()
+    }
+
+    /// `ds_sub_u32`, and `ds_add_u32` of `0 - x`, are a compare-exchange loop and no atomic
+    /// subtract, which NVIDIA's compiler refuses on group-shared memory (ProjectLeonida/mandy
+    /// 9899a9801): in the paired form one loop for each lane of the thread, in the other forms
+    /// one.
+    #[test]
+    fn an_lds_subtract_is_a_compare_exchange_loop() {
+        for negated in [false, true] {
+            let native = lds_subtracts(negated);
+            let (ops, exchanges) = atomics_of(&native, true, 32);
+            assert!(ops.is_empty(), "paired, negated {negated}: {ops:?}");
+            assert_eq!(exchanges, 2, "paired, negated {negated}");
+            let (ops, exchanges) = atomics_of(&native, false, 64);
+            assert!(ops.is_empty(), "negated {negated}: {ops:?}");
+            assert_eq!(exchanges, 1, "negated {negated}");
+        }
     }
 
     /// Lane 37 is host lane 5's upper lane; so is lane 101 on the console, whose wave of 64

@@ -646,6 +646,7 @@ struct LaneState {
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     strides: HashMap<(usize, Site, u8), V>,
     clane: Option<V>,
+    partial_active: Option<V>,
 }
 
 /// One look in the directory of title memory ([`Lower::memory_near`]): what
@@ -3121,6 +3122,13 @@ impl<'a> Lower<'a> {
         let (op, src, mask, ident, prefix) = match shape {
             Shape::K(k) => return Ok(self.s.m.i32(k)),
             Shape::Value(v) => return self.i32_of(v),
+            // One console lane's value in every lane (a `v_readlane_b32` broadcast): the paired
+            // form reads that lane (`paired_shape`); here it stays a step the simulation does not
+            // follow, as before the shape was known, so a program no one names translates as it
+            // did. (ProjectLeonida/mandy #2662 reads it in every form.)
+            Shape::Lane(..) => {
+                return Err("a whole-wave section step the simulation does not follow");
+            }
             Shape::Active(op, src, mask, ident) => (op, src, mask, ident, None),
             Shape::ActiveF64(lo, hi, mask, high) => {
                 return self.active_f64_sum(lo, hi, mask, high);
@@ -3517,7 +3525,10 @@ impl<'a> Lower<'a> {
             self.meet_uav = Some(self.s.root_uav_handle(super::shader::SLOT_MEET));
         }
         let order = crate::ir::reverse_postorder(&p.blocks);
-        if counted {
+        if counted && self.twin.is_some() {
+            // (the paired form: each console lane of the thread on its own)
+            self.paired_counted()?;
+        } else if counted {
             // Before anything else, so that wave counts, reads of the first
             // lane and stores know only the lanes that run (or with barriers,
             // two-wave exchanges, or an entry loop header, threads past the
@@ -5141,15 +5152,21 @@ impl<'a> Lower<'a> {
                 if !self.balloting.insert(lo) {
                     return Err("a lane mask whose lanes depend on its own value");
                 }
-                // (the paired form: the upper lanes' bits too, lanes 32-63)
+                // (the paired form: the upper lanes' bits too, lanes 32-63, each lane past a
+                // count of threads left out on its own: `paired_counted`)
                 let bits = if self.twin.is_some() {
-                    self.both(|l| l.boolean(m, at)).map(|[a, b]| (a, Some(b)))
+                    self.both(|l| {
+                        let bit = l.boolean(m, at)?;
+                        Ok(l.launched(at, bit, lo))
+                    })
+                    .map(|[a, b]| (a, Some(b)))
                 } else {
                     self.boolean(m, at).map(|a| (a, None))
                 };
                 self.balloting.remove(&lo);
                 let (mut bit, upper) = bits?;
                 if let Some(active) = self.partial_active
+                    && self.twin.is_none()
                     && self.x.st.active.contains(&lo)
                 {
                     bit = self.s.m.bin(at, Bin::And, bit, active);
@@ -5162,8 +5179,6 @@ impl<'a> Lower<'a> {
                 self.s.flags |= flags::WAVE_OPS;
                 let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
                 if let Some(upper) = upper {
-                    // (no thread of the paired form is past a count of threads: `emit::paired`
-                    // takes no program counted in threads)
                     let r = self.s.op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[upper]);
                     xy.1 = self.s.m.extract(at, r, 0);
                 } else if self.exchange.is_some() {
@@ -6491,7 +6506,14 @@ impl<'a> Lower<'a> {
                 Some(b) if b == self.cur_ir => self.cur,
                 Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
             };
-            let [lo, hi] = self.both(|l| l.boolean(m, at))?;
+            // (a lane past a count of threads has no bit: `paired_counted`)
+            let [lo, hi] = self.both(|l| {
+                let bit = l.boolean(m, at)?;
+                Ok(match l.partial_active {
+                    Some(a) => l.s.m.bin(at, Bin::And, bit, a),
+                    None => bit,
+                })
+            })?;
             let either = self.s.m.bin(at, Bin::Or, lo, hi);
             self.s.flags |= flags::WAVE_OPS;
             return Ok(self.s.op(at, "waveAnyTrue", Attr::NoUnwind, self.s.t.i1, 113, &[either]));
@@ -6542,9 +6564,20 @@ impl<'a> Lower<'a> {
             // The paired form: the host wave is the console's, each thread with two of its
             // lanes; every lane is here (control flow is the wave's), and a lane outside EXEC
             // says what it says on the console (no set bit for "some lane", no objection to
-            // "every lane").
+            // "every lane"); so does a lane past a count of threads (`paired_counted`).
             let c = self.cur;
-            let [lo, hi] = self.both(|l| l.boolean(when, c))?;
+            let [lo, hi] = self.both(|l| {
+                let bit = l.boolean(when, c)?;
+                Ok(match l.partial_active {
+                    Some(a) if any => l.s.m.bin(c, Bin::And, bit, a),
+                    Some(a) => {
+                        let t = l.s.m.bool(true);
+                        let off = l.s.m.bin(c, Bin::Xor, a, t);
+                        l.s.m.bin(c, Bin::Or, bit, off)
+                    }
+                    None => bit,
+                })
+            })?;
             let pair = self.s.m.bin(c, if any { Bin::Or } else { Bin::And }, lo, hi);
             self.s.flags |= flags::WAVE_OPS;
             let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
@@ -7541,10 +7574,9 @@ impl<'a> Lower<'a> {
                 return Err("LDS the program does not allocate");
             }
             let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
-            let elements = match name {
-                "ds_write_b32" => vec![(offset, 1)],
-                "ds_write2_b32" => vec![(u32::from(*offset0) * 4, 1), (u32::from(*offset1) * 4, 1)],
-                _ => Vec::new(),
+            let elements = match name.starts_with("ds_write") {
+                true => paired::paired_elements(name, *offset0, *offset1).unwrap_or_default(),
+                false => Vec::new(),
             };
             if !elements.is_empty()
                 && let Some((first, constants)) = self.first_thread_init(b, i, addr.as_ref(), data, &elements)
@@ -7824,6 +7856,17 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // A subtract on group-shared memory, `ds_sub_u32` or an add of `0 - x`, is a
+        // compare-exchange loop ([`Lower::lds_int_sub`]).
+        if let Some(x) = rmw.and_then(|op| self.lds_subtrahend(op, v0)) {
+            let at = self.begin_guarded(guard);
+            let r = self.lds_int_sub(p, x);
+            let r = self.end_guarded(at, &[(r, outside)])[0];
+            if let Some(reg) = dst_reg {
+                self.write(inst, Reg::V(reg), r, None);
+            }
+            return Ok(());
+        }
         let at = self.begin_guarded(guard);
         let r = match rmw {
             Some(op) => self.s.m.atomic(self.cur, op, p, v0),
@@ -7838,6 +7881,41 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, None);
         }
         Ok(())
+    }
+
+    /// What an LDS atomic `op` with the value `v` takes away from the dword, if it is a
+    /// subtract: `v` itself for `ds_sub_u32`, `x` for an add of `0 - x`. NVIDIA's compiler
+    /// refuses an atomic subtract on group-shared memory in any spelling (Windows driver
+    /// 621.40: an assertion in its compiler, then "not enough memory resources" for the
+    /// pipeline of the rain's particles), while the same add to a buffer, or of `5 - x`, is
+    /// made. From ProjectLeonida/mandy 9899a9801 (after voidopcode/vilocity 5c8149f,
+    /// GPL-3.0-or-later).
+    pub(super) fn lds_subtrahend(&self, op: Rmw, v: V) -> Option<V> {
+        match op {
+            Rmw::Sub => Some(v),
+            Rmw::Add => self.s.m.negated(v),
+            _ => None,
+        }
+    }
+
+    /// `ds_sub_u32` on the LDS dword at `p` with `data`, as a compare-exchange loop
+    /// ([`Lower::lds_subtrahend`]): the dword less `data`, wrapping, and the old value back,
+    /// as the atomic gives them.
+    pub(super) fn lds_int_sub(&mut self, p: V, data: V) -> V {
+        let pre = self.cur;
+        let init = self.s.m.load(pre, p);
+        let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(pre, Term::Br(lp));
+        let i32t = self.s.t.i32;
+        let old = self.s.m.phi(lp, i32t);
+        self.cur = lp;
+        let new = self.s.m.bin(lp, Bin::Sub, old, data);
+        let prev = self.s.m.cmpxchg(lp, p, old, new);
+        let done = self.s.m.cmp(lp, pred::EQ, prev, old);
+        self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
+        self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
+        self.cur = exit;
+        old
     }
 
     /// `ds_max_f32` (`max`) or `ds_min_f32` on the LDS dword at `p` with

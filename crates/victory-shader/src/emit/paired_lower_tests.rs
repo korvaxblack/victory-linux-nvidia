@@ -61,6 +61,22 @@ pub(super) const fn vop3(op: u32, dst: u32, src0: u32, src1: u32) -> [u32; 2] {
     [0xD400_0000 | op << 16 | dst, src0 | src1 << 9]
 }
 
+/// DS `op` with its destination, address and two data VGPRs, and `offset0` / `offset1`.
+pub(super) const fn ds(
+    op: u32,
+    vdst: u32,
+    addr: u32,
+    data0: u32,
+    data1: u32,
+    offset0: u32,
+    offset1: u32,
+) -> [u32; 2] {
+    [
+        0x36 << 26 | op << 18 | offset1 << 8 | offset0,
+        vdst << 24 | data1 << 16 | data0 << 8 | addr,
+    ]
+}
+
 /// `buffer_store_dword v<data>, v<addr>, s[8:11], 0 offen offset:<offset>`
 pub(super) const fn store(data: u32, addr: u32, offset: u32) -> [u32; 2] {
     [0xE070_1000 | offset, 0x8002_0000 | data << 8 | addr]
@@ -378,8 +394,8 @@ pub(super) fn thread_ids_8_by_8() -> NativeProgram {
     native
 }
 
-/// `ds_add_rtn_u32`: an LDS atomic that returns the old value, which the paired form does not
-/// take (each lane's would be its own host atomic, in no order the console has).
+/// `ds_add_rtn_u32`: an LDS atomic that returns the old value, each lane's a host atomic of its
+/// own (ProjectLeonida/mandy 0bc6e21a1; before it the paired form refused it).
 pub(super) fn returning_atomic() -> NativeProgram {
     let mut body = vec![
         vop1(0x01, 1, k(0)),    // v_mov_b32 v1, 0
@@ -391,9 +407,425 @@ pub(super) fn returning_atomic() -> NativeProgram {
     program(&body, 64, true)
 }
 
+/// `ds_wrxchg_rtn_b32`, an LDS operation the paired form does not take (an exchange: what each
+/// lane gets back depends on the order of the lanes).
+pub(super) fn exchange_atomic() -> NativeProgram {
+    let mut body = vec![
+        vop1(0x01, 1, k(0)),    // v_mov_b32 v1, 0
+        vop2(0x25, 2, k(1), 0), // v_add_nc_u32 v2, 1, v0
+    ];
+    body.extend(ds(0x2D, 4, 1, 2, 0, 0, 0)); // ds_wrxchg_rtn_b32 v4, v1, v2
+    body.extend(stores([4, 2, 0, 0]));
+    program(&body, 64, true)
+}
+
+/// An LDS case of the paired form ([`lds_accesses`]): its name, its program (64 threads), the
+/// group barriers it gets, and what console thread t stores.
+pub(super) type LdsCase = (&'static str, NativeProgram, u32, fn(u32) -> [u32; 4]);
+
+/// LDS reads and writes the paired form takes since ProjectLeonida/mandy #2662 and 0bc6e21a1,
+/// each between the halves of the console wave (lane t reads what lane `t ^ 32` wrote): two and
+/// four dwords with one past the program's 512 bytes (dropped, read as 0), the `2st64` pairs of
+/// dwords and of two dwords, halves and bytes that the two lanes of a thread write into one dword
+/// (and read signed and unsigned), the `_d16` forms that keep the register's other half, and the
+/// returning atomics: a subtract and a compare-and-store with the old value back, one past the
+/// program's LDS giving 0. From mandy `paired_tests.rs` (#2662).
+pub(super) fn lds_accesses() -> Vec<LdsCase> {
+    let lds_of = |body: &[u32], bytes: u32, vgprs: u16| {
+        let mut native = program(body, 64, false);
+        if let StageIo::Cs(cs) = &mut native.io {
+            cs.rsrc2 |= (bytes / 512) << 15;
+        }
+        native.vgprs = vgprs;
+        native
+    };
+    // ds_write_b64, once more 512 bytes on (dropped), ds_read_b64 of the partner's and of that
+    let mut b64 = vec![
+        vop2(0x1A, 1, k(3), 0), // v1 = 8t
+        vop2(0x25, 2, LIT, 0),
+        0xA000, // v2 = 0xa000 + t
+        vop2(0x25, 3, LIT, 0),
+        0xB000, // v3 = 0xb000 + t
+    ];
+    b64.extend(ds(0x4D, 0, 1, 2, 0, 0, 0)); // ds_write_b64 v1, v[2:3]
+    b64.extend(ds(0x4D, 0, 1, 2, 0, 0, 2)); // ds_write_b64 v1, v[2:3] offset:512
+    b64.extend([vop2(0x1D, 4, k(32), 0), vop2(0x1A, 4, k(3), 4)]); // v4 = 8 (t ^ 32)
+    b64.extend(ds(0x76, 6, 4, 0, 0, 0, 0)); // ds_read_b64 v[6:7], v4
+    b64.extend(ds(0x76, 8, 1, 0, 0, 0, 2)); // ds_read_b64 v[8:9], v1 offset:512
+    b64.extend(stores([6, 7, 8, 9]));
+    // ds_write2st64_b32 at 4t and 256 bytes on, ds_read2st64_b32 of the partner's the other way
+    let mut st64 = vec![
+        vop2(0x1A, 1, k(2), 0), // v1 = 4t
+        vop2(0x25, 2, LIT, 0),
+        100, // v2 = 100 + t
+        vop2(0x25, 3, LIT, 0),
+        200, // v3 = 200 + t
+    ];
+    st64.extend(ds(0x0F, 0, 1, 2, 3, 0, 1)); // ds_write2st64_b32 v1, v2, v3 offset1:1
+    st64.extend([vop2(0x1D, 4, k(32), 0), vop2(0x1A, 4, k(2), 4)]); // v4 = 4 (t ^ 32)
+    st64.extend(ds(0x38, 6, 4, 0, 0, 1, 0)); // ds_read2st64_b32 v[6:7], v4 offset0:1
+    st64.extend(stores([6, 7, 2, 3]));
+    // lane n the low half of dword n, lane n + 32 its high half; the other half read back
+    let mut halves = vec![
+        vop2(0x1B, 1, k(31), 0), // v1 = t & 31
+        vop2(0x1A, 1, k(2), 1),  // v1 = 4 (t & 31)
+        vop2(0x16, 2, k(4), 0),  // v2 = t >> 4
+        vop2(0x1B, 2, k(2), 2),  // v2 = (t >> 4) & 2
+        vop2(0x1C, 3, v(2), 1),  // v3 = v1 | v2
+        vop2(0x25, 4, LIT, 0),
+        0x8100, // v4 = 0x8100 + t (negative as a signed half)
+    ];
+    halves.extend(ds(0x1F, 0, 3, 4, 0, 0, 0)); // ds_write_b16 v3, v4
+    halves.push(vop2(0x1D, 5, k(2), 3)); // v5 = v3 ^ 2
+    halves.extend(ds(0x3C, 6, 5, 0, 0, 0, 0)); // ds_read_u16 v6, v5
+    halves.extend(ds(0x3B, 7, 5, 0, 0, 0, 0)); // ds_read_i16 v7, v5
+    halves.extend(stores([6, 7, 0, 0]));
+    // lanes n, n + 16, n + 32 and n + 48 the four bytes of dword n
+    let mut bytes = vec![
+        vop2(0x1B, 1, k(15), 0), // v1 = t & 15
+        vop2(0x1A, 1, k(2), 1),  // v1 = 4 (t & 15)
+        vop2(0x16, 2, k(4), 0),  // v2 = t >> 4
+        vop2(0x1C, 3, v(2), 1),  // v3 = v1 | v2
+        vop2(0x25, 4, LIT, 0),
+        0x80, // v4 = 0x80 + t (negative as a signed byte)
+    ];
+    bytes.extend(ds(0x1E, 0, 3, 4, 0, 0, 0)); // ds_write_b8 v3, v4
+    bytes.push(vop2(0x1D, 5, k(2), 3)); // v5 = v3 ^ 2
+    bytes.extend(ds(0x3A, 6, 5, 0, 0, 0, 0)); // ds_read_u8 v6, v5
+    bytes.extend(ds(0x39, 7, 5, 0, 0, 0, 0)); // ds_read_i8 v7, v5
+    bytes.extend(stores([6, 7, 0, 0]));
+    // the data's high half written; the partner's read into the low half, then the high half
+    let mut d16 = vec![
+        vop2(0x1B, 1, k(31), 0), // v1 = t & 31
+        vop2(0x1A, 1, k(2), 1),  // v1 = 4 (t & 31)
+        vop2(0x16, 2, k(4), 0),  // v2 = t >> 4
+        vop2(0x1B, 2, k(2), 2),  // v2 = (t >> 4) & 2
+        vop2(0x1C, 3, v(2), 1),  // v3 = v1 | v2
+        vop2(0x25, 4, LIT, 0),
+        0xC000,                  // v4 = 0xc000 + t
+        vop2(0x1A, 4, k(16), 4), // v4 <<= 16
+        vop2(0x1C, 4, LIT, 4),
+        0xBEEF, // v4 |= 0xbeef
+        vop1(0x01, 6, LIT),
+        0xDEAD_1111,
+        vop1(0x01, 7, LIT),
+        0x2222_FACE,
+    ];
+    d16.extend(ds(0xA1, 0, 3, 4, 0, 0, 0)); // ds_write_b16_d16_hi v3, v4
+    d16.push(vop2(0x1D, 5, k(2), 3)); // v5 = v3 ^ 2
+    d16.extend(ds(0xA6, 6, 5, 0, 0, 0, 0)); // ds_read_u16_d16 v6, v5
+    d16.extend(ds(0xA7, 7, 5, 0, 0, 0, 0)); // ds_read_u16_d16_hi v7, v5
+    d16.extend(stores([6, 7, 0, 0]));
+    // ds_write_b128, ds_read_b96 and ds_read_b128 of the partner's; ds_write2st64_b64 and
+    // ds_read2st64_b64 in the upper 1 KiB (2 KiB of LDS)
+    let mut wide = vec![
+        vop2(0x1A, 1, k(4), 0), // v1 = 16t
+        vop2(0x25, 4, LIT, 0),
+        0x1000,
+        vop2(0x25, 5, LIT, 0),
+        0x2000,
+        vop2(0x25, 6, LIT, 0),
+        0x3000,
+        vop2(0x25, 7, LIT, 0),
+        0x4000, // v[4:7] = 0x1000 + t .. 0x4000 + t
+    ];
+    wide.extend(ds(0xDF, 0, 1, 4, 0, 0, 0)); // ds_write_b128 v1, v[4:7]
+    wide.extend([vop2(0x1D, 2, k(32), 0), vop2(0x1A, 3, k(4), 2)]); // v3 = 16 (t ^ 32)
+    wide.extend(ds(0xFE, 8, 3, 0, 0, 0, 0)); // ds_read_b96 v[8:10], v3
+    wide.extend(ds(0xFF, 12, 3, 0, 0, 0, 0)); // ds_read_b128 v[12:15], v3
+    wide.extend([
+        vop2(0x1A, 1, k(3), 0), // v1 = 8t
+        vop2(0x25, 1, LIT, 1),
+        1024,                   // v1 += 1024
+        vop2(0x1A, 3, k(3), 2), // v3 = 8 (t ^ 32)
+        vop2(0x25, 3, LIT, 3),
+        1024, // v3 += 1024
+    ]);
+    wide.extend(ds(0x4F, 0, 1, 4, 6, 0, 1)); // ds_write2st64_b64 v1, v[4:5], v[6:7] offset1:1
+    wide.extend(ds(0x78, 16, 3, 0, 0, 1, 0)); // ds_read2st64_b64 v[16:19], v3 offset0:1
+    wide.extend([
+        vop1(0x01, 11, v(15)),     // v11 = v15 (`stores` takes v15)
+        vop2(0x25, 16, v(18), 16), // v16 += v18
+    ]);
+    wide.extend(stores([8, 10, 11, 16]));
+    // ds_sub_rtn_u32 of the partner's dword, ds_cmpst_rtn_b32 of its own, one past the LDS
+    let mut returning = vec![
+        vop2(0x1A, 1, k(2), 0), // v1 = 4t
+        vop2(0x25, 2, LIT, 0),
+        10_000, // v2 = 10000 + t
+    ];
+    returning.extend(ds(0x0D, 0, 1, 2, 0, 0, 0)); // ds_write_b32 v1, v2
+    returning.extend([
+        vop2(0x1D, 3, k(32), 0), // v3 = p = t ^ 32
+        vop2(0x1A, 4, k(2), 3),  // v4 = 4p
+        vop2(0x25, 5, LIT, 0),
+        100, // v5 = 100 + t
+    ]);
+    returning.extend(ds(0x21, 6, 4, 5, 0, 0, 0)); // ds_sub_rtn_u32 v6, v4, v5
+    returning.extend([
+        vop2(0x25, 8, LIT, 3),
+        100,                    // v8 = 100 + p
+        vop2(0x26, 7, v(2), 8), // v7 = (10000 + t) - (100 + p)
+        vop2(0x25, 9, LIT, 0),
+        0x7700, // v9 = 0x7700 + t
+    ]);
+    returning.extend(ds(0x30, 10, 1, 7, 9, 0, 0)); // ds_cmpst_rtn_b32 v10, v1, v7, v9
+    returning.extend(ds(0x21, 11, 1, 5, 0, 0, 2)); // ds_sub_rtn_u32 v11, v1, v5 offset:512
+    returning.extend(ds(0x36, 12, 4, 0, 0, 0, 0)); // ds_read_b32 v12, v4
+    returning.extend(stores([6, 10, 11, 12]));
+    vec![
+        (
+            "ds_write_b64 / ds_read_b64, past the LDS",
+            lds_of(&b64, 512, 16),
+            3,
+            |t| [0xA000 + (t ^ 32), 0xB000 + (t ^ 32), 0, 0],
+        ),
+        (
+            "ds_write2st64_b32 / ds_read2st64_b32",
+            lds_of(&st64, 1024, 16),
+            2,
+            |t| [200 + (t ^ 32), 100 + (t ^ 32), 100 + t, 200 + t],
+        ),
+        (
+            "ds_write_b16 / ds_read_u16 / ds_read_i16",
+            lds_of(&halves, 512, 16),
+            2,
+            |t| {
+                let u = 0x8100 + (t ^ 32);
+                [u, u as u16 as i16 as i32 as u32, t, t]
+            },
+        ),
+        (
+            "ds_write_b8 / ds_read_u8 / ds_read_i8",
+            lds_of(&bytes, 512, 16),
+            2,
+            |t| {
+                let u = (0x80 + (t ^ 32)) & 0xFF;
+                [u, u as u8 as i8 as i32 as u32, t, t]
+            },
+        ),
+        (
+            "ds_write_b16_d16_hi / ds_read_u16_d16 / _d16_hi",
+            lds_of(&d16, 512, 16),
+            2,
+            |t| {
+                let p = 0xC000 + (t ^ 32);
+                [0xDEAD_0000 | p, p << 16 | 0xFACE, t, t]
+            },
+        ),
+        (
+            "ds_write_b128 / ds_read_b96 / ds_read_b128 / 2st64_b64",
+            lds_of(&wide, 2048, 24),
+            4,
+            |t| {
+                let p = t ^ 32;
+                [
+                    0x1000 + p,
+                    0x3000 + p,
+                    0x4000 + p,
+                    (0x3000 + p) + (0x1000 + p),
+                ]
+            },
+        ),
+        (
+            "ds_sub_rtn_u32 / ds_cmpst_rtn_b32, past the LDS",
+            lds_of(&returning, 512, 16),
+            5,
+            |t| {
+                let p = t ^ 32;
+                [10_000 + p, (10_000 + t) - (100 + p), 0, 0x7700 + p]
+            },
+        ),
+    ]
+}
+
+/// Every lane writes s0 to LDS dword 0, then takes its thread index t away from it (`negated`:
+/// adds `0 - t`, the compiler's other spelling), then reads it: every lane reads s0 less the sum
+/// of 0..63, wrapping. Both are a compare-exchange loop on the host (`Lower::lds_int_sub`,
+/// ProjectLeonida/mandy 9899a9801).
+pub(super) fn lds_subtracts(negated: bool) -> NativeProgram {
+    let mut body = vec![
+        vop1(0x01, 5, k(0)), // v_mov_b32 v5, 0
+        vop1(0x01, 1, 0),    // v_mov_b32 v1, s0
+    ];
+    body.extend(ds(0x0D, 0, 5, 1, 0, 0, 0)); // ds_write_b32 v5, v1
+    if negated {
+        body.push(vop2(0x26, 6, k(0), 0)); // v_sub_nc_u32 v6, 0, v0
+        body.extend(ds(0x00, 0, 5, 6, 0, 0, 0)); // ds_add_u32 v5, v6
+    } else {
+        body.extend(ds(0x01, 0, 5, 0, 0, 0, 0)); // ds_sub_u32 v5, v0
+    }
+    body.extend(ds(0x36, 4, 5, 0, 0, 0, 0)); // ds_read_b32 v4, v5
+    body.extend(stores([4, 0, 0, 0]));
+    program(&body, 64, true)
+}
+
+/// Inside `if (t >= s0)`, a whole-wave section that reads lane `lane` of v7 (`0x12340000 + t`)
+/// into s6 and copies it to v8 there, and to v9 after it: every lane in the branch stores lane
+/// `lane`'s value twice, whatever lane it is (`wave::Shape::Lane`). From ProjectLeonida/mandy
+/// `paired_tests.rs` (#2662).
+pub(super) fn lane_broadcast_in_a_section(lane: u32) -> NativeProgram {
+    let mut section = vec![
+        sop1(0x03, 20, k(2)), // s_mov_b32 s20, 2
+        0xBE84_25C1,          // s_or_saveexec_b64 s[4:5], -1
+    ];
+    section.extend(vop3(0x360, 6, v(7), k(lane))); // v_readlane_b32 s6, v7, lane
+    section.extend([
+        vop1(0x01, 8, 6), // v_mov_b32 v8, s6
+        0xBEFE_0404,      // s_mov_b64 exec, s[4:5]
+        vop1(0x01, 9, 6), // v_mov_b32 v9, s6
+    ]);
+    section.extend(stores([8, 9, 7, 0]));
+    let mut body = vec![
+        vop2(0x25, 7, LIT, 0),
+        0x1234_0000,                      // v_add_nc_u32 v7, 0x12340000, v0
+        sop1(0x03, 20, k(1)),             // s_mov_b32 s20, 1
+        vopc(0xC3, 0, 0),                 // v_cmp_le_u32 vcc, s0, v0
+        sop1(0x24, 12, 106),              // s_and_saveexec_b64 s[12:13], vcc
+        sopp(0x08, section.len() as i16), // s_cbranch_execz past the section
+    ];
+    body.extend(section);
+    body.extend([sop1(0x04, EXEC, 12), vop1(0x01, 10, 20)]); // s_mov_b64 exec, s[12:13]; v10 = s20
+    program(&body, 64, false)
+}
+
+/// After a wave OR whose last lanes hold it before the first do, `v_readlane_b32` of lane 63
+/// (`wave::Section::reads`); then s0 parked in lane 5 of a VGPR whose other lanes a whole-wave
+/// section left unknown, and read back (`resource::Resources::restored_lanes`). Every thread
+/// stores the OR of `1 << (t >> 1)` (every bit) and s0. From ProjectLeonida/mandy
+/// `paired_tests.rs` (#2662, 55c6dcbb2).
+pub(super) fn lane_reads_after_sections() -> NativeProgram {
+    let mut body = vec![
+        vop1(0x01, 5, k(1)),    // v_mov_b32 v5, 1
+        vop2(0x16, 6, k(1), 0), // v_lshrrev_b32 v6, 1, v0
+        vop2(0x1A, 7, v(6), 5), // v_lshlrev_b32 v7, v6, v5
+    ];
+    body.extend(&super::wave::WAVE_OR_V7_TO_S7[..14]);
+    body.extend([
+        0xD760_0007,
+        0x0001_0101, // v_readlane_b32 s7, v1, 0
+        0x3802_0207, // v_or_b32 v1, s7, v1
+        0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+        0xD760_0006,
+        0x0001_7F01,          // v_readlane_b32 s6, v1, 63
+        0xBE84_25C1,          // s_or_saveexec_b64 s[4:5], -1
+        vop1(0x38, 10, v(0)), // v_bfrev_b32 v10, v0
+        0xBEFE_0404,          // s_mov_b64 exec, s[4:5]
+        0xD761_000A,
+        k(5) << 9, // v_writelane_b32 v10, s0, 5
+        0xD760_0010,
+        k(5) << 9 | v(10), // v_readlane_b32 s16, v10, 5
+        vop1(0x01, 8, 6),  // v_mov_b32 v8, s6
+        vop1(0x01, 9, 16), // v_mov_b32 v9, s16
+    ]);
+    body.extend(stores([8, 9, 0, 0]));
+    program(&body, 64, false)
+}
+
+/// A program of the structure builder's kind (its root parameters in a spilled table, its
+/// dispatches counted in threads, `USER_DISPATCH_THREADS_X`), one console wave a group: each
+/// lane counts the lanes that run (`s_bcnt1_i32_b64` of EXEC), writes `t + 100` to LDS and
+/// reads the partner's (`t ^ 32`), and ORs `1 << (t >> 1)` over the wave; it stores the count,
+/// the OR, the partner's and its own at its place in the dispatch. A lane past the count does
+/// none of it, and no other lane counts it. From ProjectLeonida/mandy `paired_tests.rs` (#2662).
+pub(super) fn counted_in_threads() -> NativeProgram {
+    let mut body = vec![
+        sop1(0x03, 18, 2), // s_mov_b32 s18, s2 (the group's x, before s2 is taken)
+        0x8703_FF01,
+        0x0000_00FF, // s_and_b32 s3, s1, 0xff
+        0xBE82_0300, // s_mov_b32 s2, s0
+        0x3D << 26 | 4 << 6 | 1,
+        125 << 25,   // s_load_dword s4, s[2:3], 0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+        125 << 25,              // s_load_dwordx4 s[8:11], s[4:5], 0
+        sop1(0x10, 6, EXEC),    // s_bcnt1_i32_b64 s6, exec
+        vop2(0x1A, 8, k(2), 0), // v8 = 4t
+        vop2(0x25, 9, LIT, 0),
+        100, // v9 = 100 + t
+    ];
+    body.extend(ds(0x0D, 0, 8, 9, 0, 0, 0)); // ds_write_b32 v8, v9
+    body.extend([vop2(0x1D, 10, k(32), 0), vop2(0x1A, 10, k(2), 10)]); // v10 = 4 (t ^ 32)
+    body.extend(ds(0x36, 11, 10, 0, 0, 0, 0)); // ds_read_b32 v11, v10
+    body.extend([
+        vop1(0x01, 5, k(1)),    // v_mov_b32 v5, 1
+        vop2(0x16, 6, k(1), 0), // v_lshrrev_b32 v6, 1, v0
+        vop2(0x1A, 7, v(6), 5), // v_lshlrev_b32 v7, v6, v5
+    ]);
+    body.extend(super::wave::WAVE_OR_V7_TO_S7);
+    body.extend([
+        sop2(0x1E, 19, 18, k(6)), // s_lshl_b32 s19, s18, 6
+        vop2(0x25, 12, 19, 0),    // v_add_nc_u32 v12, s19, v0: the thread in the dispatch
+        vop2(0x1A, 12, k(4), 12), // v12 *= 16
+        vop1(0x01, 2, 6),         // v2 = s6
+        vop1(0x01, 3, 7),         // v3 = s7
+    ]);
+    for (n, r) in [2u32, 3, 11, 9].into_iter().enumerate() {
+        body.extend(store(r, 12, 4 * n as u32));
+    }
+    body.push(S_ENDPGM);
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 16,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 16,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            // 2 user SGPRs (the table's address), the group's x in s2, 512 bytes of LDS
+            rsrc2: 2 << 1 | 1 << 7 | 1 << 15,
+            threads: [64, 1, 1],
+        }),
+        code: body.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+/// Two console waves (128 threads) whose way branches on s0 (`s_cmp_eq_u32 s0, 0`, then
+/// `s_cbranch_scc1` over `v_mov_b32 v1, 1`), with the title's barrier after the join
+/// (`after_join`: every wave passes it once, `emit::barriers_on_every_way`) or on the one way
+/// only. With `lds`, each lane writes `t + 1` to its LDS dword before the branch and reads its
+/// partner's (`t ^ 32`) after the barrier. From ProjectLeonida/mandy `paired_tests.rs`
+/// (0bc6e21a1).
+pub(super) fn waves_meeting(after_join: bool, lds: bool) -> NativeProgram {
+    let (cmp, skip) = (0xBF00_0000 | 6 << 16 | k(0) << 8, sopp(5, 1));
+    let (set, barrier) = (vop1(1, 1, k(1)), sopp(10, 0));
+    let mut body = vec![vop1(0x01, 4, k(0)), vop1(0x01, 1, k(0))]; // v_mov_b32 v4, 0; v1, 0
+    if lds {
+        body.extend([vop2(0x1A, 2, k(2), 0), vop2(0x25, 3, k(1), 0)]); // v2 = 4t, v3 = t + 1
+        body.extend(ds(0x0D, 0, 2, 3, 0, 0, 0)); // ds_write_b32 v2, v3
+    }
+    body.extend([cmp, skip]);
+    body.extend(if after_join {
+        [set, barrier]
+    } else {
+        [barrier, set]
+    });
+    if lds {
+        body.extend([vop2(0x1D, 5, k(32), 0), vop2(0x1A, 5, k(2), 5)]); // v5 = 4 (t ^ 32)
+        body.extend(ds(0x36, 4, 5, 0, 0, 0, 0)); // ds_read_b32 v4, v5
+    }
+    body.extend(stores([4, 1, 0, 0]));
+    program(&body, 128, lds)
+}
+
 /// Every fixture above, by name.
 fn fixtures() -> Vec<(&'static str, NativeProgram)> {
-    vec![
+    let mut all = vec![
         ("shared LDS in a lane loop", super::lds_loop_tests::tile(true)),
         ("the tile without LDS", super::lds_loop_tests::tile(false)),
         ("after a loop", after_loop_program(64)),
@@ -411,7 +843,28 @@ fn fixtures() -> Vec<(&'static str, NativeProgram)> {
         ("a lane read after the section", lane_read_after_the_section()),
         ("8 x 8", thread_ids_8_by_8()),
         ("a returning atomic", returning_atomic()),
-    ]
+        ("an exchange", exchange_atomic()),
+        ("LDS subtracts", lds_subtracts(false)),
+        ("LDS adds of a negation", lds_subtracts(true)),
+        (
+            "a lane broadcast in a section",
+            lane_broadcast_in_a_section(37),
+        ),
+        ("lane reads after sections", lane_reads_after_sections()),
+        ("counted in threads", counted_in_threads()),
+        ("waves meeting after the join", waves_meeting(true, false)),
+        ("waves meeting on one way", waves_meeting(false, false)),
+        (
+            "waves meeting after the join, LDS",
+            waves_meeting(true, true),
+        ),
+    ];
+    all.extend(
+        lds_accesses()
+            .into_iter()
+            .map(|(name, native, _, _)| (name, native)),
+    );
+    all
 }
 
 #[test]
@@ -436,7 +889,40 @@ fn the_lds_operations_the_paired_form_takes() {
     for name in ["ds_read_b32", "ds_write_b32", "ds_read2_b32", "ds_write2_b32", "ds_add_u32", "ds_or_b32", "ds_min_u32", "ds_max_u32"] {
         assert!(lower::supports_paired_lds(name), "{name}");
     }
-    for name in ["ds_add_rtn_u32", "ds_cmpst_b32", "ds_wrxchg_rtn_b32", "ds_add_f32", "ds_read_b64", "ds_write_b8", "ds_read2st64_b32"] {
+    // (since ProjectLeonida/mandy #2662 and 0bc6e21a1: two to four dwords, the `st64` pairs,
+    // bytes and halves, the atomics with the old value back and the compare-and-store)
+    for name in [
+        "ds_read_b64",
+        "ds_read_b96",
+        "ds_write_b128",
+        "ds_read2_b64",
+        "ds_write2_b64",
+        "ds_read2st64_b32",
+        "ds_write2st64_b32",
+        "ds_read2st64_b64",
+        "ds_write2st64_b64",
+        "ds_write_b8",
+        "ds_write_b16",
+        "ds_read_u8",
+        "ds_read_i16",
+        "ds_read_i8_d16_hi",
+        "ds_write_b16_d16_hi",
+        "ds_add_rtn_u32",
+        "ds_sub_rtn_u32",
+        "ds_cmpst_rtn_b32",
+    ] {
+        assert!(lower::supports_paired_lds(name), "{name}");
+    }
+    for name in [
+        "ds_cmpst_b32",
+        "ds_wrxchg_rtn_b32",
+        "ds_add_f32",
+        "ds_add_rtn_f32",
+        "ds_read_addtid_b32",
+        "ds_wrxchg2_rtn_b32",
+        "ds_max_f32",
+        "ds_cmpst_rtn_b64",
+    ] {
         assert!(!lower::supports_paired_lds(name), "{name}");
     }
 }
@@ -508,16 +994,88 @@ fn the_thread_ids_of_an_8_by_8_group() {
     takes(&thread_ids_8_by_8(), 0);
 }
 
-/// An LDS operation the paired form does not take (a returning atomic): it refuses the
-/// program, and the other forms go on as for a program no one names.
+/// An LDS operation the paired form does not take (an exchange; a returning atomic before
+/// ProjectLeonida/mandy 0bc6e21a1): it refuses the program, and the other forms go on as for a
+/// program no one names.
 #[test]
 fn an_lds_operation_it_does_not_take_leaves_the_program_to_the_other_forms() {
-    let native = returning_atomic();
+    let native = exchange_atomic();
     let (named, did) = emitted(&native, NAMED);
     assert_eq!(did, Some(Err("an LDS operation the paired form does not take")));
     let (plain, did) = emitted(&native, None);
     assert_eq!(did, None);
     assert_eq!(named, plain);
+}
+
+/// The LDS accesses the paired form takes since ProjectLeonida/mandy #2662 and 0bc6e21a1
+/// ([`lds_accesses`], a returning add): a group barrier before each write and before each read
+/// that follows a write.
+#[test]
+fn wider_narrower_and_returning_lds_accesses() {
+    takes(&returning_atomic(), 1);
+    for (name, native, barriers, _) in lds_accesses() {
+        let (shader, did) = emitted(&native, NAMED);
+        assert_eq!(did, Some(Ok((Some(32), barriers))), "{name}");
+        shader.unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+/// `ds_sub_u32` and `ds_add_u32` of `0 - t` take the paired form (each a compare-exchange
+/// loop: `lower/paired.rs`'s own test).
+#[test]
+fn lds_subtracts_take_the_paired_form() {
+    takes(&lds_subtracts(false), 3);
+    takes(&lds_subtracts(true), 3);
+}
+
+/// A lane read inside a whole-wave section of a fixed lane, below 32 and above (which host
+/// lanes it reads: `lower/paired.rs`'s own test). Before ProjectLeonida/mandy #2662 the
+/// section's value had no shape and the store of it refused the form.
+#[test]
+fn a_lane_broadcast_inside_a_whole_wave_section() {
+    for lane in [0, 19, 31, 32, 37, 63] {
+        takes(&lane_broadcast_in_a_section(lane), 0);
+    }
+}
+
+/// A lane read after a section of what its last lanes hold, and a scalar parked in a lane and
+/// read back (ProjectLeonida/mandy #2662, 55c6dcbb2).
+#[test]
+fn lane_reads_after_sections_and_of_a_parked_scalar() {
+    takes(&lane_reads_after_sections(), 0);
+}
+
+/// A spilled program dispatched by a count of threads takes the paired form (each lane inside
+/// the count or not on its own), and the host is told the console's group width, 64, with the
+/// count's word. Before ProjectLeonida/mandy #2662 the form refused spilled programs.
+#[test]
+fn a_program_counted_in_threads() {
+    let native = counted_in_threads();
+    assert!(crate::spill::is_spilled(&native));
+    let shader = takes(&native, 2);
+    let count = shader
+        .user_data
+        .iter()
+        .find(|u| u.root == RootType::Other(super::USER_DISPATCH_THREADS_X))
+        .expect("the count of threads");
+    assert_eq!(count.dword, 64, "the console's group width");
+}
+
+/// A group of two console waves that branch: with the title's barrier where every way meets
+/// again, the paired form takes it (the counter's group barrier and the title's; LDS accesses
+/// fenced, not waited for); with the barrier on one way only, it refuses it
+/// (ProjectLeonida/mandy 0bc6e21a1).
+#[test]
+fn several_waves_pair_where_every_way_passes_their_barriers() {
+    takes(&waves_meeting(true, false), 2);
+    takes(&waves_meeting(true, true), 2);
+    let (shader, did) = emitted(&waves_meeting(false, false), NAMED);
+    assert_eq!(
+        did,
+        Some(Err("the paired form where host waves would have to meet"))
+    );
+    let (plain, _) = emitted(&waves_meeting(false, false), None);
+    assert_eq!(shader, plain);
 }
 
 /// Every program the switch does not name comes out byte for byte as with the switch unset:
