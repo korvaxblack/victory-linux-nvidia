@@ -3586,6 +3586,12 @@ impl Shadow {
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
+    /// Whether its memory is view memory it guards: a submission guards its
+    /// refreshes of it in one go ([`crate::watch::guard_ahead`]).
+    pub(crate) fn guarded_copy(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
