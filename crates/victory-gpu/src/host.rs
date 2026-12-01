@@ -588,7 +588,94 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    gather(&RETIRING, &RETIRED, (started, Retired::Resource(object)));
+}
+
+/// Puts `entry` with what this thread gathers for `queue` ([`Gathered`]),
+/// or straight into `queue` once the thread's gathering is gone (the
+/// thread is ending).
+fn gather<T: 'static>(
+    gathering: &'static std::thread::LocalKey<std::cell::RefCell<Gathered<T>>>,
+    queue: &'static Mutex<std::collections::VecDeque<(u64, T)>>,
+    entry: (u64, T),
+) {
+    let mut entry = Some(entry);
+    let _ = gathering.try_with(|gathered| {
+        if let Some(entry) = entry.take() {
+            gathered.borrow_mut().push(entry);
+        }
+    });
+    if let Some(entry) = entry {
+        queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(entry);
+    }
+}
+
+/// The most [`retire_resource`] entries a thread gathers before it moves
+/// them into [`RETIRED`].
+const RETIRING_MOST: usize = 64;
+
+/// Entries for a queue shared by every thread ([`RETIRED`]), gathered by
+/// one thread and moved there in order under one lock: when
+/// [`RETIRING_MOST`] are gathered, when the thread asks
+/// ([`flush_retired`]), and when the thread ends.
+struct Gathered<T: 'static> {
+    queue: &'static Mutex<std::collections::VecDeque<(u64, T)>>,
+    entries: Vec<(u64, T)>,
+}
+
+impl<T: 'static> Gathered<T> {
+    const fn new(queue: &'static Mutex<std::collections::VecDeque<(u64, T)>>) -> Self {
+        Gathered {
+            queue,
+            entries: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, entry: (u64, T)) {
+        self.entries.push(entry);
+        if self.entries.len() >= RETIRING_MOST {
+            self.hand_over();
+        }
+    }
+
+    /// Moves what is gathered to the end of the queue, in order.
+    fn hand_over(&mut self) {
+        if !self.entries.is_empty() {
+            self.queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(self.entries.drain(..));
+        }
+    }
+}
+
+impl<T: 'static> Drop for Gathered<T> {
+    fn drop(&mut self) {
+        self.hand_over();
+    }
+}
+
+thread_local! {
+    /// This thread's [`retire_resource`] entries not yet in [`RETIRED`].
+    /// A descriptor slot made for a draw replaces another resource almost
+    /// every time, some 100,000 a frame, and each was a lock of the queue
+    /// every recording thread shares (per-frame review 2026-12-01). An
+    /// entry keeps its submission number: moved later, it is dropped later
+    /// than it could be, never sooner ([`bury`]), as one of a thread that
+    /// another overtook already is. Moved at the end of a draw's tables
+    /// (`crate::draw::State::tables`), at the title's `Close` of a list,
+    /// by the thread that buries, and when the thread ends.
+    static RETIRING: std::cell::RefCell<Gathered<Retired>> =
+        const { std::cell::RefCell::new(Gathered::new(&RETIRED)) };
+}
+
+/// Moves this thread's gathered [`retire_resource`] entries into
+/// [`RETIRED`] ([`RETIRING`]).
+pub(crate) fn flush_retired() {
+    let _ = RETIRING.try_with(|gathered| gathered.borrow_mut().hand_over());
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -607,8 +694,10 @@ fn bury_lag() -> u64 {
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
+/// those is dropped a little later than it could be. What this thread
+/// gathered goes in first ([`RETIRING`]).
 fn bury(finished: u64) {
+    flush_retired();
     let finished = finished.saturating_sub(bury_lag());
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -624,6 +713,143 @@ fn bury(finished: u64) {
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+mod retiring_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    type Queue = Mutex<VecDeque<(u64, u64)>>;
+
+    /// How `retire_resource` queued an entry before the per-frame review of
+    /// 2026-12-01 (its last line, with the queue named): straight in.
+    fn old_retire_resource_queueing(queue: &Queue, entry: (u64, u64)) {
+        queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(entry);
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// The entries of `thread` (tagged `thread << 32 | n`) in `queue`, in
+    /// the queue's order.
+    fn of_thread(queue: &Queue, thread: u64) -> Vec<(u64, u64)> {
+        queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.1 >> 32 == thread)
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn gathering_hands_over_at_the_most_on_asking_and_at_the_end() {
+        static OLD: Queue = Mutex::new(VecDeque::new());
+        static NEW: Queue = Mutex::new(VecDeque::new());
+        thread_local! {
+            static GATHERING: RefCell<Gathered<u64>> =
+                const { RefCell::new(Gathered::new(&NEW)) };
+        }
+        std::thread::spawn(|| {
+            let gathered = || GATHERING.with(|g| g.borrow().entries.len());
+            // Nothing gathered: asking moves nothing.
+            GATHERING.with(|g| g.borrow_mut().hand_over());
+            assert!(NEW.lock().unwrap().is_empty());
+            for n in 0..RETIRING_MOST as u64 - 1 {
+                old_retire_resource_queueing(&OLD, (n, n));
+                gather(&GATHERING, &NEW, (n, n));
+            }
+            assert!(NEW.lock().unwrap().is_empty());
+            assert_eq!(gathered(), RETIRING_MOST - 1);
+            // The 64th moves all of them, in order.
+            let n = RETIRING_MOST as u64 - 1;
+            old_retire_resource_queueing(&OLD, (n, n));
+            gather(&GATHERING, &NEW, (n, n));
+            assert_eq!(gathered(), 0);
+            assert_eq!(*NEW.lock().unwrap(), *OLD.lock().unwrap());
+            // Asked: what is gathered goes.
+            for n in 64..70 {
+                old_retire_resource_queueing(&OLD, (n / 2, n));
+                gather(&GATHERING, &NEW, (n / 2, n));
+            }
+            assert_eq!(gathered(), 6);
+            GATHERING.with(|g| g.borrow_mut().hand_over());
+            assert_eq!(*NEW.lock().unwrap(), *OLD.lock().unwrap());
+            // Left gathered: the thread's end moves them.
+            for n in 70..75 {
+                old_retire_resource_queueing(&OLD, (1, n));
+                gather(&GATHERING, &NEW, (1, n));
+            }
+            assert_eq!(NEW.lock().unwrap().len(), 70);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(*NEW.lock().unwrap(), *OLD.lock().unwrap());
+    }
+
+    /// Threads retiring side by side at random: each thread's entries reach
+    /// the queue with their numbers and in their order as they did
+    /// straight; between hand-overs the queue holds a beginning of them,
+    /// and fewer than [`RETIRING_MOST`] wait.
+    #[test]
+    fn gathered_entries_reach_the_queue_as_they_did_straight() {
+        static OLD: Queue = Mutex::new(VecDeque::new());
+        static NEW: Queue = Mutex::new(VecDeque::new());
+        thread_local! {
+            static GATHERING: RefCell<Gathered<u64>> =
+                const { RefCell::new(Gathered::new(&NEW)) };
+        }
+        let threads: Vec<_> = (1..=4u64)
+            .map(|thread| {
+                std::thread::spawn(move || {
+                    let mut seed = 0x9E37_79B9_7F4A_7C15 ^ (thread * 0x1234_5678_9ABC);
+                    let mut stamp = 0u64;
+                    for n in 0..1500u64 {
+                        let r = xorshift(&mut seed);
+                        let asked = r.is_multiple_of(23);
+                        if asked {
+                            GATHERING.with(|g| g.borrow_mut().hand_over());
+                        } else {
+                            // Numbers mostly rising, at times an older one
+                            // (threads that overtake each other).
+                            stamp += (r >> 8) % 3;
+                            let at = stamp.saturating_sub((r >> 16) % 2);
+                            old_retire_resource_queueing(&OLD, (at, thread << 32 | n));
+                            gather(&GATHERING, &NEW, (at, thread << 32 | n));
+                        }
+                        let gathered = GATHERING.with(|g| g.borrow().entries.len());
+                        assert!(gathered < RETIRING_MOST);
+                        if asked || n.is_multiple_of(50) {
+                            let (new, old) = (of_thread(&NEW, thread), of_thread(&OLD, thread));
+                            assert_eq!(new.len() + gathered, old.len());
+                            assert_eq!(new[..], old[..new.len()]);
+                            if asked {
+                                assert_eq!(new, old);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(NEW.lock().unwrap().len(), OLD.lock().unwrap().len());
+        for thread in 1..=4 {
+            assert_eq!(of_thread(&NEW, thread), of_thread(&OLD, thread));
+        }
+    }
+}
 
 /// What the layer did to the host's objects lately, newest last (sweeps
 /// that let host copies go, pipeline library calls, saves and trims): said

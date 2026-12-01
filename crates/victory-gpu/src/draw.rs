@@ -5388,6 +5388,9 @@ impl State {
             }
             made.push((slot, first * 32));
         }
+        // The slots' old resources retired above, under one lock
+        // (`crate::host::flush_retired`).
+        crate::host::flush_retired();
         made
     }
 

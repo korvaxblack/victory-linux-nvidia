@@ -794,6 +794,10 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         host.close();
     }
+    // What this thread's recording retired, under one lock
+    // (`crate::host::flush_retired`).
+    #[cfg(windows)]
+    crate::host::flush_retired();
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
