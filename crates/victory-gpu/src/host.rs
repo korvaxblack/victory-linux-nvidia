@@ -2991,14 +2991,83 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
     }
-}
 
-impl Drop for Deferred {
-    fn drop(&mut self) {
+    /// What dropping it gives back (`Drop for Deferred`): the chunks of
+    /// upload memory to their pools, and its upload buffers' count and
+    /// bytes out of [`ALIVE`].
+    fn give_back(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_uploads(std::mem::take(&mut self.pooled));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+    }
+
+    /// Empties it for a list's next recording ([`HostList::reset`]), as a
+    /// new one in its place did, keeping the room its collections have.
+    /// Replacing it every reset of every list let go of the memory of some
+    /// sixteen lists and five tables, which the next recording made anew
+    /// (per-frame review 2026-12-01).
+    ///
+    /// The same happens, in the same order: what `Drop for Deferred` does
+    /// ([`Deferred::give_back`]), then each field emptied in the order of
+    /// its declaration, which is the order a drop drops them in (a list's
+    /// elements first to last, as its drop does). What is left equals
+    /// `Deferred::default()`, which has no effects to make (no field has a
+    /// hash state of its own to seed). Its own drop later gives back
+    /// nothing, as a new one's did.
+    fn clear(&mut self) {
+        self.give_back();
+        // Every field by name: one added later must be added here.
+        let Self {
+            copies,
+            uploads,
+            pooled,
+            plane_uploads,
+            prelude_uploads,
+            detiles,
+            upload_bytes,
+            kept,
+            bound,
+            refreshed,
+            gpu_written,
+            filled,
+            textures,
+            writes,
+            backs,
+            back_wanted,
+            texture_backs,
+            budget_zeroed,
+            indirect_readable,
+            placed_written,
+            placed_cbv,
+        } = self;
+        copies.clear();
+        uploads.clear();
+        pooled.clear();
+        plane_uploads.clear();
+        prelude_uploads.clear();
+        detiles.clear();
+        *upload_bytes = 0;
+        kept.clear();
+        bound.clear();
+        refreshed.clear();
+        gpu_written.clear();
+        filled.clear();
+        textures.clear();
+        writes.clear();
+        backs.clear();
+        back_wanted.clear();
+        texture_backs.clear();
+        *budget_zeroed = false;
+        *indirect_readable = 0;
+        placed_written.clear();
+        *placed_cbv = None;
+    }
+}
+
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        self.give_back();
     }
 }
 
@@ -3157,6 +3226,160 @@ mod deferred_review {
                 assert_eq!(a, b, "seed {seed} step {step}");
                 assert_eq!(old.len(), new.len());
             }
+        }
+    }
+
+    /// `HostList::reset`'s emptying of the list's `Deferred` before the
+    /// review, as it was: a new one in its place.
+    fn old_reset(deferred: &mut Deferred) {
+        *deferred = Deferred::default();
+    }
+
+    /// Notes its number in the log when it is dropped.
+    struct Noted(usize, Arc<Mutex<Vec<usize>>>);
+
+    impl Drop for Noted {
+        fn drop(&mut self) {
+            self.1.lock().unwrap().push(self.0);
+        }
+    }
+
+    /// Whether `d` is as `Deferred::default()` makes one, field by field.
+    fn as_new(d: &Deferred) -> bool {
+        let Deferred {
+            copies,
+            uploads,
+            pooled,
+            plane_uploads,
+            prelude_uploads,
+            detiles,
+            upload_bytes,
+            kept,
+            bound,
+            refreshed,
+            gpu_written,
+            filled,
+            textures,
+            writes,
+            backs,
+            back_wanted,
+            texture_backs,
+            budget_zeroed,
+            indirect_readable,
+            placed_written,
+            placed_cbv,
+        } = d;
+        copies.is_empty()
+            && uploads.is_empty()
+            && pooled.is_empty()
+            && plane_uploads.is_empty()
+            && prelude_uploads.is_empty()
+            && detiles.is_empty()
+            && *upload_bytes == 0
+            && kept.is_empty()
+            && bound.is_empty()
+            && refreshed.is_empty()
+            && gpu_written.is_empty()
+            && filled.is_empty()
+            && textures.is_empty()
+            && writes.is_empty()
+            && backs.is_empty()
+            && back_wanted.is_empty()
+            && texture_backs.is_empty()
+            && !*budget_zeroed
+            && *indirect_readable == 0
+            && placed_written.is_empty()
+            && placed_cbv.is_none()
+    }
+
+    /// A list's record filled with what a test can make: steps whose work
+    /// holds noted values (dropped with the step), the tables, the upload
+    /// bytes (counted in `ALIVE` as `hold_upload` counts them), the flags.
+    fn recorded(seed: u64, log: &Arc<Mutex<Vec<usize>>>, bytes: u64) -> Deferred {
+        let mut rng = Rng(0x1D8E_4E27_C47D_124F ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut d = Deferred::default();
+        for i in 0..rng.below(80) as usize {
+            let noted = Noted(i, log.clone());
+            d.copies.push(match rng.below(4) {
+                0 => Step::Copy(i, i + 1, 16),
+                1 => Step::Run(Box::new(move || {
+                    let _ = &noted;
+                })),
+                2 => Step::Host(
+                    Box::new(move || {
+                        let _ = &noted;
+                    }),
+                    (0, 0),
+                ),
+                _ => Step::Plane(
+                    (0, 0),
+                    Box::new(move || {
+                        let _ = &noted;
+                    }),
+                ),
+            });
+        }
+        for _ in 0..rng.below(50) {
+            let at = rng.below(1 << 40) as usize;
+            d.bound.insert(at);
+            d.refreshed.insert((at, at + 1, 64));
+            d.gpu_written.insert((at, at + 2, 64));
+            d.filled.insert((at, 64), rng.next());
+            d.textures.insert(at);
+            d.writes
+                .push((at, crate::queue::Written::Value(rng.next()), 8));
+        }
+        d.upload_bytes = bytes;
+        ALIVE[7].fetch_add(bytes, Ordering::Relaxed);
+        d.budget_zeroed = true;
+        d.indirect_readable = rng.below(1 << 40) as usize;
+        // The steps' own drops at the making (the copies') are not counted.
+        log.lock().unwrap().clear();
+        d
+    }
+
+    /// Emptying a list's record for its next recording leaves it as a new
+    /// one, drops what it held in the same order as replacing it did, and
+    /// gives back once: `Drop for Deferred`'s count of upload bytes in
+    /// `ALIVE` falls by the record's bytes at the reset and not again when
+    /// the record itself goes, as before. The room of its list of steps is
+    /// kept. (`ALIVE[7]` is counted with a bit no real upload reaches, so
+    /// other tests' uploads meanwhile do not change what is read.)
+    #[test]
+    fn an_emptied_list_record_is_as_a_new_one_and_gives_back_once() {
+        const BYTES: u64 = 1 << 52;
+        let times =
+            |before: u64, after: u64| before.wrapping_sub(after).wrapping_add(1 << 47) >> 52;
+        let bytes = || ALIVE[7].load(Ordering::Relaxed);
+        for seed in 1..=16u64 {
+            let mut dropped = Vec::new();
+            for old in [true, false] {
+                let log = Arc::new(Mutex::new(Vec::new()));
+                let mut d = recorded(seed, &log, BYTES);
+                let room = d.copies.capacity();
+                let before = bytes();
+                if old {
+                    old_reset(&mut d);
+                } else {
+                    d.clear();
+                    assert_eq!(d.copies.capacity(), room);
+                }
+                assert_eq!(
+                    times(before, bytes()),
+                    1,
+                    "seed {seed}: given back at the reset"
+                );
+                assert!(as_new(&d), "seed {seed}");
+                dropped.push(std::mem::take(&mut *log.lock().unwrap()));
+                let before = bytes();
+                drop(d);
+                assert_eq!(times(before, bytes()), 0, "seed {seed}: and not again");
+                assert!(log.lock().unwrap().is_empty());
+            }
+            assert_eq!(
+                dropped[1], dropped[0],
+                "seed {seed}: the same, in the same order"
+            );
         }
     }
 }
@@ -7508,7 +7731,7 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        self.deferred().clear();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
