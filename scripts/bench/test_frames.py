@@ -546,7 +546,8 @@ class Playtest(unittest.TestCase):
         self.assertEqual(runs["before"], ["VICTORY_GPU_ONLY=0", "VICTORY_WINE_MAP=0", "VICTORY_WRITE_TRACK=off",
                                           "VICTORY_WINDOWS_BAR_MB=0", "VICTORY_ALIAS_TARGETS=1", "WINEFSYNC=0",
                                           "WINEESYNC=0", "WINENTSYNC=0", "VICTORY_ALIAS_CAST=0",
-                                          "VICTORY_ALIAS_DIRECT=0", "VICTORY_PAIRED_FOR=", "VICTORY_HEAP="])
+                                          "VICTORY_ALIAS_DIRECT=0", "VICTORY_PAIRED_FOR=", "VICTORY_HEAP=",
+                                          "VICTORY_FRAME_INTERVAL_US=33333"])
         linux = frames.linux_defaults(os.path.join(here, "..", "linux", "play.sh"))
         for switch in runs["before"][:4] + runs["before"][8:]:
             key, value = switch.split("=", 1)
@@ -557,7 +558,10 @@ class Playtest(unittest.TestCase):
         session_g = (("VICTORY_ALIAS_CAST", "1", "aliascast", "aliascast0", "0"),
                      ("VICTORY_ALIAS_DIRECT", "1", "aliasdirect", "aliasdirect0", "0"),
                      ("VICTORY_PAIRED_FOR", "71883e40620a567a,34992f2b65a789a5", "ssrpaired", "unpaired", ""),
-                     ("VICTORY_HEAP", "mi", "heapmi", "heapsys", ""))
+                     ("VICTORY_HEAP", "mi", "heapmi", "heapsys", ""),
+                     # No frame cap for every test from session H on (the owner's choice), as the Windows
+                     # launcher's --fps 1000 sets: cap30 puts the title's 30 back.
+                     ("VICTORY_FRAME_INTERVAL_US", "1000", "nocap", "cap30", "33333"))
         for key, value, gone, undo, off in session_g:
             self.assertEqual(linux[key], value, key)
             self.assertNotIn(gone, runs)
@@ -851,7 +855,8 @@ class PlaySh(unittest.TestCase):
             head, report = head_and_report(d, 1048576)
         for line in ("# VICTORY_WINE_MAP=1", "# VICTORY_GPU_ONLY=1", "# VICTORY_WRITE_TRACK=scan", "# WINEFSYNC=1",
                      "# VICTORY_WINDOWS_BAR_MB=6144", "# VICTORY_ALIAS_CAST=1", "# VICTORY_ALIAS_DIRECT=1",
-                     "# VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5", "# VICTORY_HEAP=mi"):
+                     "# VICTORY_PAIRED_FOR=71883e40620a567a,34992f2b65a789a5", "# VICTORY_HEAP=mi",
+                     "# VICTORY_FRAME_INTERVAL_US=1000"):
             self.assertIn(line + "\n", head)
         # Whether short-lived targets share pages is the layer's, by the card it chose (alias_rt.rs).
         self.assertNotIn("# VICTORY_ALIAS_TARGETS=", head)

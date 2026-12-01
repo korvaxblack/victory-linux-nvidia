@@ -184,6 +184,10 @@ default __GL_SHADER_DISK_CACHE_SKIP_CLEANUP "1"
 #      - mimalloc as the layer's heap (VICTORY_HEAP=mi): +4.9 % fps, over 50 ms -20 %; a
 #        build without mimalloc says so and keeps the system's heap. It won within what
 #        two bases differ by; session H's heapsys run checks it.
+#      - No frame cap (VICTORY_FRAME_INTERVAL_US=1000), as `victory play`'s --fps 1000 sets on
+#        Windows (play.rs settings(), which play.sh does not apply): the title's own 30 fps
+#        cap held its screens at 30.0 fps and clipped the faster frames in play. The owner's
+#        choice of 2026-12-01, for every test from session H on; cap30 puts the cap back.
 #      (Every title buffer on the card, VICTORY_CARD_ALL=1, gave +1.1 %, within the noise,
 #      and its lower RAM peak was too: RAM peaks of two identical bases differed by 8.4 GB
 #      in session E. It is left off, so as not to spend card memory a 16 GB card lacks.)
@@ -199,6 +203,7 @@ default VICTORY_ALIAS_CAST "1"
 default VICTORY_ALIAS_DIRECT "1"
 default VICTORY_PAIRED_FOR "71883e40620a567a,34992f2b65a789a5"
 default VICTORY_HEAP "mi"
+default VICTORY_FRAME_INTERVAL_US "1000"
 MAX_MAPS="$(cat "${MAX_MAP_COUNT_FILE:-/proc/sys/vm/max_map_count}" 2>/dev/null || true)"
 case "$MAX_MAPS" in ''|*[!0-9]*) MAX_MAPS=0 ;; esac
 NOTE=""
