@@ -1,4 +1,52 @@
-# What session F decides, session G, and the batch after #58 (written 2026-12-01, before session F)
+# What session G decided, and the next batch (updated 2026-12-01, after session G)
+
+## Session G's answers (`notes/PLAYTEST-2026-11-30-5090.md`)
+- **Defaults now** (the owner's rule):
+  - `VICTORY_ALIAS_CAST=1` (+16.1 %);
+  - `VICTORY_ALIAS_DIRECT=1` (+15.5 %);
+  - the two reflection programs paired (+6.5 %);
+  - `VICTORY_HEAP=mi` (+4.9 %, within the noise);
+  - `VICTORY_CARD_ALL=1` (+1.1 %, within the noise; RAM peak -4.8 GB).
+- **Off:** `takeblocks`, `waterlight0`, `alias1`. `native1440` is a choice for play.
+- **The card is no longer the limit on the RTX 5090.** With the alias copies gone, the GPU wait is 0.1-0.4 ms and
+  preparing is ~26 ms. What comes next is processor work, first.
+- **The title's 30 fps cap is live on Linux:** its title screen holds 30.0 fps. It must be lifted before play passes 30.
+- **The card's untimed time:** ~8.5 ms of the card's frame is inside the title's lists in no timed command, and our
+  own lists take 3.6 ms (sends 3.39, compares 0.10).
+
+## The next batch, ranked for the processor (each with its gate)
+| # | Item | Source | Size | Gate |
+|---|---|---|---|---|
+| 1 | The title's frame interval patched on Linux too, so the 30 fps cap lifts | ours: `play.rs settings()` | small | none: play is at ~26-28 fps |
+| 2 | Unchanged single-level R8 textures not uploaded again; read without the runtime's mapping lock | foxhound `PLANE_SAME`, `PLANE_PIN` | ~60-80 lines | none: preparing is the limit |
+| 3 | The fault handler asks no `VirtualQuery` while another thread opens the block | foxhound `FAULT_ASK` | small | guard lock waits 15-19 ms summed a frame |
+| 4 | Retired objects dropped on a thread of their own | foxhound `BURY_ASIDE` | small | preparing |
+| 5 | The submit thread's passes | mandy `COPY_SCOPED`, `ENTRY_ONCE`, `KEEP_BY_LIST`, `CLOSED_AHEAD` | ~200 lines each | met: preparing is the limit |
+| 6 | Heap spans indexed as slots change; the texture queue kept by due frame | mandy d367675c7, 2a1e66b15, 716fc15d7 | ~470 + 90 lines | met |
+| 7 | A play build: release, no diagnostics' per-call clock or allocation counting; later `dist` with LTO, measured first | foxhound `[profile.dist]` | build scripts | measure against the diag build |
+| 8 | Preparing the next submission while one is sent | foxhound `SUBMIT_SPLIT`, `OFF_LINE` | ~700 lines | after 2-6, if preparing still leads |
+| 9 | The shader GPU tests (the paired form's among them) run under Wine on NVIDIA, as `victory-gpu`'s are | TuxBox's method | small | none: they have never run there |
+| 10 | The programs translated in an approximate half-wave form listed (`VICTORY_HOST_WAVE=32 VICTORY_WAVE_WHY=1 victory translate`), then a run with them paired | TuxBox's exact-or-none rule | none, then a run | none: a lead for blocks and splotches |
+| 11 | Barriers folded inside the title's lists | upstream `UAV_FOLD`, `WAIT_SHARE`, `QUIET_WAITS` | ~300-400 lines | when the card is the limit again |
+| 12 | Writes marked for every view heap that shows the same bytes | Vice-Tay `fix/refresh-aliased-texture-writes` | ~200 lines | met: missing and stand-in assets remain |
+| 13 | The main idle sweep's `mapped_bytes` reads only the end pages | ours | small | none: a correctness fix |
+| 14 | The card's time by pipeline without serialising lists (timestamps around each draw and dispatch) | TuxBox `gpu_timing.rs` | ~270 lines | none: finds the ~8.5 ms no timed command carries |
+| 15 | A fault marker ring in a readback heap and a 50 ms card sampler, since DRED does not work under vkd3d-proton | TuxBox `diagnostics/gpu_trace.rs` | ~400 lines | the next device loss |
+| 16 | Texture slots made due by DirectStorage writes by default | ours (`VICTORY_PAGE_WRITES` bit 2) | a default | session H's `pageslots` |
+
+- **Dropped:** foxhound's compares in one dispatch (`CARD_BATCH`): `ownstamps` put the compares at 0.10 ms.
+- **Done:** pipelines remembered by content (#59); the paired reflection programs (now a default).
+- **Waiting for their gates:**
+  - a fault sink in card memory: faults stay at ~80 a frame;
+  - relay fetch at landing;
+  - torn cars and people: none reported.
+
+## Session H
+In `notes/PLAYTEST-2026-11-30-5090.md`, "Next runs".
+
+---
+
+# Before session G: what session F was to decide, and the batch after #58 (written 2026-12-01, before session F)
 
 ## Session F (main at `34916a3f`, the exe and preload of session D)
 `scripts/linux/playtest.sh alias1 ssrpaired cardspans aliascopy0 base2`, plus four greps on session E's logs.

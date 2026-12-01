@@ -165,6 +165,24 @@ default __GL_SHADER_DISK_CACHE_SKIP_CLEANUP "1"
 #      reads that one's bytes until it is written; on NVIDIA's compressed targets that
 #      can be garbage. (Kemerd's fork made the sharing opt-in for the same reason: no
 #      discard when the pages change hands.)
+#    - Session G, 2026-12-01 (build e69682c, RTX 5090 PC; notes/PLAYTEST-2026-11-30-5090.md):
+#      - The lighting images the title reads as R9G9B9E5 straight from the R32 texture the
+#        card wrote, through a castable view, with no copy (VICTORY_ALIAS_CAST=1): +16.1 %
+#        fps, p95 -24.5 %, the sky and room light as before; 816.5 views a frame read in
+#        place, 1 copied. The copies were 7 ms of the card's frame; with them gone the
+#        processor is the limit. Where the device lacks relaxed format casting or enhanced
+#        barriers, the copy stays (the report's "alias cast offered" line says which).
+#      - Those copies that stay made texture to texture in one copy (VICTORY_ALIAS_DIRECT=1):
+#        +15.5 % fps on its own.
+#      - The two reflection programs in the paired form (VICTORY_PAIRED_FOR): +6.5 % fps,
+#        p95 -5.1 %, no glowing eyes, no mosaic on faces, no glitter on glass. The list keys
+#        the two programs it names alone: they are translated at their first use, no preload.
+#      - mimalloc as the layer's heap (VICTORY_HEAP=mi): +4.9 % fps, over 50 ms -20 %; a
+#        build without mimalloc says so and keeps the system's heap.
+#      - Every title buffer given a copy on the card (VICTORY_CARD_ALL=1): +1.1 % fps, the
+#        longest frame -11 %, the PC's memory at its peak 29.2 GB, not 34.0.
+#      The last two won within what two bases differ by; session H's heapsys and cardall0
+#      runs check them.
 #    VICTORY_WINE_MAP maps each block of title pages it shows, 50,000 and more in the
 #    world: where the kernel's limit on a process's mappings is lower than 262,144
 #    (some distributions keep 65,530), the three stay off and the run says how to
@@ -174,6 +192,11 @@ default WINEESYNC "1"
 default WINENTSYNC "1"
 default VICTORY_WINDOWS_BAR_MB "6144"
 default VICTORY_ALIAS_TARGETS "0"
+default VICTORY_ALIAS_CAST "1"
+default VICTORY_ALIAS_DIRECT "1"
+default VICTORY_PAIRED_FOR "71883e40620a567a,34992f2b65a789a5"
+default VICTORY_HEAP "mi"
+default VICTORY_CARD_ALL "1"
 MAX_MAPS="$(cat "${MAX_MAP_COUNT_FILE:-/proc/sys/vm/max_map_count}" 2>/dev/null || true)"
 case "$MAX_MAPS" in ''|*[!0-9]*) MAX_MAPS=0 ;; esac
 NOTE=""

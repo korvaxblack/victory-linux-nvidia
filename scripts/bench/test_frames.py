@@ -545,12 +545,35 @@ class Playtest(unittest.TestCase):
             self.assertNotIn(name, runs)
         self.assertEqual(runs["before"], ["VICTORY_GPU_ONLY=0", "VICTORY_WINE_MAP=0", "VICTORY_WRITE_TRACK=off",
                                           "VICTORY_WINDOWS_BAR_MB=0", "VICTORY_ALIAS_TARGETS=1", "WINEFSYNC=0",
-                                          "WINEESYNC=0", "WINENTSYNC=0"])
+                                          "WINEESYNC=0", "WINENTSYNC=0", "VICTORY_ALIAS_CAST=0",
+                                          "VICTORY_ALIAS_DIRECT=0", "VICTORY_PAIRED_FOR=", "VICTORY_HEAP=",
+                                          "VICTORY_CARD_ALL=0"])
         linux = frames.linux_defaults(os.path.join(here, "..", "linux", "play.sh"))
-        for switch in runs["before"][:5]:
+        for switch in runs["before"][:5] + runs["before"][8:]:
             key, value = switch.split("=", 1)
             self.assertIn(key, linux)
             self.assertNotEqual(linux[key], value)
+        # Session G's winners (2026-12-01, the owner's rule: a switch that wins a run with the picture fine
+        # becomes the default): play.sh's defaults since, each run gone, and one run that turns each off again.
+        session_g = (("VICTORY_ALIAS_CAST", "1", "aliascast", "aliascast0", "0"),
+                     ("VICTORY_ALIAS_DIRECT", "1", "aliasdirect", "aliasdirect0", "0"),
+                     ("VICTORY_PAIRED_FOR", "71883e40620a567a,34992f2b65a789a5", "ssrpaired", "unpaired", ""),
+                     ("VICTORY_HEAP", "mi", "heapmi", "heapsys", ""),
+                     ("VICTORY_CARD_ALL", "1", "cardall", "cardall0", "0"))
+        for key, value, gone, undo, off in session_g:
+            self.assertEqual(linux[key], value, key)
+            self.assertNotIn(gone, runs)
+            self.assertEqual(runs[undo], [f"{key}={off}"], undo)
+            self.assertNotIn(undo, defaults_listed)
+            self.assertNotIn(undo, second_listed)
+            self.assertNotEqual(off, value)
+        # TuxBox review 2026-12-01: a DirectStorage write makes the texture slots under it due only when asked
+        # (bit 2 of VICTORY_PAGE_WRITES; "1" is bits 1 and 2): one run for the stale and stand-in textures.
+        self.assertEqual(runs["pageslots"], ["VICTORY_PAGE_WRITES=1"])
+        self.assertNotIn("pageslots", defaults_listed)
+        self.assertNotIn("pageslots", second_listed)
+        with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "watch.rs")) as f:
+            self.assertIn('Ok("1") => 3,', f.read())
         # Whether the card waits for the bus or for pixels, on the defaults; none in the default list.
         self.assertEqual(runs["cardwindows"], ["VICTORY_CARD_WINDOWS_MB=4096"])
         self.assertEqual(runs["native1440"], ["VICTORY_NATIVE_1440P=1"])
@@ -568,13 +591,12 @@ class Playtest(unittest.TestCase):
         self.assertEqual(runs["aliascopy0"], ["VICTORY_ALIAS_COPY=0"])
         # The fork batch of 2026-12-01: one switch each, none in the default or second lists.
         batch = {
-            "aliasdirect": ["VICTORY_ALIAS_DIRECT=1"], "aliascast": ["VICTORY_ALIAS_CAST=1"],
             "ownstamps": ["VICTORY_OWN_STAMPS=1"], "lazytwins": ["VICTORY_LAZY_TWINS=1"],
             "awaited0": ["VICTORY_PIPELINE_AWAITED=0"], "refusedkeep": ["VICTORY_REFUSED_KEEP=1"],
             "guardbatch": ["VICTORY_GUARD_BATCH=1"], "takeblocks": ["VICTORY_TAKE_BLOCKS=1"],
             "widenested": ["VICTORY_WIDE_NESTED=1"], "hashbackoff": ["VICTORY_TEXTURE_HASH_BACKOFF=1"],
             "rangememo": ["VICTORY_RANGE_MEMO=1"], "library0": ["VICTORY_LIBRARY=0"],
-            "cardall": ["VICTORY_CARD_ALL=1"], "waterlight0": ["VICTORY_WATER_LIGHT=0"],
+            "waterlight0": ["VICTORY_WATER_LIGHT=0"],
             "hostfloat": ["VICTORY_HOST_FLOAT=1"], "floatshort": ["VICTORY_MINMAX_NONZERO=1", "VICTORY_MED3_CLAMP=1"],
             "shadowlit": ["VICTORY_SHADOW_RAYS_LIT=1"], "fenceglobal0": ["VICTORY_UAV_FENCE_GLOBAL=0"],
             "twinbias": ["VICTORY_TWIN_BIAS=1"],
@@ -603,10 +625,11 @@ class Playtest(unittest.TestCase):
                 self.assertIn(f'"{switch.split("=", 1)[0]}"', keyed, name)
         # VICTORY_BIG_DIRECT acts in release builds only (bigalloc.rs); the session's build is the diag one.
         self.assertNotIn("bigdirect", defaults_listed)
-        # VICTORY_HEAP=mi acts only in a build with mimalloc linked in (heap.rs), and changes every
-        # allocation of the layer: named, never by default.
-        self.assertEqual(runs["heapmi"], ["VICTORY_HEAP=mi"])
-        self.assertNotIn("heapmi", defaults_listed)
+        # VICTORY_HEAP=mi acts only in a build with mimalloc linked in (heap.rs): play.sh asks for it since
+        # session G; set but empty, the system's heap, with no warning (heap.rs line()).
+        self.assertEqual(runs["heapsys"], ["VICTORY_HEAP="])
+        with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "heap.rs")) as f:
+            self.assertIn('Some(value) if !value.is_empty() => (true,', f.read())
         # rtresolve builds ~1,000 more pipelines on its first run: last of the default list.
         self.assertEqual(defaults_listed[-1], "rtresolve")
         # The second session: switches that exist, one run each, none in the default list.
@@ -645,31 +668,34 @@ class Playtest(unittest.TestCase):
         self.assertNotIn("wide7168d", runs)
         for name, program in (("wide71883", "71883e40620a567a"), ("wide34992", "34992f2b65a789a5")):
             self.assertIn(program, listed)
-            (switch,) = runs[name]
+            # The paired form comes before the wave-wide one, and play.sh pairs the two since session G:
+            # the bisect runs name none, so the wave-wide form is what they measure.
+            switch, paired = runs[name]
+            self.assertEqual(paired, "VICTORY_PAIRED_FOR=")
             key, value = switch.split("=", 1)
             self.assertEqual(key, "VICTORY_WAVE_WIDE_FALLBACK_SKIP")
             self.assertEqual(value.split(","), [h for h in listed if h != program], name)
             self.assertNotIn(name, defaults_listed)
         # The two of them the wave-wide form breaks, in the paired form: named by the switch the
         # translator reads, the skip list left as it is (the paired form comes before the wave-wide one).
-        (switch,) = runs["ssrpaired"]
-        key, value = switch.split("=", 1)
-        self.assertEqual(key, "VICTORY_PAIRED_FOR")
+        # The two of them the wave-wide form breaks, in the paired form: play.sh names them since session G,
+        # by the switch the translator reads, the skip list left as it is (the paired form comes first).
+        value = linux["VICTORY_PAIRED_FOR"]
         self.assertEqual(value.split(","), ["71883e40620a567a", "34992f2b65a789a5"])
         self.assertTrue(all(h in listed for h in value.split(",")))
         with open(os.path.join(here, "..", "..", "crates", "victory-shader", "src", "emit", "lower.rs")) as f:
-            self.assertIn('std::env::var("VICTORY_PAIRED_FOR")', f.read())
-        self.assertNotIn("ssrpaired", defaults_listed)
-        self.assertNotIn("ssrpaired", second_listed)
-        # The same with the ray-miss program run: the same translations, and texels written this frame.
-        self.assertEqual(runs["pairedmiss"], runs["ssrpaired"] + ["VICTORY_RAYMISS_KEEP=1"])
-        # REFLECTIONS-INPUTS-PLAN.md's runs without code: the estimate over the miss's sky light, and
-        # transient targets on pages of their own; both on ssrpaired's translations (runtime switches only).
-        self.assertEqual(runs["pairedest"], runs["pairedmiss"] + ["VICTORY_AMBIENT_SPECULAR=1",
-                                                                  "VICTORY_AMBIENT_SPECULAR_BOUND=1"])
-        for name in ("pairedmiss", "pairedest"):
-            self.assertNotIn(name, defaults_listed)
-            self.assertNotIn(name, second_listed)
+            lower = f.read()
+        self.assertIn('std::env::var("VICTORY_PAIRED_FOR")', lower)
+        # Set but empty, it names no program and warns of none (parse_paired_for drops empty names).
+        self.assertIn(".filter(|h| !h.is_empty())", lower)
+        # On the paired default, the ray-miss program run is raymisskeep's switch alone: pairedmiss is gone.
+        self.assertNotIn("pairedmiss", runs)
+        # REFLECTIONS-INPUTS-PLAN.md's run without code: the estimate over the miss's sky light, with the miss
+        # program run, on the paired default's translations (runtime switches only).
+        self.assertEqual(runs["pairedest"], runs["raymisskeep"] + ["VICTORY_AMBIENT_SPECULAR=1",
+                                                                   "VICTORY_AMBIENT_SPECULAR_BOUND=1"])
+        self.assertNotIn("pairedest", defaults_listed)
+        self.assertNotIn("pairedest", second_listed)
         with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "shader_cache.rs")) as f:
             keyed = re.search(r"const KEYED: \[&str; \d+\] = \[(.*?)\];", f.read(), re.S).group(1)
         for switch in ("VICTORY_RAYMISS_KEEP", "VICTORY_AMBIENT_SPECULAR", "VICTORY_AMBIENT_SPECULAR_BOUND",
