@@ -1868,7 +1868,7 @@ fn workers() -> &'static Workers {
                     };
                     workers.busy_at.store(now_us(), Ordering::Relaxed);
                     let _working = crate::timeline::span("a job for another thread");
-                    job();
+                    in_wide_job(job);
                     workers.busy_at.store(now_us(), Ordering::Relaxed);
                 }
             });
@@ -1877,10 +1877,45 @@ fn workers() -> &'static Workers {
     workers
 }
 
+thread_local! {
+    /// Whether this thread is running a job of [`wide`]'s.
+    static IN_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs a job of [`wide`]'s, noted as one ([`IN_WIDE`]).
+fn in_wide_job(job: Job) {
+    let was = IN_WIDE.replace(true);
+    job();
+    IN_WIDE.set(was);
+}
+
+/// Whether a job of [`wide`]'s does work it spreads itself, in place
+/// (`VICTORY_WIDE_NESTED=1`; off by default: queued behind the others, as
+/// before). (In VIctory-RDNA, where it is on, the same name set to 1 means
+/// the opposite: queued, as before.)
+///
+/// Why (VIctory-RDNA 69ebdaf): queued behind the others, a refresh job that
+/// spreads its own copies ([`Shadow::take_all`]) took the queue's next job
+/// meanwhile (another buffer's whole refresh) and then waited for its own:
+/// "copying" took 35.5 ms of the workers' time a frame for 44 MB there, 17.2
+/// ms done in place.
+fn wide_nested() -> bool {
+    #[cfg(test)]
+    if WIDE_NESTED_IN_TEST.load(Ordering::Relaxed) {
+        return true;
+    }
+    crate::asked_for!("VICTORY_WIDE_NESTED")
+}
+
+/// [`wide_nested`], for tests (on all threads: done in place or queued, the
+/// work is the same).
+#[cfg(test)]
+static WIDE_NESTED_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
-    if jobs.len() < 2 {
+    if jobs.len() < 2 || IN_WIDE.get() && wide_nested() {
         for job in jobs {
             job();
         }
@@ -1925,7 +1960,7 @@ fn wide(jobs: Vec<Job>) {
         match job {
             Some(job) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
+                in_wide_job(job)
             }
             None => break,
         }
@@ -2292,6 +2327,39 @@ mod wide_tests {
         super::set_passes_hot(None);
         stop.store(true, Ordering::Relaxed);
         busy_threads.into_iter().for_each(|t| t.join().unwrap());
+    }
+
+    /// With `VICTORY_WIDE_NESTED=1`, work a job of `wide`'s spreads is done
+    /// by that job's thread, all of it, before `wide` returns.
+    #[test]
+    fn nested_wide_work_is_done_in_place() {
+        super::WIDE_NESTED_IN_TEST.store(true, Ordering::Relaxed);
+        let done = Arc::new(AtomicUsize::new(0));
+        let elsewhere = Arc::new(AtomicUsize::new(0));
+        let outer: Vec<Job> = (0..4)
+            .map(|_| {
+                let (done, elsewhere) = (done.clone(), elsewhere.clone());
+                Box::new(move || {
+                    let me = std::thread::current().id();
+                    let inner: Vec<Job> = (0..3)
+                        .map(|_| {
+                            let (done, elsewhere) = (done.clone(), elsewhere.clone());
+                            Box::new(move || {
+                                if std::thread::current().id() != me {
+                                    elsewhere.fetch_add(1, Ordering::Relaxed);
+                                }
+                                done.fetch_add(1, Ordering::Relaxed);
+                            }) as Job
+                        })
+                        .collect();
+                    wide(inner);
+                }) as Job
+            })
+            .collect();
+        wide(outer);
+        super::WIDE_NESTED_IN_TEST.store(false, Ordering::Relaxed);
+        assert_eq!(done.load(Ordering::Relaxed), 12);
+        assert_eq!(elsewhere.load(Ordering::Relaxed), 0, "nested work went to another thread");
     }
 
     /// With the helpers kept awake ([`super::hot`]), every job still runs
