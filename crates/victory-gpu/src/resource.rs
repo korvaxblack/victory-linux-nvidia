@@ -409,15 +409,36 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// Whether title texture `this` already has a lazily allocated colour twin.
+/// Whether title texture `this` has a colour twin: made at this question
+/// if it is to have one, or with `VICTORY_LAZY_TWINS=1` whether an unordered
+/// access view made one already.
 #[cfg(windows)]
 pub(crate) fn has_twin(this: This) -> bool {
     if this.is_null() {
         return false;
     }
     let r = resource(this);
+    if !lazy_twins() {
+        // Made at the first question, so no sync into the twin is skipped:
+        // a twin made later started from stale content, blocks of it on
+        // screen (upstream 4ffb47bb). Only a depth texture with unordered
+        // access has one ([`twin_texture`]).
+        const DEPTH_AND_UNORDERED: u32 = 6;
+        return r.desc.flags & DEPTH_AND_UNORDERED == DEPTH_AND_UNORDERED
+            && ensure_twin(this).is_some();
+    }
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     made.as_ref().is_some_and(|(_, twin)| twin.is_some())
+}
+
+/// Whether a depth texture's colour twin is made only when an unordered
+/// access view first needs it, the syncs into it skipped until then
+/// (`VICTORY_LAZY_TWINS=1`; off by default: made at the first use of the
+/// texture, upstream 4ffb47bb).
+#[cfg(windows)]
+fn lazy_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TWINS").is_some_and(|v| v == "1"))
 }
 
 /// Ensures title texture `this`'s depth-UAV colour twin is allocated if eligible.
@@ -1313,6 +1334,10 @@ pub(crate) struct HostTexture {
     /// Backed by physical-page aliased Tier-2 heap tiles (`crate::alias_rt`):
     /// requires D3D12 aliasing barriers on write transitions.
     pub(crate) aliased_rt: bool,
+    /// Made with R9G9B9E5_SHAREDEXP among its castable formats
+    /// (`crate::texture::alias_cast`): R9G9B9E5 views placed in the title
+    /// texture's memory read it in place ([`cast_alias_of`]).
+    pub(crate) castable_r9g9b9e5: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1597,6 +1622,67 @@ pub(crate) fn alias_of(this: This) -> Option<Held> {
 #[cfg(windows)]
 pub(crate) fn is_aliased(this: This) -> bool {
     alias_with(this, |_| ()).is_some()
+}
+
+/// Whether `this` is an R32_UINT or R32_SINT title texture the host writes
+/// (in [`TARGETS_AT`]): one whose R9G9B9E5 views placed in its memory may
+/// read it in place ([`cast_alias_of`]).
+#[cfg(windows)]
+pub(crate) fn is_castable_alias_source(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    r.desc.dimension != BUFFER && !fills(&r.desc) && matches!(pc_format(r.desc.format), 42 | 43)
+}
+
+/// Whether `this` is an R9G9B9E5_SHAREDEXP texture made for a view the
+/// title placed in memory ([`texture_at`]).
+#[cfg(windows)]
+pub(crate) fn is_r9g9b9e5_placed(this: This) -> bool {
+    const R9G9B9E5: u32 = 67;
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    r.desc.dimension != BUFFER
+        && r.host.placed.load(std::sync::atomic::Ordering::Relaxed)
+        && pc_format(r.desc.format) == R9G9B9E5
+}
+
+/// For `this`, an R9G9B9E5 texture made for a view the title placed in
+/// memory: the texture the host writes there ([`alias_of`], pinned) and its
+/// host copy, when that copy was made castable to R9G9B9E5
+/// (`crate::texture::alias_cast`) and the draw or dispatch being bound does
+/// not write it too (`crate::draw::draw_writes_texture`: the one texture
+/// cannot be in a written and a read state at once, which the copy
+/// separates). The view then reads that copy in place: no copy, no host
+/// texture of its own. `None`: [`alias_of`]'s copy, as before (mandy
+/// d9a75eb8f).
+#[cfg(windows)]
+pub(crate) fn cast_alias_of(this: This) -> Option<(Held, std::sync::Arc<HostTexture>)> {
+    if !crate::texture::alias_cast() || !is_r9g9b9e5_placed(this) {
+        return None;
+    }
+    let held = alias_of(this)?;
+    if crate::draw::draw_writes_texture(held.get()) {
+        return None;
+    }
+    let (copy, _) = hosted(held.get(), true)?;
+    copy.castable_r9g9b9e5.then_some((held, copy))
+}
+
+/// For `this`, an R9G9B9E5 texture made for a view the title placed in
+/// memory, with [`cast_alias_of`] asked for: the serial of the host copy
+/// its views read in place now, 0 when they read its own copy. `None` for
+/// any other resource, and for all without `VICTORY_ALIAS_CAST=1`. Slots
+/// and tables made from such a view are made again when it changes.
+#[cfg(windows)]
+pub(crate) fn cast_alias_serial(this: This) -> Option<u64> {
+    if !crate::texture::alias_cast() || !is_r9g9b9e5_placed(this) {
+        return None;
+    }
+    Some(cast_alias_of(this).map_or(0, |(_, copy)| copy.serial))
 }
 
 /// The lookup behind [`alias_of`]: `found` runs on the texture while the
@@ -1891,24 +1977,34 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
-        let (texture, aliased_rt) = match texture {
-            Some(texture) => (Some(texture), false),
-            None => match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, alias) {
-                Some((t, aliased_rt)) => (Some(t), aliased_rt),
-                None => (None, false),
-            },
+        let (texture, made_as) = match texture {
+            Some(texture) => (Some(texture), MadeAs::Own),
+            None => {
+                match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, alias)
+                {
+                    Some((t, made_as)) => (Some(t), made_as),
+                    None => (None, MadeAs::Own),
+                }
+            }
         };
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
         r.host.twin_tried.store(false, Relaxed);
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        let castable = made_as == MadeAs::CastableR9g9b9e5;
+        // (A castable texture starts in the common layout: the common state.)
+        let state = if castable {
+            0
+        } else {
+            crate::host::legal_state(&texture, crate::host::texture_state(r.host.state))
+        };
         let mut host = match tiled {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
-            None if aliased_rt => HostTexture::new_aliased_rt(texture, state),
+            None if made_as == MadeAs::AliasedRt => HostTexture::new_aliased_rt(texture, state),
             None => HostTexture::new(texture, state),
         };
+        host.castable_r9g9b9e5 = castable;
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
@@ -2919,7 +3015,9 @@ pub(crate) fn let_go_idle() {
         }
     }
     // Every 5 s, also reclaim placed render targets / UAVs whose title memory
-    // has been unmapped and which have been idle and unreferenced for 30 s.
+    // has been unmapped (their first page, a quick filter; all of their
+    // range before one goes, `take_unmapped_host`) and which have been idle
+    // and unreferenced for 30 s.
     static NEXT_DEAD_RT_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now_ms = crate::host::now_ms();
     let next_rt = NEXT_DEAD_RT_SWEEP.load(Relaxed);
@@ -2940,6 +3038,13 @@ pub(crate) fn let_go_idle() {
             {
                 continue;
             }
+            // Views the runtime maps lazily are made real first, as
+            // `committed` does for the first page: the proof below asks
+            // Windows (`crate::texture::wholly_unmapped`).
+            if crate::watch::soft().is_none() {
+                let span = footprint(&r.desc).map_or(1, |f| f.size as usize);
+                crate::watch::materialize(r.data() as usize, span);
+            }
             let gone = {
                 let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
                 let idle = made.as_ref().is_some_and(|(host, _)| {
@@ -2947,12 +3052,13 @@ pub(crate) fn let_go_idle() {
                         && std::sync::Arc::strong_count(host) == 1
                         && crate::host::references(&host.texture) == 1
                 });
-                if idle {
-                    r.host.used.store(0, Relaxed);
-                    r.host.twin_tried.store(false, Relaxed);
-                    made.take()
-                } else {
-                    None
+                match idle.then(|| r.take_unmapped_host(&mut made)).flatten() {
+                    Some(copy) => {
+                        r.host.used.store(0, Relaxed);
+                        r.host.twin_tried.store(false, Relaxed);
+                        Some(copy)
+                    }
+                    None => None,
                 }
             };
             if let Some((host, twin)) = gone {
@@ -3472,6 +3578,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: false,
+            castable_r9g9b9e5: false,
         }
     }
 
@@ -3498,6 +3605,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: true,
+            castable_r9g9b9e5: false,
         }
     }
 
@@ -3524,6 +3632,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: false,
+            castable_r9g9b9e5: false,
         }
     }
 }
@@ -3617,6 +3726,19 @@ fn host_texture(
     host_texture_as(desc, state, clear, false, None).map(|(t, _)| t)
 }
 
+/// How [`host_texture_as`] made a host texture.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MadeAs {
+    /// In memory of its own or a block's, as always.
+    Own,
+    /// On physical-page aliased heap tiles (`crate::alias_rt`).
+    AliasedRt,
+    /// Committed, with R9G9B9E5_SHAREDEXP among its castable formats, in the
+    /// common layout (`crate::texture::create_committed_r9g9b9e5_or_legacy`).
+    CastableR9g9b9e5,
+}
+
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
 /// tiles level by level (`crate::tiles`).
 #[cfg(windows)]
@@ -3626,7 +3748,7 @@ fn host_texture_as(
     clear: *const c_void,
     reserved: bool,
     alias: Option<(usize, u64)>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, MadeAs)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -3699,7 +3821,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some((t, false));
+        return Some((t, MadeAs::Own));
     }
     // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
     // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
@@ -3719,10 +3841,11 @@ fn host_texture_as(
             crate::host::name(&t, || {
                 format!("aliased RT {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
             });
-            return Some((t, true));
+            return Some((t, MadeAs::AliasedRt));
         }
     }
     let mut texture: Option<ID3D12Resource> = None;
+    let mut made_as = MadeAs::Own;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
@@ -3738,6 +3861,35 @@ fn host_texture_as(
                 &mut texture,
             )
         }
+    } else if !fills(desc)
+        // SAFETY: the description has the host layout (checked size, same
+        // fields).
+        && crate::texture::want_r9g9b9e5_cast(unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() })
+    {
+        // A texture the host writes that R9G9B9E5 views the title places in
+        // its memory may read in place (`crate::texture::alias_cast`): made
+        // with that castable format when asked for and offered, else as
+        // below.
+        // SAFETY: as below; the description has the host layout.
+        unsafe {
+            crate::texture::create_committed_r9g9b9e5_or_legacy(
+                &host.device,
+                &heap,
+                crate::host::not_resident(),
+                &*(&raw const d).cast::<D3D12_RESOURCE_DESC>(),
+                D3D12_RESOURCE_STATES(crate::host::legal_for(
+                    d.flags,
+                    crate::host::texture_state(state),
+                ) as i32),
+                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+            )
+        }
+        .map(|(made, castable)| {
+            if castable {
+                made_as = MadeAs::CastableR9g9b9e5;
+            }
+            texture = Some(made);
+        })
     } else {
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
@@ -3772,7 +3924,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture.map(|t| (t, false))
+    texture.map(|t| (t, made_as))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -3869,7 +4021,52 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
 }
 
+/// Takes `slot` when `[at, at + len)` is proven wholly unmapped
+/// (`crate::texture::wholly_unmapped`); `None`, `slot` left as it was, when
+/// it is not, when the range is bad or when the runtime is changing a
+/// mapping (the guard is only tried, never waited for: the caller holds the
+/// table of textures and the texture's own lock). The guard is held while
+/// the copy leaves `slot`. Broadside-RT 61df6b30 / 01a8414a: a render target
+/// whose first page was unmapped went with its host copy, the only place
+/// its contents are, while the rest of its memory was still mapped.
+#[cfg(windows)]
+fn take_if_unmapped<T>(at: usize, len: usize, slot: &mut Option<T>) -> Option<T> {
+    if at == 0 || len == 0 || at.checked_add(len).is_none() {
+        return None;
+    }
+    let reading = crate::watch::title_memory_reading_now()?;
+    take_if_unmapped_under(at, len, &reading, slot)
+}
+
+/// [`take_if_unmapped`] under a guard the caller holds.
+#[cfg(windows)]
+fn take_if_unmapped_under<T>(
+    at: usize,
+    len: usize,
+    reading: &crate::watch::Reading,
+    slot: &mut Option<T>,
+) -> Option<T> {
+    if !crate::texture::wholly_unmapped(at, len, reading) {
+        return None;
+    }
+    slot.take()
+}
+
 impl Resource {
+    /// The host copy out of `made` (the texture's own lock, held by the
+    /// caller) if all of the texture's range is unmapped
+    /// ([`take_if_unmapped`]); `None`, the copy left, when its size is not
+    /// known, it is not placed at an address, or the runtime is changing a
+    /// mapping.
+    #[cfg(windows)]
+    fn take_unmapped_host(&self, made: &mut Option<Made>) -> Option<Made> {
+        let Backing::Address(address) = self.backing else {
+            return None;
+        };
+        let size = usize::try_from(footprint(&self.desc)?.size).ok()?;
+        take_if_unmapped(address as usize, size, made)
+    }
+
     fn data(&self) -> *mut u8 {
         match self.backing {
             Backing::Committed(ref memory) => memory.ptr.as_ptr(),
@@ -3941,6 +4138,12 @@ fn hand_out_resource(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
+            // Slots of R9G9B9E5 views placed there that read the texture
+            // there before in place are made again (`cast_alias_of`): the
+            // title's slots are not written for it.
+            if crate::texture::alias_cast() {
+                crate::descriptor::host::levels_changed(resource.data() as u64);
+            }
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -3969,6 +4172,11 @@ impl Drop for Resource {
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
+                    // As where it is made (`hand_out_resource`).
+                    if crate::texture::alias_cast() {
+                        drop(targets);
+                        crate::descriptor::host::levels_changed(at);
+                    }
                 }
             }
         }
@@ -5188,6 +5396,109 @@ mod tests {
             let at = row * 256;
             assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
         }
+    }
+
+    /// A host copy leaves its slot only once all of its range is unmapped: a
+    /// committed page between two reserved ones keeps it (Broadside-RT
+    /// 61df6b30's test, under a guard the test holds as in 01a8414a).
+    #[cfg(windows)]
+    #[test]
+    fn idle_detach_keeps_a_mapped_middle_page() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: only this test's own three-page reservation.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!base.is_null());
+            let middle = base.byte_add(PAGE);
+            assert_eq!(
+                VirtualAlloc(middle, PAGE, MEM_COMMIT, PAGE_READWRITE),
+                middle
+            );
+            let mut owner = Some(7);
+            {
+                let reading = crate::watch::title_memory_reading();
+                assert_eq!(
+                    take_if_unmapped_under(base as usize, 3 * PAGE, &reading, &mut owner),
+                    None
+                );
+            }
+            assert_eq!(owner, Some(7));
+            assert_ne!(VirtualFree(middle, PAGE, MEM_DECOMMIT), 0);
+            {
+                let reading = crate::watch::title_memory_reading();
+                assert_eq!(
+                    take_if_unmapped_under(base as usize, 3 * PAGE, &reading, &mut owner),
+                    Some(7)
+                );
+            }
+            assert_eq!(owner, None);
+            assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// A depth texture the title also asks unordered access for has its
+    /// colour twin from the first question (`has_twin`, as every use asks),
+    /// before an unordered access view needed it, so no copy into the twin
+    /// is skipped (upstream 4ffb47bb; `VICTORY_LAZY_TWINS=1`: only once a
+    /// view made it). A colour texture has none.
+    #[cfg(windows)]
+    #[test]
+    fn a_depth_texture_has_its_twin_from_the_first_use() {
+        if crate::host::host().is_none()
+            || std::env::var_os("VICTORY_DEPTH_TWINS").is_some_and(|v| v == "0")
+            || lazy_twins()
+        {
+            return; // no host GPU here, or twins made otherwise
+        }
+        let null = std::ptr::null();
+        let made = |desc: &ResourceDesc, state: u32| {
+            let mut out = null;
+            let hr = create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                desc,
+                state,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut out,
+            );
+            assert_eq!(hr, S_OK);
+            out
+        };
+        const DEPTH_WRITE: u32 = 0x10;
+        const UNORDERED_ACCESS: u32 = 0x8;
+        let depth = made(
+            &ResourceDesc {
+                flags: 6,
+                ..texture(4, 4, 55, 1)
+            },
+            DEPTH_WRITE,
+        );
+        assert!(has_twin(depth));
+        let r = resource(depth);
+        let made_twin = r
+            .host
+            .made
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(_, twin)| twin.is_some());
+        assert!(made_twin, "the twin is made, not only asked about");
+        let colour = made(
+            &ResourceDesc {
+                flags: 4,
+                ..texture(4, 4, 28, 1)
+            },
+            UNORDERED_ACCESS,
+        );
+        assert!(!has_twin(colour));
+        resource_release(depth);
+        resource_release(colour);
     }
 
     /// A 16-bit depth texture the title also asks unordered access for gets

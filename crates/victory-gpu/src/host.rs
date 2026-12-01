@@ -4522,6 +4522,9 @@ pub(crate) mod upcheck;
 mod upq;
 #[cfg(feature = "diagnostics")]
 mod stamps;
+// What the layer's own lists take of the card (`VICTORY_OWN_STAMPS=1`).
+#[cfg(feature = "diagnostics")]
+mod ownstamps;
 #[cfg(feature = "diagnostics")]
 pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 
@@ -5129,6 +5132,8 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    let stamp = ownstamps::begin(self, list, ownstamps::Kind::Sends);
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
@@ -5219,6 +5224,8 @@ impl Host {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    ownstamps::end(self, list, stamp);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -5302,6 +5309,8 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    let stamp = ownstamps::begin(self, list, ownstamps::Kind::Compares);
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -5331,6 +5340,8 @@ impl Host {
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    ownstamps::end(self, list, stamp);
                     list.Close()?;
                     list.cast()
                 })()
@@ -7573,8 +7584,10 @@ impl HostList {
         write: bool,
     ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
-        // Asked for every texture a draw reads: most have no twin. For non-UAV
-        // depth draws, skip lazy twin allocation if no UAV has ever needed one.
+        // Asked for every texture a draw reads: most have no twin. A depth
+        // texture's is made at this first use (`has_twin`); with
+        // `VICTORY_LAZY_TWINS=1`, non-UAV depth draws skip it until a UAV has
+        // needed one.
         if !colour && !crate::resource::has_twin(resource) {
             return false;
         }
@@ -7924,6 +7937,9 @@ impl HostList {
         let recorded = unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
+                #[cfg(feature = "diagnostics")]
+                let stamp =
+                    host().and_then(|h| ownstamps::begin(h, list, ownstamps::Kind::Preludes));
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
@@ -7946,6 +7962,10 @@ impl HostList {
                 // Buffers only: the textures' states above are not touched.
                 for staging in &detiles {
                     staging.record_detile(list, submission);
+                }
+                #[cfg(feature = "diagnostics")]
+                if let Some(h) = host() {
+                    ownstamps::end(h, list, stamp);
                 }
                 list.Close()
             })
@@ -10485,6 +10505,10 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::pipeline::pieces::line();
         crate::descriptor::sync_line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::texture::alias_cast_line(frames);
+        #[cfg(feature = "diagnostics")]
+        ownstamps::line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
@@ -11144,6 +11168,8 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            #[cfg(feature = "diagnostics")]
+            let stamp = ownstamps::begin(self, list, ownstamps::Kind::Present);
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
@@ -11286,6 +11312,8 @@ impl Host {
                 composed && overlay.is_some(),
                 video,
             );
+            #[cfg(feature = "diagnostics")]
+            ownstamps::end(self, list, stamp);
             copy.close();
             let flown = match slot {
                 Some(i) => {
