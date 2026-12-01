@@ -607,54 +607,83 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 }
 
 /// What the steps of `runs` do, and which step each is (its list by address,
-/// its place in it). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
+/// its place in it). `written`: what flights may write. With `fills`, for
+/// each step also where its bytes go if it is a fill the card can bring
+/// ([`FillTo`]; `None` for every other step), read under the list's lock
+/// with the rest (per-frame review 2026-12-01: [`Host::take_steps`] looked
+/// each fill it took up again, its list found among `runs` one by one and
+/// locked once more).
+fn does_of(
+    written: &[(usize, usize)],
+    runs: &[&HostList],
+    mut fills: Option<&mut Vec<Option<FillTo>>>,
+) -> (Vec<Does>, Vec<(usize, usize)>) {
     let mut does = Vec::new();
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
     let mut steps = Vec::new();
     for list in runs {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
-            does.push(match step {
-                &Step::Copy(dst, src, len) => Does::Copy {
-                    dst,
-                    src,
-                    len,
-                    asked: copy_blocked(written, dst, src, len).is_some(),
-                },
-                Step::Fill(_, src, len, to) => Does::Fill {
-                    src: *src,
-                    len: *len,
-                    asked: read_blocked(written, *src, *len),
-                    to: to.is_some(),
-                },
-                Step::Texture(staging) => {
-                    let (at, len) = staging.memory();
-                    Does::Read {
-                        from: at,
-                        to: at + len,
-                        asked: touches(written, at, at + len),
-                    }
-                }
-                &Step::Plane((at, len), _) => Does::Read {
-                    from: at,
-                    to: at.saturating_add(len),
-                    asked: touches(written, at, at.saturating_add(len)),
-                },
-                &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
-                Step::Refresh(shadow, at, len) => Does::Refresh {
-                    shadow: Arc::as_ptr(shadow) as usize,
-                    from: *at,
-                    to: *at + *len,
-                },
-                Step::Run(_) => Does::Run,
-                Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
-                Step::GpuWrite(..) | Step::Host(..) => continue,
-            });
-            steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
-        }
+        let address = std::ptr::from_ref::<HostList>(list) as usize;
+        does_of_list(written, address, &list.deferred().copies, &mut does, &mut steps, fills.as_deref_mut());
     }
     (does, steps)
+}
+
+/// [`does_of`] of one list's steps (`list`: its address), put after what
+/// `does`, `steps` and `fills` hold.
+fn does_of_list(
+    written: &[(usize, usize)],
+    list: usize,
+    copies: &[Step],
+    does: &mut Vec<Does>,
+    steps: &mut Vec<(usize, usize)>,
+    mut fills: Option<&mut Vec<Option<FillTo>>>,
+) {
+    for (i, step) in copies.iter().enumerate() {
+        does.push(match step {
+            &Step::Copy(dst, src, len) => Does::Copy {
+                dst,
+                src,
+                len,
+                asked: copy_blocked(written, dst, src, len).is_some(),
+            },
+            Step::Fill(_, src, len, to) => Does::Fill {
+                src: *src,
+                len: *len,
+                asked: read_blocked(written, *src, *len),
+                to: to.is_some(),
+            },
+            Step::Texture(staging) => {
+                let (at, len) = staging.memory();
+                Does::Read {
+                    from: at,
+                    to: at + len,
+                    asked: touches(written, at, at + len),
+                }
+            }
+            &Step::Plane((at, len), _) => Does::Read {
+                from: at,
+                to: at.saturating_add(len),
+                asked: touches(written, at, at.saturating_add(len)),
+            },
+            &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
+            Step::Refresh(shadow, at, len) => Does::Refresh {
+                shadow: Arc::as_ptr(shadow) as usize,
+                from: *at,
+                to: *at + *len,
+            },
+            Step::Run(_) => Does::Run,
+            Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
+            Step::GpuWrite(..) | Step::Host(..) => continue,
+        });
+        steps.push((list, i));
+        if let Some(fills) = fills.as_deref_mut() {
+            fills.push(match step {
+                Step::Fill(_, _, _, to) => to.clone(),
+                _ => None,
+            });
+        }
+    }
 }
 
 /// With flights in the air: before which of `runs` the submission is cut so
@@ -672,7 +701,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs);
+    let (does, steps) = does_of(&written, runs, None);
     let mut behind = None;
     if plan_with(&does, stage(), true, placed_fills(), &mut behind, &mut Vec::new()) != Err(BEHIND_PLACED) {
         return None;
@@ -703,16 +732,6 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
 
-/// Where the bytes of the fill that is `step` (its list by address, its place
-/// in it) go.
-fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
-    let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
-    match list.deferred().copies.get(step.1)? {
-        Step::Fill(_, _, _, to) => to.clone(),
-        _ => None,
-    }
-}
-
 /// A fill's slot made to show a copy at its place's bytes ([`placed_fills`]):
 /// the slot (title heap, slot), the host copy the copy writes, and the card
 /// address and bytes of the fill's part of it.
@@ -728,7 +747,7 @@ struct Shown {
 static SERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// For [`Host::take_steps`]: where each fill of `served` (fill, copy at its
-/// place, by place in `does` and `steps`) is shown its bytes. Refused unless
+/// place, by place in `does`, `steps` and `fills`) is shown its bytes. Refused unless
 /// every one can be: the fill has a slot of its own (not a buffer, which
 /// our list would have to fill at the copy's place); flights in the air do
 /// not hold the copy up (it would take a source on the CPU they may write:
@@ -739,6 +758,7 @@ fn show_placed(
     runs: &[&HostList],
     does: &[Does],
     steps: &[(usize, usize)],
+    fills: &[Option<FillTo>],
     served: &[(usize, usize)],
 ) -> Result<Vec<Shown>, &'static str> {
     // A constant buffer view starts at a multiple of 256 bytes and covers a
@@ -749,7 +769,7 @@ fn show_placed(
         let Does::Fill { src, len, .. } = does[i] else {
             continue;
         };
-        let slot = match fill_to(runs, steps[i]) {
+        let slot = match fills[i] {
             Some(FillTo::Slot(heap, index)) => Some((heap, index)),
             _ => None,
         };
@@ -947,7 +967,10 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let (mut does, steps) = does_of(written, runs);
+        // (Where each fill's bytes go, read with the rest: the lists' steps
+        // do not change while the submission is prepared.)
+        let mut fills = Vec::new();
+        let (mut does, steps) = does_of(written, runs, Some(&mut fills));
         let serve = placed_fills();
         let by_source = !serve && placed_reads() && read_behind_placed(&mut does, written) > 0;
         if by_source && placed_read_on_cpu(&does, written) {
@@ -961,7 +984,7 @@ impl Host {
         // The fills given a copy at its place's bytes: the slot, and where in
         // that copy's host copy on the card they are. Checked before anything
         // is recorded or written.
-        let shown = show_placed(written, runs, &does, &steps, &served)?;
+        let shown = show_placed(written, runs, &does, &steps, &fills, &served)?;
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
             let line = line();
@@ -1035,7 +1058,7 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
+                _ => match fills[i].clone() {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,
@@ -1530,6 +1553,142 @@ mod tests {
     fn what_no_host_copy_holds_is_refused() {
         let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
         assert!(holder(&writers, 104, 120).is_err());
+    }
+
+    /// `fill_to` before the per-frame review of 2026-12-01, on stand-ins for
+    /// the lists (their address, their steps): the list found among `runs` by
+    /// its address, one by one, and the step looked up in it again.
+    fn old_fill_to(runs: &[(usize, &[Step])], step: (usize, usize)) -> Option<FillTo> {
+        let list = runs.iter().find(|l| l.0 == step.0)?;
+        match list.1.get(step.1)? {
+            Step::Fill(_, _, _, to) => to.clone(),
+            _ => None,
+        }
+    }
+
+    /// `does_of` before the review, on the same stand-ins.
+    fn old_does_of(written: &[(usize, usize)], runs: &[(usize, &[Step])]) -> (Vec<Does>, Vec<(usize, usize)>) {
+        let mut does = Vec::new();
+        let mut steps = Vec::new();
+        for list in runs {
+            for (i, step) in list.1.iter().enumerate() {
+                does.push(match step {
+                    &Step::Copy(dst, src, len) => Does::Copy {
+                        dst,
+                        src,
+                        len,
+                        asked: copy_blocked(written, dst, src, len).is_some(),
+                    },
+                    Step::Fill(_, src, len, to) => Does::Fill {
+                        src: *src,
+                        len: *len,
+                        asked: read_blocked(written, *src, *len),
+                        to: to.is_some(),
+                    },
+                    Step::Texture(staging) => {
+                        let (at, len) = staging.memory();
+                        Does::Read {
+                            from: at,
+                            to: at + len,
+                            asked: touches(written, at, at + len),
+                        }
+                    }
+                    &Step::Plane((at, len), _) => Does::Read {
+                        from: at,
+                        to: at.saturating_add(len),
+                        asked: touches(written, at, at.saturating_add(len)),
+                    },
+                    &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
+                    Step::Refresh(shadow, at, len) => Does::Refresh {
+                        shadow: Arc::as_ptr(shadow) as usize,
+                        from: *at,
+                        to: *at + *len,
+                    },
+                    Step::Run(_) => Does::Run,
+                    Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
+                    Step::GpuWrite(..) | Step::Host(..) => continue,
+                });
+                steps.push((list.0, i));
+            }
+        }
+        (does, steps)
+    }
+
+    /// A fill's slot, as the tests can compare it (no buffer is made here).
+    fn slot_of(to: &Option<FillTo>) -> Option<Option<(usize, u32)>> {
+        to.as_ref().map(|to| match to {
+            FillTo::Slot(heap, index) => Some((*heap, *index)),
+            FillTo::Buffer(_) => None,
+        })
+    }
+
+    /// Random submissions of up to six lists, some named twice, of copies,
+    /// fills with a slot and without, reads of other host memory (empty and
+    /// not), movie planes and runs, against random flights' writes: the
+    /// steps are what they were, and where each fill's bytes go, read with
+    /// them, is what looking the step up again in its list found, for every
+    /// step (the fills taken and those shown a copy at its place's bytes
+    /// among them). Without `fills` the steps are the same.
+    #[test]
+    fn where_a_fills_bytes_go_is_read_with_the_steps() {
+        let mut state = 0x94D0_49BB_1331_11EB_u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut fills_seen = 0;
+        for round in 0..1500 {
+            let place = |next: &mut dyn FnMut(u64) -> u64| 0x2_6000_0000 + next(0x1_0000) as usize * 16;
+            let lists: Vec<Vec<Step>> = (0..1 + next(6))
+                .map(|_| {
+                    (0..next(40))
+                        .map(|_| {
+                            let (a, b, len) = (place(&mut next), place(&mut next), next(300) as usize);
+                            match next(9) {
+                                0 | 1 => Step::Copy(a, b, len),
+                                2 => Step::Fill(0x10_0000 + a, b, len, None),
+                                3..=5 => {
+                                    let slot = (0x5_0000_0000 + next(4) as usize * 0x1000, next(4096) as u32);
+                                    Step::Fill(0x10_0000 + a, b, len, Some(FillTo::Slot(slot.0, slot.1)))
+                                }
+                                6 => Step::Host(Box::new(|| {}), if next(2) == 0 { (a, a) } else { (a, a + len) }),
+                                7 => Step::Plane((a, len), Box::new(|| {})),
+                                _ => Step::Run(Box::new(|| {})),
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            // Each list by its address; a submission may name a list twice.
+            let mut runs: Vec<(usize, &[Step])> = lists.iter().map(|l| (l.as_ptr() as usize, &l[..])).collect();
+            for _ in 0..next(3) {
+                let again = runs[next(runs.len() as u64) as usize];
+                runs.insert(next(runs.len() as u64 + 1) as usize, again);
+            }
+            let written = joined((0..next(8)).map(|_| {
+                let at = place(&mut next);
+                (at, at + next(0x4000) as usize)
+            }));
+            let (old_does, old_steps) = old_does_of(&written, &runs);
+            let (mut does, mut steps, mut fills) = (Vec::new(), Vec::new(), Vec::new());
+            for &(list, copies) in &runs {
+                does_of_list(&written, list, copies, &mut does, &mut steps, Some(&mut fills));
+            }
+            assert_eq!((&does, &steps), (&old_does, &old_steps), "round {round}");
+            assert_eq!(fills.len(), steps.len());
+            for (i, &step) in steps.iter().enumerate() {
+                assert_eq!(slot_of(&fills[i]), slot_of(&old_fill_to(&runs, step)), "round {round}, step {i}");
+                fills_seen += usize::from(fills[i].is_some());
+            }
+            let (mut alone, mut at) = (Vec::new(), Vec::new());
+            for &(list, copies) in &runs {
+                does_of_list(&written, list, copies, &mut alone, &mut at, None);
+            }
+            assert_eq!((alone, at), (old_does, old_steps), "round {round}");
+        }
+        assert!(fills_seen > 10_000, "{fills_seen}");
     }
 
     /// Reads are all before writes, between two buffers and within one, and
