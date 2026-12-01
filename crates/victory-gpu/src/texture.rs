@@ -245,6 +245,11 @@ unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
 
+/// Title textures' staging buffers, by resource address. It keeps std's
+/// hash (per-frame review 2026-12-01): the sweep ([`let_go_staging`]) frees
+/// buffers in the table's order, and when the pool of spare linear buffers
+/// ([`SPARE_LINEAR`]) fills during a sweep, that order decides which of them
+/// it keeps.
 static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 
 /// The buffer a texture the host writes is copied through into the texture
@@ -1057,18 +1062,11 @@ pub(crate) fn let_go_idle() {
 pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
-        return (0, 0);
-    };
-    if map.is_empty() {
-        return (0, 0);
-    }
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
     let (mut went, mut bytes) = (0u64, 0u64);
-    map.retain(|_, s| {
+    let gone = sweep(&STAGING, |s| {
         let keep = Arc::strong_count(s) > 1
             || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
         if !keep {
@@ -1079,15 +1077,66 @@ pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
         }
         keep
     });
+    // The staging buffers let go are freed here, after the table's lock is
+    // let go, in the order the sweep took them out ([`sweep`]).
+    drop(gone);
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }
     (went, bytes)
 }
 
+/// Takes the entries of `table` that `keep` refuses out of it, as
+/// `HashMap::retain` visits them, and gives back their values in that order
+/// for the caller to drop after the lock: the table's lock is let go before
+/// they are dropped. [`let_go_staging`]'s staging buffers each free a
+/// buffer of the card's or give it to a pool when the last reference goes,
+/// and were freed under this lock, which every recording thread's upload
+/// takes (per-frame review 2026-12-01).
+///
+/// The same entries are taken out and the same values dropped, in the same
+/// order, only later: `retain` visits and decides exactly as before, and
+/// each one taken out is cloned into the list before `retain` drops the
+/// table's reference (so the table's drop no longer frees it). The clone
+/// does not change what `keep` sees of the others: a staging buffer is in
+/// the table under one key only, and one is taken out only when the table
+/// alone holds it.
+fn sweep<V: Clone, S: std::hash::BuildHasher>(
+    table: &Mutex<Option<HashMap<usize, V, S>>>,
+    mut keep: impl FnMut(&V) -> bool,
+) -> Vec<V> {
+    let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = map.as_mut() else {
+        return Vec::new();
+    };
+    let mut gone = Vec::new();
+    if map.is_empty() {
+        return gone;
+    }
+    map.retain(|_, v| {
+        let kept = keep(v);
+        if !kept {
+            gone.push(v.clone());
+        }
+        kept
+    });
+    gone
+}
+
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+///
+/// By the resource's address, with the hash for addresses of ours
+/// (`crate::host::AddressHash`) where std's SipHash was: asked by
+/// [`upload_from`] for the textures draws read, and at every submission's
+/// prelude uploads (per-frame review 2026-12-01). Nothing iterates the set
+/// (it is only added to, asked and taken from), so its order reached
+/// nothing.
+static HOST_WRITTEN: Mutex<Option<HostWritten>> = Mutex::new(None);
+
+/// See [`HOST_WRITTEN`].
+type HostWritten =
+    std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
@@ -1112,9 +1161,11 @@ pub(crate) fn host_written(resource: This) {
 
 /// The title memory of textures the host copied into, by address: bytes
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
-/// format).
-static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
-    Mutex::new(std::collections::BTreeMap::new());
+/// format), and the resource.
+static HOST_WRITTEN_AT: Mutex<WrittenAt> = Mutex::new(std::collections::BTreeMap::new());
+
+/// See [`HOST_WRITTEN_AT`].
+type WrittenAt = std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>;
 
 /// A texture the title placed at `address` (description words `desc`) was
 /// made: says so once if it lies in the memory of a texture the host
@@ -1163,8 +1214,9 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
         .is_some_and(|set| set.contains(&resource))
 }
 
-/// The title released a resource.
-pub(crate) fn forget(resource: usize) {
+/// The title released a resource; `memory` is where a texture's memory is
+/// (`None` for a buffer).
+pub(crate) fn forget(resource: usize, memory: Option<u64>) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
@@ -1175,11 +1227,42 @@ pub(crate) fn forget(resource: usize) {
     }
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    forget_written_at(
+        &mut HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()),
+        resource,
+        memory,
+    );
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
     }
+}
+
+/// Takes `resource`'s entry out of `map` ([`HOST_WRITTEN_AT`]), if it has
+/// one, `memory` being where the texture's memory is (`None` for a buffer).
+///
+/// The whole table was scanned for it at every release of a resource
+/// (per-frame review 2026-12-01). A resource has at most one entry, at its
+/// own memory: [`host_written`] makes one only for a live texture, under
+/// the address [`crate::resource::texture_memory`] gives (a resource's
+/// memory never moves), and only the first time the resource joins
+/// [`HOST_WRITTEN`], which it leaves only here, when it is released. So
+/// the entry under `memory`, if that entry names `resource`, is the only
+/// one the scan could find; and none for a buffer, which `texture_memory`
+/// gives no memory. An entry another texture at the same memory made later
+/// replaced it, and is that texture's: left, as the scan left it.
+fn forget_written_at(map: &mut WrittenAt, resource: usize, memory: Option<u64>) {
+    if let Some(at) = memory
+        && map.get(&at).is_some_and(|d| d.5 == resource)
+    {
+        map.remove(&at);
+    }
+}
+
+/// For tests: the resource whose entry [`HOST_WRITTEN_AT`] has at `at`.
+#[cfg(test)]
+pub(crate) fn written_at(at: u64) -> Option<usize> {
+    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).get(&at).map(|d| d.5)
 }
 
 /// Whether `resource`'s host copy takes its contents from title memory:
@@ -1291,21 +1374,44 @@ thread_local! {
     pub(crate) static UPLOAD_STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
-    let first = if crate::resource::held_only() { first } else { 0 };
-    let host_written = HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
+/// [`upload_from`]'s first checks of the upload whose key is `key`
+/// ([`upload_key`]): whether it goes on. `used` and `first_use` are the
+/// list's (`HostList::used`, `HostList::first_use`), `host_written` whether
+/// the host wrote the texture ([`is_host_written`]).
+///
+/// A key the list already asked about ends here whatever the rest says:
+/// the host-written check returns, and so does `first_use`, which finds the
+/// key there and changes nothing. So it is asked first, and the global
+/// host-written set's lock is not taken for each of the list's later uses
+/// of the texture (per-frame review 2026-12-01).
+fn upload_due(
+    key: usize,
+    used: impl FnOnce(usize) -> bool,
+    host_written: impl FnOnce() -> bool,
+    first_use: impl FnOnce(usize) -> bool,
+) -> bool {
+    if used(key) {
+        return false;
+    }
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
-    if host_written {
-        return;
+    if host_written() {
+        return false;
     }
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
-    if !list.first_use(upload_key(resource, first)) {
+    first_use(key)
+}
+
+pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+    let first = if crate::resource::held_only() { first } else { 0 };
+    let due = upload_due(
+        upload_key(resource, first),
+        |key| list.used(key),
+        || is_host_written(resource as usize),
+        |key| list.first_use(key),
+    );
+    if !due {
         return;
     }
     if !list.first_use(resource as usize) && staged_from(resource) <= first {
@@ -2612,17 +2718,18 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
         return false;
     };
-    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
+    let Some((memory, _)) = crate::resource::texture_memory(resource) else {
         return false;
     };
-    let Some(layout) = crate::resource::texture_layout(&desc) else {
+    // The texture's own copy of its layout (per-frame review 2026-12-01):
+    // the same as `texture_layout` of the description just asked for.
+    let size = crate::resource::with_layout(resource, |layout| {
+        (from <= crate::resource::read_from(layout, first).max(copy.base))
+            .then(|| layout.bytes_from(from) as usize)
+    });
+    let Some(Some(size)) = size else {
         return false;
     };
-    let layout = &layout.planes[0].layout;
-    if from > crate::resource::read_from(layout, first).max(copy.base) {
-        return false;
-    }
-    let size = layout.bytes_from(from) as usize;
     with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
@@ -2634,10 +2741,11 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
 /// Where the levels from `first` on of a title texture are: address and
 /// bytes.
 pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
-    let (memory, desc) = crate::resource::texture_memory(resource)?;
-    let layout = crate::resource::texture_layout(&desc)?;
-    let layout = &layout.planes[0].layout;
-    Some((memory as u64, layout.bytes_from(crate::resource::read_from(layout, first))))
+    let (memory, _) = crate::resource::texture_memory(resource)?;
+    // The texture's own copy of its layout (per-frame review 2026-12-01).
+    crate::resource::with_layout(resource, |layout| {
+        (memory as u64, layout.bytes_from(crate::resource::read_from(layout, first)))
+    })
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {
@@ -4720,5 +4828,380 @@ mod alias_cast_tests {
         let mut buffer = desc(DXGI_FORMAT_R32_UINT, unordered);
         buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         assert!(!super::want_r9g9b9e5_cast(&buffer));
+    }
+}
+
+/// Tests of the per-frame review 2026-12-01's changes: each against the
+/// code it replaced, kept here as it was.
+#[cfg(test)]
+mod per_frame_review {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+
+    /// A seeded xorshift, for the random cases.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// A list's keys as `HostList::first_use` and `HostList::used` keep
+    /// them (`Deferred::textures`: an insertion, a lookup), with every
+    /// question asked of them.
+    #[derive(Default)]
+    struct List {
+        textures: RefCell<HashSet<usize>>,
+        asked: RefCell<Vec<(&'static str, usize)>>,
+    }
+
+    impl List {
+        fn first_use(&self, key: usize) -> bool {
+            self.asked.borrow_mut().push(("first_use", key));
+            self.textures.borrow_mut().insert(key)
+        }
+        fn used(&self, key: usize) -> bool {
+            self.asked.borrow_mut().push(("used", key));
+            self.textures.borrow().contains(&key)
+        }
+    }
+
+    /// `upload_from`'s first checks before the review, as they were, with
+    /// `list` and `written` in place of the host list and `HOST_WRITTEN`:
+    /// whether `upload_from` went on.
+    fn old_upload_from(
+        list: &List,
+        written: &Mutex<Option<std::collections::HashSet<usize>>>,
+        resource: This,
+        first: u32,
+    ) -> bool {
+        let host_written = written
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|set| set.contains(&(resource as usize)));
+        // shortcut: a texture the host copied into keeps the host's contents
+        // even if the title later writes its memory too.
+        if host_written {
+            return false;
+        }
+        // Once a list for each first level; not again for one that the list's
+        // upload of larger ones held too.
+        if !list.first_use(upload_key(resource, first)) {
+            return false;
+        }
+        true
+    }
+
+    /// The same checks now, as `upload_from` asks them.
+    fn new_upload_from(
+        list: &List,
+        written: &Mutex<Option<std::collections::HashSet<usize>>>,
+        resource: This,
+        first: u32,
+    ) -> bool {
+        let host_written = || {
+            written
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|set| set.contains(&(resource as usize)))
+        };
+        upload_due(
+            upload_key(resource, first),
+            |key| list.used(key),
+            host_written,
+            |key| list.first_use(key),
+        )
+    }
+
+    /// What a check changes: the list's keys (the host-written set is only
+    /// read). The answer and those keys are the same as before the review
+    /// for each state: the key asked about before or not, the texture
+    /// written by the host or not, the set made or not.
+    #[test]
+    fn upload_checks_do_as_before_in_every_state() {
+        let resource = 0x7_1230_0040 as This;
+        for first in [0, 1, 3, 15] {
+            for used in [false, true] {
+                for written in [None, Some(false), Some(true)] {
+                    let set = |w: Option<bool>| {
+                        Mutex::new(w.map(|w| HashSet::from_iter(w.then_some(resource as usize))))
+                    };
+                    let (old, new) = (List::default(), List::default());
+                    if used {
+                        old.first_use(upload_key(resource, first));
+                        new.first_use(upload_key(resource, first));
+                    }
+                    let (old_set, new_set) = (set(written), set(written));
+                    let went = old_upload_from(&old, &old_set, resource, first);
+                    assert_eq!(new_upload_from(&new, &new_set, resource, first), went);
+                    assert_eq!(*new.textures.borrow(), *old.textures.borrow());
+                    assert_eq!(went, !used && written != Some(true));
+                    // A key asked about before: nothing but the one lookup.
+                    if used {
+                        assert_eq!(
+                            new.asked.borrow().last(),
+                            Some(&("used", upload_key(resource, first)))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Over random runs of uploads of a few textures and levels, some of
+    /// them written by the host along the way, every answer and the list's
+    /// keys after every step are as before.
+    #[test]
+    fn upload_checks_do_as_before_over_random_runs() {
+        for seed in 1..=16u64 {
+            let mut rng = Rng(0xD1B5_4A32_D192_ED03 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let resources: Vec<usize> = (0..5).map(|i| 0x2_4000_0000 + i * 0x140).collect();
+            let (old, new) = (List::default(), List::default());
+            let old_set = Mutex::new(None);
+            let new_set = Mutex::new(None);
+            for step in 0..3000 {
+                let resource = resources[rng.below(5) as usize] as This;
+                if rng.below(40) == 0 {
+                    // The host writes it (`host_written`).
+                    for s in [&old_set, &new_set] {
+                        s.lock()
+                            .unwrap()
+                            .get_or_insert_with(HashSet::new)
+                            .insert(resource as usize);
+                    }
+                    continue;
+                }
+                let first = rng.below(4) as u32;
+                let went = old_upload_from(&old, &old_set, resource, first);
+                assert_eq!(
+                    new_upload_from(&new, &new_set, resource, first),
+                    went,
+                    "seed {seed} step {step}"
+                );
+                assert_eq!(
+                    *new.textures.borrow(),
+                    *old.textures.borrow(),
+                    "seed {seed} step {step}"
+                );
+            }
+        }
+    }
+
+    /// The host-written set with the hash for addresses answers every
+    /// insertion, question and removal as the set with std's hash did.
+    #[test]
+    fn the_host_written_set_answers_as_before() {
+        for seed in 1..=8u64 {
+            let mut rng = Rng(0xA076_1D64_78BD_642F ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut old = std::collections::HashSet::<usize>::new();
+            let mut new = HostWritten::default();
+            for step in 0..5000 {
+                // Resource addresses: a few hundred, 0x140 bytes apart.
+                let r = 0x1_8000_0000 + rng.below(300) as usize * 0x140;
+                let (a, b) = match rng.below(3) {
+                    0 => (old.insert(r), new.insert(r)),
+                    1 => (old.remove(&r), new.remove(&r)),
+                    _ => (old.contains(&r), new.contains(&r)),
+                };
+                assert_eq!(a, b, "seed {seed} step {step}");
+                assert_eq!(old.len(), new.len());
+            }
+            let mut left: Vec<usize> = new.iter().copied().collect();
+            left.sort_unstable();
+            let mut was: Vec<usize> = old.into_iter().collect();
+            was.sort_unstable();
+            assert_eq!(left, was);
+        }
+    }
+
+    /// A value that notes when it is dropped, and whether the table's lock
+    /// was free then.
+    struct Noted {
+        id: usize,
+        bytes: u64,
+        idle: bool,
+        table: Arc<Mutex<Option<HashMap<usize, Arc<Noted>>>>>,
+        log: Arc<Mutex<Vec<(usize, bool)>>>,
+    }
+
+    impl Drop for Noted {
+        fn drop(&mut self) {
+            let free = self.table.try_lock().is_ok();
+            self.log.lock().unwrap().push((self.id, free));
+        }
+    }
+
+    /// `let_go_staging` before the review, as it was, with `keep` for its
+    /// question of each staging buffer (the counting is in `keep`).
+    fn old_let_go_staging<V>(
+        table: &Mutex<Option<HashMap<usize, V>>>,
+        mut keep: impl FnMut(&V) -> bool,
+    ) {
+        let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = map.as_mut() else {
+            return;
+        };
+        if map.is_empty() {
+            return;
+        }
+        map.retain(|_, s| keep(s));
+    }
+
+    /// The sweep takes out the same staging buffers as before, asks of them
+    /// in the same order, counts the same, and drops the same ones in the
+    /// same order: only after the table's lock is let go, where before they
+    /// were dropped under it. Some are held by a "list" as well (kept), some
+    /// idle; the tables share one std hash state, as one table would.
+    #[test]
+    fn the_sweep_lets_go_of_the_same_buffers_in_the_same_order_after_the_lock() {
+        for seed in 1..=24u64 {
+            let mut rng = Rng(0x5899_65CC_7537_4CC3 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let hash = std::collections::hash_map::RandomState::new();
+            let count = rng.below(200) as usize;
+            let entries: Vec<(usize, u64, bool, bool)> = (0..count)
+                .map(|i| {
+                    (
+                        0x3_0000_0000 + i * 0x140,
+                        rng.below(1 << 20),
+                        rng.below(3) == 0,
+                        rng.below(4) != 0,
+                    )
+                })
+                .collect();
+            let mut results = Vec::new();
+            let mut held_by_lists = Vec::new();
+            for old in [true, false] {
+                let table = Arc::new(Mutex::new(Some(HashMap::with_hasher(hash.clone()))));
+                let log = Arc::new(Mutex::new(Vec::new()));
+                for &(at, bytes, held, idle) in &entries {
+                    let noted = Arc::new(Noted {
+                        id: at,
+                        bytes,
+                        idle,
+                        table: table.clone(),
+                        log: log.clone(),
+                    });
+                    if held {
+                        held_by_lists.push(noted.clone());
+                    }
+                    table.lock().unwrap().as_mut().unwrap().insert(at, noted);
+                }
+                let (mut went, mut bytes, mut asked) = (0u64, 0u64, Vec::new());
+                let keep = |s: &Arc<Noted>| {
+                    asked.push(s.id);
+                    let keep = Arc::strong_count(s) > 1 || !s.idle;
+                    if !keep {
+                        went += 1;
+                        bytes += s.bytes;
+                    }
+                    keep
+                };
+                if old {
+                    old_let_go_staging(&table, keep);
+                } else {
+                    let gone = sweep(&table, keep);
+                    drop(gone);
+                }
+                let dropped = std::mem::take(&mut *log.lock().unwrap());
+                let mut left: Vec<usize> = table
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .keys()
+                    .copied()
+                    .collect();
+                left.sort_unstable();
+                results.push((went, bytes, asked, dropped, left));
+                // The rest go with the table and the lists (not compared).
+                table.lock().unwrap().take();
+                held_by_lists.clear();
+            }
+            let (new, old) = (results.pop().unwrap(), results.pop().unwrap());
+            assert_eq!((new.0, new.1), (old.0, old.1), "seed {seed}: counts");
+            assert_eq!(new.2, old.2, "seed {seed}: the order asked");
+            let ids = |d: &[(usize, bool)]| d.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+            assert_eq!(
+                ids(&new.3),
+                ids(&old.3),
+                "seed {seed}: the ones dropped, in order"
+            );
+            assert_eq!(new.3.len() as u64, new.0);
+            assert!(
+                old.3.iter().all(|&(_, free)| !free),
+                "before: dropped under the lock"
+            );
+            assert!(new.3.iter().all(|&(_, free)| free), "now: dropped after it");
+            assert_eq!(new.4, old.4, "seed {seed}: the ones kept");
+        }
+        // No table, and an empty one: nothing asked, nothing taken.
+        let none: Mutex<Option<HashMap<usize, Arc<u8>>>> = Mutex::new(None);
+        assert!(sweep(&none, |_| unreachable!()).is_empty());
+        let empty: Mutex<Option<HashMap<usize, Arc<u8>>>> = Mutex::new(Some(HashMap::new()));
+        assert!(sweep(&empty, |_| unreachable!()).is_empty());
+    }
+
+    /// `forget`'s part for the memory the host copied into, before the
+    /// review, as it was: a scan of the whole table.
+    fn old_forget_written_at(map: &mut WrittenAt, resource: usize) {
+        map.retain(|_, d| d.5 != resource);
+    }
+
+    /// A release takes out of the host-written memory what the scan took
+    /// out, over random runs of resources made (textures at a few shared
+    /// memories, and buffers), written by the host ([`host_written`]'s
+    /// entry: once while the resource is in the set, at its memory) and
+    /// released, their addresses taken again by later resources.
+    #[test]
+    fn a_release_forgets_the_written_memory_as_the_scan_did() {
+        for seed in 1..=16u64 {
+            let mut rng = Rng(0x2D35_8DCC_AA6C_78A5 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let resources: Vec<usize> = (0..12).map(|i| 0x5_0000_0000 + i * 0x140).collect();
+            let memories: Vec<u64> = (0..6).map(|i| 0x7_0000_0000 + i * 0x1_0000).collect();
+            // The live resources and their memory (`None`: a buffer).
+            let mut live = HashMap::<usize, Option<u64>>::new();
+            let mut written = HashSet::<usize>::new();
+            let (mut old, mut new) = (WrittenAt::new(), WrittenAt::new());
+            let mut released = 0;
+            for step in 0..5000 {
+                let r = resources[rng.below(12) as usize];
+                match live.get(&r).copied() {
+                    None => {
+                        let memory = (rng.below(5) != 0).then(|| memories[rng.below(6) as usize]);
+                        live.insert(r, memory);
+                    }
+                    Some(memory) if rng.below(3) == 0 => {
+                        written.remove(&r);
+                        old_forget_written_at(&mut old, r);
+                        forget_written_at(&mut new, r, memory);
+                        live.remove(&r);
+                        released += 1;
+                    }
+                    Some(memory) => {
+                        if written.insert(r)
+                            && let Some(at) = memory
+                        {
+                            let entry = (rng.below(1 << 24), 64, 64, 0x1_0001, 28, r);
+                            old.insert(at, entry);
+                            new.insert(at, entry);
+                        }
+                    }
+                }
+                assert_eq!(new, old, "seed {seed} step {step}");
+            }
+            assert!(released > 500);
+        }
     }
 }

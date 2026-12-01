@@ -1642,9 +1642,18 @@ const STAMPS: u32 = 4096;
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
+/// [`HostList::states`]: by host copy (its `Arc` pointer), the states the
+/// list starts and ends it in, and the copy. With the hash for addresses of
+/// ours, where std's SipHash was (per-frame review 2026-12-01): asked for
+/// every texture transition a list records. Its order reaches the prelude's
+/// barriers (`HostList::prelude`) and `two_queues::probe`; neither depends
+/// on it (one barrier per copy, in one call, from that entry alone; the
+/// probe sorts what it collects and ORs the rest), and std's order was
+/// random per process anyway.
 type States = std::collections::HashMap<
     usize,
     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
+    std::hash::BuildHasherDefault<AddressHash>,
 >;
 
 /// What a list does with a depth texture that has a colour twin
@@ -2930,8 +2939,12 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
-    /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    /// Textures whose contents the list brings up to date
+    /// ([`HostList::first_use`], [`HostList::used`]): asked for every
+    /// texture a draw reads, and never iterated, so with the hash for
+    /// addresses as the sets above, where std's SipHash was (per-frame
+    /// review 2026-12-01).
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -2978,14 +2991,396 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
     }
-}
 
-impl Drop for Deferred {
-    fn drop(&mut self) {
+    /// What dropping it gives back (`Drop for Deferred`): the chunks of
+    /// upload memory to their pools, and its upload buffers' count and
+    /// bytes out of [`ALIVE`].
+    fn give_back(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_uploads(std::mem::take(&mut self.pooled));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+    }
+
+    /// Empties it for a list's next recording ([`HostList::reset`]), as a
+    /// new one in its place did, keeping the room its collections have.
+    /// Replacing it every reset of every list let go of the memory of its
+    /// twelve lists and five tables, which the next recording made anew
+    /// (per-frame review 2026-12-01).
+    ///
+    /// The same happens, in the same order: what `Drop for Deferred` does
+    /// ([`Deferred::give_back`]), then each field emptied in the order of
+    /// its declaration, which is the order a drop drops them in (a list's
+    /// elements first to last, as its drop does). What is left equals
+    /// `Deferred::default()`, which has no effects to make (no field has a
+    /// hash state of its own to seed). Its own drop later gives back
+    /// nothing, as a new one's did.
+    fn clear(&mut self) {
+        self.give_back();
+        // Every field by name: one added later must be added here.
+        let Self {
+            copies,
+            uploads,
+            pooled,
+            plane_uploads,
+            prelude_uploads,
+            detiles,
+            upload_bytes,
+            kept,
+            bound,
+            refreshed,
+            gpu_written,
+            filled,
+            textures,
+            writes,
+            backs,
+            back_wanted,
+            texture_backs,
+            budget_zeroed,
+            indirect_readable,
+            placed_written,
+            placed_cbv,
+        } = self;
+        copies.clear();
+        uploads.clear();
+        pooled.clear();
+        plane_uploads.clear();
+        prelude_uploads.clear();
+        detiles.clear();
+        *upload_bytes = 0;
+        kept.clear();
+        bound.clear();
+        refreshed.clear();
+        gpu_written.clear();
+        filled.clear();
+        textures.clear();
+        writes.clear();
+        backs.clear();
+        back_wanted.clear();
+        texture_backs.clear();
+        *budget_zeroed = false;
+        *indirect_readable = 0;
+        placed_written.clear();
+        *placed_cbv = None;
+    }
+}
+
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        self.give_back();
+    }
+}
+
+/// Tests of the per-frame review 2026-12-01's changes to a list's tables
+/// ([`States`], [`Deferred`]): each against the code it replaced.
+#[cfg(test)]
+mod deferred_review {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+
+    /// A seeded xorshift, for the random cases.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// A host copy as `HostList::prelude` reads it from the list's states.
+    struct HostCopy {
+        id: usize,
+        state: AtomicU32,
+        aliased_rt: bool,
+    }
+
+    /// `HostList::prelude`'s two uses of the list's states, as they are
+    /// there, on stand-ins: the aliasing barriers (by copy) and the
+    /// transitions (copy, from, to), in the table's order.
+    fn prelude_barriers<S: std::hash::BuildHasher>(
+        states: &HashMap<usize, (u32, u32, Arc<HostCopy>), S>,
+        copying: &HashMap<usize, u32>,
+    ) -> (Vec<usize>, Vec<(usize, u32, u32)>) {
+        let mut aliasing = Vec::new();
+        for (_, _, copy) in states.values() {
+            if copy.aliased_rt {
+                aliasing.push(copy.id);
+            }
+        }
+        let barriers = states
+            .iter()
+            .filter_map(|(key, (first, last, copy))| {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                let real = if copying.is_empty() {
+                    real
+                } else {
+                    copying.get(key).copied().unwrap_or(real)
+                };
+                (real != *first).then(|| (copy.id, real, *first))
+            })
+            .collect();
+        (aliasing, barriers)
+    }
+
+    /// The prelude gives the same barriers, as a set, and leaves every
+    /// copy in the same state, whether the list's states are hashed with
+    /// std's SipHash or with the hash for addresses: only their order in
+    /// the one call differs, which was random per process before. Random
+    /// lists of up to 300 copies, with and without copies of twins and
+    /// uploads (`copying`) in the prelude.
+    #[test]
+    fn the_prelude_gives_the_same_barriers_whatever_the_hash() {
+        for seed in 1..=40u64 {
+            let mut rng = Rng(0x8EBC_6AF0_9C88_C6E3 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let n = rng.below(300) as usize;
+            // Keys as the list's: the copies' addresses, one each.
+            let copies: Vec<(usize, u32, u32, u32, bool)> = (0..n)
+                .map(|i| {
+                    let state = |rng: &mut Rng| {
+                        [0, 0x8, 0x40 | 0x80, 0x400, 0x800, 0x10][rng.below(6) as usize]
+                    };
+                    (
+                        0x2_6000_0000 + i * 0xC0,
+                        state(&mut rng),
+                        state(&mut rng),
+                        state(&mut rng),
+                        rng.below(5) == 0,
+                    )
+                })
+                .collect();
+            let copying: HashMap<usize, u32> = if rng.below(2) == 0 {
+                HashMap::new()
+            } else {
+                copies
+                    .iter()
+                    .filter(|_| rng.below(4) == 0)
+                    .map(|c| (c.0, 0x400))
+                    .collect()
+            };
+            let run = |sip: bool| {
+                let made: Vec<Arc<HostCopy>> = copies
+                    .iter()
+                    .map(|&(id, real, _, _, aliased_rt)| {
+                        Arc::new(HostCopy {
+                            id,
+                            state: AtomicU32::new(real),
+                            aliased_rt,
+                        })
+                    })
+                    .collect();
+                let entries = copies
+                    .iter()
+                    .zip(&made)
+                    .map(|(&(id, _, first, last, _), copy)| (id, (first, last, copy.clone())));
+                let (mut aliasing, mut barriers) = if sip {
+                    let states: HashMap<_, _> = entries.collect();
+                    prelude_barriers(&states, &copying)
+                } else {
+                    let states: HashMap<_, _, std::hash::BuildHasherDefault<AddressHash>> =
+                        entries.collect();
+                    prelude_barriers(&states, &copying)
+                };
+                aliasing.sort_unstable();
+                barriers.sort_unstable();
+                let left: Vec<u32> = made
+                    .iter()
+                    .map(|c| c.state.load(Ordering::Relaxed))
+                    .collect();
+                (aliasing, barriers, left)
+            };
+            let (old, new) = (run(true), run(false));
+            assert_eq!(new, old, "seed {seed}");
+        }
+    }
+
+    /// The list's set of textures brought up to date answers every
+    /// `first_use` (an insertion) and `used` (a lookup) as with std's hash.
+    #[test]
+    fn the_lists_textures_answer_as_before() {
+        for seed in 1..=8u64 {
+            let mut rng = Rng(0xE703_7ED1_A0B4_28DB ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut old = HashSet::<usize>::new();
+            let mut new = HashSet::<usize, std::hash::BuildHasherDefault<AddressHash>>::default();
+            for step in 0..5000 {
+                // Resource addresses, and `crate::texture::upload_key`s of them.
+                let r = 0x1_8000_0000 + rng.below(200) as usize * 0x140;
+                let key = if rng.below(2) == 0 {
+                    r
+                } else {
+                    1 << 63 | r << 4 | rng.below(16) as usize
+                };
+                let (a, b) = if rng.below(2) == 0 {
+                    (old.insert(key), new.insert(key))
+                } else {
+                    (old.contains(&key), new.contains(&key))
+                };
+                assert_eq!(a, b, "seed {seed} step {step}");
+                assert_eq!(old.len(), new.len());
+            }
+        }
+    }
+
+    /// `HostList::reset`'s emptying of the list's `Deferred` before the
+    /// review, as it was: a new one in its place.
+    fn old_reset(deferred: &mut Deferred) {
+        *deferred = Deferred::default();
+    }
+
+    /// Notes its number in the log when it is dropped.
+    struct Noted(usize, Arc<Mutex<Vec<usize>>>);
+
+    impl Drop for Noted {
+        fn drop(&mut self) {
+            self.1.lock().unwrap().push(self.0);
+        }
+    }
+
+    /// Whether `d` is as `Deferred::default()` makes one, field by field.
+    fn as_new(d: &Deferred) -> bool {
+        let Deferred {
+            copies,
+            uploads,
+            pooled,
+            plane_uploads,
+            prelude_uploads,
+            detiles,
+            upload_bytes,
+            kept,
+            bound,
+            refreshed,
+            gpu_written,
+            filled,
+            textures,
+            writes,
+            backs,
+            back_wanted,
+            texture_backs,
+            budget_zeroed,
+            indirect_readable,
+            placed_written,
+            placed_cbv,
+        } = d;
+        copies.is_empty()
+            && uploads.is_empty()
+            && pooled.is_empty()
+            && plane_uploads.is_empty()
+            && prelude_uploads.is_empty()
+            && detiles.is_empty()
+            && *upload_bytes == 0
+            && kept.is_empty()
+            && bound.is_empty()
+            && refreshed.is_empty()
+            && gpu_written.is_empty()
+            && filled.is_empty()
+            && textures.is_empty()
+            && writes.is_empty()
+            && backs.is_empty()
+            && back_wanted.is_empty()
+            && texture_backs.is_empty()
+            && !*budget_zeroed
+            && *indirect_readable == 0
+            && placed_written.is_empty()
+            && placed_cbv.is_none()
+    }
+
+    /// A list's record filled with what a test can make: steps whose work
+    /// holds noted values (dropped with the step), the tables, the upload
+    /// bytes (counted in `ALIVE` as `hold_upload` counts them), the flags.
+    fn recorded(seed: u64, log: &Arc<Mutex<Vec<usize>>>, bytes: u64) -> Deferred {
+        let mut rng = Rng(0x1D8E_4E27_C47D_124F ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut d = Deferred::default();
+        for i in 0..rng.below(80) as usize {
+            let noted = Noted(i, log.clone());
+            d.copies.push(match rng.below(4) {
+                0 => Step::Copy(i, i + 1, 16),
+                1 => Step::Run(Box::new(move || {
+                    let _ = &noted;
+                })),
+                2 => Step::Host(
+                    Box::new(move || {
+                        let _ = &noted;
+                    }),
+                    (0, 0),
+                ),
+                _ => Step::Plane(
+                    (0, 0),
+                    Box::new(move || {
+                        let _ = &noted;
+                    }),
+                ),
+            });
+        }
+        for _ in 0..rng.below(50) {
+            let at = rng.below(1 << 40) as usize;
+            d.bound.insert(at);
+            d.refreshed.insert((at, at + 1, 64));
+            d.gpu_written.insert((at, at + 2, 64));
+            d.filled.insert((at, 64), rng.next());
+            d.textures.insert(at);
+            d.writes
+                .push((at, crate::queue::Written::Value(rng.next()), 8));
+        }
+        d.upload_bytes = bytes;
+        ALIVE[7].fetch_add(bytes, Ordering::Relaxed);
+        d.budget_zeroed = true;
+        d.indirect_readable = rng.below(1 << 40) as usize;
+        // The steps' own drops at the making (the copies') are not counted.
+        log.lock().unwrap().clear();
+        d
+    }
+
+    /// Emptying a list's record for its next recording leaves it as a new
+    /// one, drops what it held in the same order as replacing it did, and
+    /// gives back once: `Drop for Deferred`'s count of upload bytes in
+    /// `ALIVE` falls by the record's bytes at the reset and not again when
+    /// the record itself goes, as before. The room of its list of steps is
+    /// kept. (`ALIVE[7]` is counted with a bit no real upload reaches, so
+    /// other tests' uploads meanwhile do not change what is read.)
+    #[test]
+    fn an_emptied_list_record_is_as_a_new_one_and_gives_back_once() {
+        const BYTES: u64 = 1 << 52;
+        let times =
+            |before: u64, after: u64| before.wrapping_sub(after).wrapping_add(1 << 47) >> 52;
+        let bytes = || ALIVE[7].load(Ordering::Relaxed);
+        for seed in 1..=16u64 {
+            let mut dropped = Vec::new();
+            for old in [true, false] {
+                let log = Arc::new(Mutex::new(Vec::new()));
+                let mut d = recorded(seed, &log, BYTES);
+                let room = d.copies.capacity();
+                let before = bytes();
+                if old {
+                    old_reset(&mut d);
+                } else {
+                    d.clear();
+                    assert_eq!(d.copies.capacity(), room);
+                }
+                assert_eq!(
+                    times(before, bytes()),
+                    1,
+                    "seed {seed}: given back at the reset"
+                );
+                assert!(as_new(&d), "seed {seed}");
+                dropped.push(std::mem::take(&mut *log.lock().unwrap()));
+                let before = bytes();
+                drop(d);
+                assert_eq!(times(before, bytes()), 0, "seed {seed}: and not again");
+                assert!(log.lock().unwrap().is_empty());
+            }
+            assert_eq!(
+                dropped[1], dropped[0],
+                "seed {seed}: the same, in the same order"
+            );
+        }
     }
 }
 
@@ -7336,7 +7731,7 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        self.deferred().clear();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
