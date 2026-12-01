@@ -723,15 +723,25 @@ pub(crate) fn read_all(start: u64) {
 /// three read by the same frame's draws, run 188). What is there of a
 /// texture ends where the next one starts.
 /// No host heap is needed, so it is tested without one.
+///
+/// The maps by slot hash a slot number in one step of
+/// [`crate::host::AddressHash`] instead of SipHash's rounds: a few lookups
+/// for every placed texture view the title writes, thousands a frame
+/// (per-frame review 2026-12-01). Neither is gone through in order. The
+/// hasher is a parameter only so that the tests run this code with the one
+/// it had.
+pub(crate) type Spans = SpansWith<std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+/// [`Spans`], with the hasher `S` for the maps by slot.
 #[derive(Default)]
-pub(crate) struct Spans {
+pub(crate) struct SpansWith<S> {
     /// When a newer view makes an older one stale.
     rule: Rule,
     by_start: std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>)>,
-    by_slot: std::collections::HashMap<u32, u64>,
+    by_slot: std::collections::HashMap<u32, u64, S>,
     /// The level each slot's view starts at, and where what it is read from
     /// ends ([`Spans::shows`]).
-    first: std::collections::HashMap<u32, (u32, u64)>,
+    first: std::collections::HashMap<u32, (u32, u64), S>,
     /// The bytes a placed texture takes, by resource description: worked
     /// out once for each (a title writes the views of a few thousand
     /// descriptions, thousands of times a frame).
@@ -777,7 +787,7 @@ fn heads_meet(a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
     high < low.saturating_add(HEAD.min(low_end.saturating_sub(low)))
 }
 
-impl Spans {
+impl<S: std::hash::BuildHasher> SpansWith<S> {
     /// The bytes of title memory a placed texture with the resource
     /// description `desc` takes (`crate::resource::placed_bytes`).
     fn bytes(&mut self, desc: &[u32; 14]) -> Option<u64> {
@@ -9081,6 +9091,116 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+#[cfg(test)]
+mod spans_hasher_tests {
+    use super::*;
+
+    /// [`Spans`] before the per-frame review of 2026-12-01: the same code,
+    /// its maps by slot on std's hasher.
+    type OldSpans = SpansWith<std::collections::hash_map::RandomState>;
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// What one holds, in an order of its own.
+    fn held<S: std::hash::BuildHasher>(
+        spans: &SpansWith<S>,
+    ) -> (
+        Vec<(u64, (u64, Vec<u32>))>,
+        std::collections::BTreeMap<u32, u64>,
+        std::collections::BTreeMap<u32, (u32, u64)>,
+    ) {
+        (
+            spans
+                .by_start
+                .iter()
+                .map(|(&at, (end, slots))| (at, (*end, slots.iter().copied().collect())))
+                .collect(),
+            spans.by_slot.iter().map(|(&k, &v)| (k, v)).collect(),
+            spans.first.iter().map(|(&k, &v)| (k, v)).collect(),
+        )
+    }
+
+    /// Model test: the same seeded views written and made (newer and not),
+    /// levels shown, slots forgotten and asked about, under each rule, on
+    /// the spans as before and on [`Spans`]: every answer, and all they
+    /// hold, the same after every step.
+    #[test]
+    fn spans_answer_as_on_the_old_hasher() {
+        let mut seed = 0x5BA4_5000_0000_0001;
+        for rule in [Rule::Start, Rule::Overlap, Rule::Never] {
+            let mut old = OldSpans {
+                rule,
+                ..Default::default()
+            };
+            let mut new = Spans {
+                rule,
+                ..Default::default()
+            };
+            let (mut stale, mut most) = (0, 0);
+            for _ in 0..6000 {
+                let r = xorshift(&mut seed);
+                let index = ((r >> 8) % 48) as u32;
+                // Starts a few blocks apart, at times within a head, or 0.
+                let start = match (r >> 16) % 8 {
+                    0 => 0,
+                    1 => (r >> 24) % 64 * 0x1000 + 0x100,
+                    _ => (r >> 24) % 64 * 0x1000,
+                };
+                let len = [0, 0x100, 0x1000, 0x2000, 0x2c000][((r >> 32) % 5) as usize];
+                let end = start + len;
+                match r % 10 {
+                    0..=3 => {
+                        let newer = (r >> 40).is_multiple_of(2);
+                        let made_stale = old.note(index, start, end, newer);
+                        stale += made_stale.len();
+                        assert_eq!(made_stale, new.note(index, start, end, newer));
+                    }
+                    4 => {
+                        let first = ((r >> 40) % 4) as u32;
+                        old.shows(index, first, end);
+                        new.shows(index, first, end);
+                    }
+                    5 => {
+                        old.forget(index);
+                        new.forget(index);
+                    }
+                    6 => {
+                        assert_eq!(old.reaches(index, start), new.reaches(index, start));
+                        assert_eq!(old.first_viewed(start), new.first_viewed(start));
+                    }
+                    7 => {
+                        assert_eq!(old.slots_in(start, end), new.slots_in(start, end));
+                        assert_eq!(old.overlapping(start, end), new.overlapping(start, end));
+                    }
+                    8 => {
+                        assert_eq!(old.slots_holding(start, end), new.slots_holding(start, end));
+                        // (Asked of a span past its head, as its callers do.)
+                        if len >= HEAD {
+                            assert_eq!(old.next_start(start, end), new.next_start(start, end));
+                        }
+                    }
+                    _ => assert_eq!(old.slots_at(start), new.slots_at(start)),
+                }
+                assert_eq!(held(&old), held(&new));
+                most = most.max(new.by_slot.len());
+            }
+            // (The runs reach views made stale and many slots held.)
+            assert!(
+                rule == Rule::Never || stale > 100,
+                "{rule:?}: {stale} made stale"
+            );
+            assert!(most > 16, "{rule:?}: {most} slots held at most");
+        }
+    }
 }
 
 #[cfg(test)]
