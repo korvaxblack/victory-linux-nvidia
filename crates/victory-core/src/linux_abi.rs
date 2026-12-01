@@ -165,6 +165,11 @@ struct Books {
     /// Parts of blocks to tell as written at their next asking: found
     /// written through another address, new there, or told by [`Tracker::told`].
     pending: BTreeMap<usize, u16>,
+    /// [`Tracker::written`]'s lists, kept with their room from one asking
+    /// to the next (per-frame review 2026-12-01): the blocks asked about,
+    /// and the runs a scan names.
+    blocks: Vec<usize>,
+    found: Vec<(usize, usize)>,
 }
 
 impl Books {
@@ -200,6 +205,26 @@ impl Books {
     fn others(&self, block: usize) -> impl Iterator<Item = usize> + '_ {
         let all = self.at.get(&block).filter(|shown| shown.shared).and_then(|shown| self.shows.get(&(shown.file, shown.offset)));
         all.filter(|all| all.len() <= MANY).into_iter().flatten().copied().filter(move |&other| other != block)
+    }
+
+    /// The blocks shown in `[first, last)` and every other address of their
+    /// pages, in order, each once, into `blocks` (emptied first).
+    fn addresses_of(&self, first: usize, last: usize, blocks: &mut Vec<usize>) {
+        blocks.clear();
+        let mut shared = false;
+        for (&block, shown) in self.at.range(first..last) {
+            blocks.push(block);
+            if shown.shared {
+                shared = true;
+                blocks.extend(self.others(block));
+            }
+        }
+        // The blocks shown come in order, each once: only other addresses
+        // put among them need the sort (per-frame review 2026-12-01).
+        if shared {
+            blocks.sort_unstable();
+            blocks.dedup();
+        }
     }
 
     /// `parts` of the block shown at `block` were written: to be told there
@@ -475,27 +500,21 @@ impl Tracker {
         let (first, last) = (start / BLOCK * BLOCK, end.div_ceil(BLOCK) * BLOCK);
         let mut books = self.books();
         // Every address of the range's pages: the kernel has a write at the address it went through.
-        let mut blocks: Vec<usize> = Vec::new();
-        for (&block, shown) in books.at.range(first..last) {
-            blocks.push(block);
-            if shown.shared {
-                blocks.extend(books.others(block));
-            }
-        }
-        blocks.sort_unstable();
-        blocks.dedup();
+        let (mut blocks, mut found) = (std::mem::take(&mut books.blocks), std::mem::take(&mut books.found));
+        books.addresses_of(first, last, &mut blocks);
         for run in blocks.chunk_by(|a, b| a + BLOCK == *b) {
-            let mut found: Vec<(usize, usize)> = Vec::new();
+            found.clear();
             if let Err(error) = self.scan(run[0], run[run.len() - 1] + BLOCK, true, self.named, |start, end, _| found.push((start, end))) {
                 self.fail("PAGEMAP_SCAN", error);
                 return None;
             }
-            for (start, end) in found {
+            for &(start, end) in &found {
                 for block in (start / BLOCK * BLOCK..end).step_by(BLOCK) {
                     books.mark(block, parts(block, start, end));
                 }
             }
         }
+        (books.blocks, books.found) = (blocks, found);
         let written: Vec<(usize, u16)> = books.pending.range(first..last).map(|(&block, &parts)| (block / BLOCK, parts)).collect();
         for &(block, _) in &written {
             books.pending.remove(&(block * BLOCK));
@@ -533,6 +552,68 @@ mod abi_tests {
         assert_eq!(parts(block, block + PAGE + 1, block + 2 * PAGE + 1), 0b110, "pages a range holds in part");
         assert_eq!(parts(block, block + BLOCK, block + 2 * BLOCK), 0);
         assert_eq!(parts(block, 0, block), 0);
+    }
+
+    /// `Tracker::written`'s blocks before the per-frame review of 2026-12-01:
+    /// a list made anew, always sorted.
+    fn old_addresses_of(books: &Books, first: usize, last: usize) -> Vec<usize> {
+        let mut blocks: Vec<usize> = Vec::new();
+        for (&block, shown) in books.at.range(first..last) {
+            blocks.push(block);
+            if shown.shared {
+                blocks.extend(books.others(block));
+            }
+        }
+        blocks.sort_unstable();
+        blocks.dedup();
+        blocks
+    }
+
+    /// Random books (blocks of a few files shown at random addresses, some
+    /// at several, one at more than [`MANY`], some forgotten): the blocks
+    /// asked about are those of before, into one list kept throughout.
+    #[test]
+    fn the_blocks_asked_about_are_as_before() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut rng = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut blocks = vec![5, 3, 3];
+        let (mut alone, mut shared) = (0, 0);
+        for _ in 0..40 {
+            let mut books = Books::default();
+            // One block of a file at more than MANY addresses, far up.
+            for k in 0..=MANY {
+                books.add((1000 + 2 * k) * BLOCK, 9, 0);
+            }
+            for _ in 0..rng(120) {
+                let at = rng(200) * BLOCK;
+                // (Few offsets now and then: many blocks shown at several addresses.)
+                let offsets = if rng(3) == 0 { 4 } else { 40 };
+                if !books.at.contains_key(&at) {
+                    books.add(at, rng(3) as u64, (rng(offsets) * BLOCK) as u64);
+                }
+            }
+            for _ in 0..rng(10) {
+                let (at, blocks) = (rng(200) * BLOCK, 1 + rng(4));
+                books.forget(at, blocks * BLOCK);
+            }
+            for _ in 0..100 {
+                let (a, b) = (rng(1200), rng(1200));
+                let (first, last) = (a.min(b) * BLOCK, a.max(b) * BLOCK);
+                books.addresses_of(first, last, &mut blocks);
+                assert_eq!(blocks, old_addresses_of(&books, first, last), "{first:#x}..{last:#x}");
+                if books.at.range(first..last).any(|(_, shown)| shown.shared) {
+                    shared += 1;
+                } else {
+                    alone += 1;
+                }
+            }
+        }
+        assert!(alone > 100 && shared > 100, "both ways looked at: {alone} alone, {shared} shared");
     }
 
     /// A kernel without it (too old, or a container that filters the call):
@@ -857,5 +938,110 @@ mod tests {
             }
         });
         assert_eq!(rig.tracker.failure(), None);
+    }
+
+    /// `Tracker::written` before the per-frame review of 2026-12-01 (its
+    /// lists made anew at each asking, the blocks always sorted).
+    fn old_written(tracker: &Tracker, start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
+        if tracker.failure().is_some() {
+            return None;
+        }
+        let (first, last) = (start / BLOCK * BLOCK, end.div_ceil(BLOCK) * BLOCK);
+        let mut books = tracker.books();
+        // Every address of the range's pages: the kernel has a write at the address it went through.
+        let mut blocks: Vec<usize> = Vec::new();
+        for (&block, shown) in books.at.range(first..last) {
+            blocks.push(block);
+            if shown.shared {
+                blocks.extend(books.others(block));
+            }
+        }
+        blocks.sort_unstable();
+        blocks.dedup();
+        for run in blocks.chunk_by(|a, b| a + BLOCK == *b) {
+            let mut found: Vec<(usize, usize)> = Vec::new();
+            if let Err(error) = tracker.scan(run[0], run[run.len() - 1] + BLOCK, true, tracker.named, |start, end, _| found.push((start, end))) {
+                tracker.fail("PAGEMAP_SCAN", error);
+                return None;
+            }
+            for (start, end) in found {
+                for block in (start / BLOCK * BLOCK..end).step_by(BLOCK) {
+                    books.mark(block, parts(block, start, end));
+                }
+            }
+        }
+        let written: Vec<(usize, u16)> = books.pending.range(first..last).map(|(&block, &parts)| (block / BLOCK, parts)).collect();
+        for &(block, _) in &written {
+            books.pending.remove(&(block * BLOCK));
+        }
+        Some(written)
+    }
+
+    /// Twin rigs, the same random shows (a block at several addresses
+    /// among them), hides, writes and tellings on both: what `written`
+    /// tells of the one, the old `written` told of the other, every time.
+    #[test]
+    fn what_is_told_is_as_before() {
+        const SLOTS: usize = 28;
+        for seed in [1_u64, 0x9e37_79b9_7f4a_7c15, 0xdead_beef] {
+            let (old, new) = (Rig::new(2), Rig::new(2));
+            let mut state = seed;
+            let mut rng = move |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % n as u64) as usize
+            };
+            // Which slots show something (only those can be written).
+            let mut shown = [false; SLOTS];
+            let told = |rig: &Rig, answer: Option<Vec<(usize, u16)>>| {
+                answer.map(|told| told.into_iter().map(|(block, parts)| (block - rig.space / BLOCK, parts)).collect::<Vec<_>>())
+            };
+            let mut shared = 0;
+            for step in 0..600 {
+                match rng(10) {
+                    0..=2 => {
+                        let (slot, file, from, blocks) = (rng(SLOTS - 4), rng(2), rng(12), 1 + rng(4));
+                        for rig in [&old, &new] {
+                            rig.show(slot, file, from, blocks);
+                        }
+                        shown[slot..slot + blocks].fill(true);
+                    }
+                    3 => {
+                        let (slot, blocks) = (rng(SLOTS - 3), 1 + rng(3));
+                        for rig in [&old, &new] {
+                            rig.hide(rig.space + slot * BLOCK, blocks);
+                        }
+                        shown[slot..slot + blocks].fill(false);
+                    }
+                    4..=6 => {
+                        let (slot, page, byte) = (rng(SLOTS), rng(16), rng(PAGE));
+                        if shown[slot] {
+                            for rig in [&old, &new] {
+                                write(rig.space + slot * BLOCK + page * PAGE + byte);
+                            }
+                        }
+                    }
+                    7 => {
+                        let (at, len) = (rng(SLOTS * BLOCK), rng(3 * BLOCK));
+                        for rig in [&old, &new] {
+                            rig.tracker.told(rig.space + at, len);
+                        }
+                    }
+                    _ => {
+                        let (at, len) = (rng(SLOTS * BLOCK), rng(6 * BLOCK));
+                        let (first, last) = ((new.space + at) / BLOCK * BLOCK, (new.space + at + len).div_ceil(BLOCK) * BLOCK);
+                        shared += usize::from(new.tracker.books().at.range(first..last).any(|(_, shown)| shown.shared));
+                        let was = told(&old, old_written(&old.tracker, old.space + at, old.space + at + len));
+                        let now = told(&new, new.tracker.written(new.space + at, new.space + at + len));
+                        assert_eq!(was, now, "seed {seed:#x}, step {step}: {at:#x} {len:#x}");
+                    }
+                }
+            }
+            let was = told(&old, old_written(&old.tracker, old.space, old.space + SLOTS * BLOCK));
+            assert_eq!(was, told(&new, new.tracker.written(new.space, new.space + SLOTS * BLOCK)), "seed {seed:#x}, all of it");
+            assert!(shared > 10, "blocks shown at several addresses were asked about: {shared}");
+            assert_eq!((old.tracker.failure(), new.tracker.failure()), (None, None));
+        }
     }
 }
