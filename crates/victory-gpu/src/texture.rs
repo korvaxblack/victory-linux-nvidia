@@ -1161,9 +1161,11 @@ pub(crate) fn host_written(resource: This) {
 
 /// The title memory of textures the host copied into, by address: bytes
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
-/// format).
-static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
-    Mutex::new(std::collections::BTreeMap::new());
+/// format), and the resource.
+static HOST_WRITTEN_AT: Mutex<WrittenAt> = Mutex::new(std::collections::BTreeMap::new());
+
+/// See [`HOST_WRITTEN_AT`].
+type WrittenAt = std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>;
 
 /// A texture the title placed at `address` (description words `desc`) was
 /// made: says so once if it lies in the memory of a texture the host
@@ -1212,8 +1214,9 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
         .is_some_and(|set| set.contains(&resource))
 }
 
-/// The title released a resource.
-pub(crate) fn forget(resource: usize) {
+/// The title released a resource; `memory` is where a texture's memory is
+/// (`None` for a buffer).
+pub(crate) fn forget(resource: usize, memory: Option<u64>) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
@@ -1224,11 +1227,42 @@ pub(crate) fn forget(resource: usize) {
     }
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    forget_written_at(
+        &mut HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()),
+        resource,
+        memory,
+    );
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
     }
+}
+
+/// Takes `resource`'s entry out of `map` ([`HOST_WRITTEN_AT`]), if it has
+/// one, `memory` being where the texture's memory is (`None` for a buffer).
+///
+/// The whole table was scanned for it at every release of a resource
+/// (per-frame review 2026-12-01). A resource has at most one entry, at its
+/// own memory: [`host_written`] makes one only for a live texture, under
+/// the address [`crate::resource::texture_memory`] gives (a resource's
+/// memory never moves), and only the first time the resource joins
+/// [`HOST_WRITTEN`], which it leaves only here, when it is released. So
+/// the entry under `memory`, if that entry names `resource`, is the only
+/// one the scan could find; and none for a buffer, which `texture_memory`
+/// gives no memory. An entry another texture at the same memory made later
+/// replaced it, and is that texture's: left, as the scan left it.
+fn forget_written_at(map: &mut WrittenAt, resource: usize, memory: Option<u64>) {
+    if let Some(at) = memory
+        && map.get(&at).is_some_and(|d| d.5 == resource)
+    {
+        map.remove(&at);
+    }
+}
+
+/// For tests: the resource whose entry [`HOST_WRITTEN_AT`] has at `at`.
+#[cfg(test)]
+pub(crate) fn written_at(at: u64) -> Option<usize> {
+    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).get(&at).map(|d| d.5)
 }
 
 /// Whether `resource`'s host copy takes its contents from title memory:
@@ -5115,5 +5149,57 @@ mod per_frame_review {
         assert!(sweep(&none, |_| unreachable!()).is_empty());
         let empty: Mutex<Option<HashMap<usize, Arc<u8>>>> = Mutex::new(Some(HashMap::new()));
         assert!(sweep(&empty, |_| unreachable!()).is_empty());
+    }
+
+    /// `forget`'s part for the memory the host copied into, before the
+    /// review, as it was: a scan of the whole table.
+    fn old_forget_written_at(map: &mut WrittenAt, resource: usize) {
+        map.retain(|_, d| d.5 != resource);
+    }
+
+    /// A release takes out of the host-written memory what the scan took
+    /// out, over random runs of resources made (textures at a few shared
+    /// memories, and buffers), written by the host ([`host_written`]'s
+    /// entry: once while the resource is in the set, at its memory) and
+    /// released, their addresses taken again by later resources.
+    #[test]
+    fn a_release_forgets_the_written_memory_as_the_scan_did() {
+        for seed in 1..=16u64 {
+            let mut rng = Rng(0x2D35_8DCC_AA6C_78A5 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let resources: Vec<usize> = (0..12).map(|i| 0x5_0000_0000 + i * 0x140).collect();
+            let memories: Vec<u64> = (0..6).map(|i| 0x7_0000_0000 + i * 0x1_0000).collect();
+            // The live resources and their memory (`None`: a buffer).
+            let mut live = HashMap::<usize, Option<u64>>::new();
+            let mut written = HashSet::<usize>::new();
+            let (mut old, mut new) = (WrittenAt::new(), WrittenAt::new());
+            let mut released = 0;
+            for step in 0..5000 {
+                let r = resources[rng.below(12) as usize];
+                match live.get(&r).copied() {
+                    None => {
+                        let memory = (rng.below(5) != 0).then(|| memories[rng.below(6) as usize]);
+                        live.insert(r, memory);
+                    }
+                    Some(memory) if rng.below(3) == 0 => {
+                        written.remove(&r);
+                        old_forget_written_at(&mut old, r);
+                        forget_written_at(&mut new, r, memory);
+                        live.remove(&r);
+                        released += 1;
+                    }
+                    Some(memory) => {
+                        if written.insert(r)
+                            && let Some(at) = memory
+                        {
+                            let entry = (rng.below(1 << 24), 64, 64, 0x1_0001, 28, r);
+                            old.insert(at, entry);
+                            new.insert(at, entry);
+                        }
+                    }
+                }
+                assert_eq!(new, old, "seed {seed} step {step}");
+            }
+            assert!(released > 500);
+        }
     }
 }

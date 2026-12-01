@@ -4211,7 +4211,10 @@ impl Drop for Resource {
                 crate::host::retire(twin);
             }
         }
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        // Where the texture's memory is, as `crate::texture::host_written`
+        // finds it (`texture_memory`).
+        let memory = (self.desc.dimension != BUFFER).then(|| self.data() as u64);
+        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize, memory);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
@@ -7012,5 +7015,64 @@ mod per_frame_review {
         }
         let distinct: std::collections::BTreeSet<usize> = seen[0].iter().copied().collect();
         assert_eq!(distinct.len(), TEXTURES);
+    }
+
+    /// A texture the host wrote leaves no entry in the host-written memory
+    /// once it is released, also after another texture at its memory was
+    /// written (whose entry stays until that one goes); the real release
+    /// path (`Drop for Resource`, `crate::texture::forget`).
+    #[test]
+    fn a_released_texture_leaves_no_host_written_memory_behind() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        let null: This = std::ptr::null();
+        let desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let bytes = footprint(&desc).unwrap().size as usize;
+        // SAFETY: memory of our own that stays.
+        let at =
+            unsafe { VirtualAlloc(null.cast(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }
+                as u64;
+        assert_ne!(at, 0);
+        let make = || {
+            let mut r = null;
+            assert_eq!(
+                create_at_address(null, at, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut r),
+                S_OK
+            );
+            r
+        };
+        let (first, second) = (make(), make());
+        crate::texture::host_written(first);
+        assert_eq!(crate::texture::written_at(at), Some(first as usize));
+        assert!(crate::texture::host_wrote(first as usize));
+        crate::texture::host_written(second);
+        assert_eq!(crate::texture::written_at(at), Some(second as usize));
+        assert_eq!(resource_release(first), 0);
+        assert_eq!(
+            crate::texture::written_at(at),
+            Some(second as usize),
+            "the other texture's"
+        );
+        assert_eq!(resource_release(second), 0);
+        assert_eq!(crate::texture::written_at(at), None);
+        let third = make();
+        crate::texture::host_written(third);
+        assert_eq!(crate::texture::written_at(at), Some(third as usize));
+        assert_eq!(resource_release(third), 0);
+        assert_eq!(crate::texture::written_at(at), None);
+        assert!(!crate::texture::host_wrote(third as usize));
     }
 }
