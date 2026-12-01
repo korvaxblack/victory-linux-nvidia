@@ -101,6 +101,42 @@ const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 /// An owned black backdrop window placed behind an aspect-fitted fullscreen window.
 const BACKDROP_PROP: PCWSTR = w!("victory.backdrop");
 
+/// What each window's [`TITLE_PROC`] property holds: window and procedure.
+/// `window_proc` reads it here and not from the property, for `GetPropW` is
+/// a round trip to Wine's server, at every message the title's window gets
+/// (per-frame review 2026-12-01). It holds what the property does: noted
+/// where the property is set ([`set_title_proc`]), gone where `window_proc`
+/// removes the property, and nothing else sets or removes that property
+/// (`victory_gpu` only reads it).
+static TITLE_PROCS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+fn title_procs() -> MutexGuard<'static, Vec<(usize, usize)>> {
+    TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What `GetPropW(hwnd, TITLE_PROC)` answers: the window's title procedure,
+/// or null.
+fn title_proc(hwnd: HWND) -> *mut c_void {
+    title_procs()
+        .iter()
+        .find(|&&(window, _)| window == hwnd as usize)
+        .map_or(std::ptr::null_mut(), |&(_, proc)| proc as *mut c_void)
+}
+
+/// Sets the window's [`TITLE_PROC`] property and notes it in
+/// [`TITLE_PROCS`] if it was set. Called on a window just made, which has
+/// no such property yet: if it is not set, there is none (and an entry an
+/// earlier window of the same handle left goes).
+fn set_title_proc(hwnd: HWND, proc: *mut c_void) {
+    // SAFETY: a window of this thread's; the value is only stored.
+    let set = unsafe { wm::SetPropW(hwnd, TITLE_PROC, proc) } != 0;
+    let mut procs = title_procs();
+    procs.retain(|&(window, _)| window != hwnd as usize);
+    if set {
+        procs.push((hwnd as usize, proc as usize));
+    }
+}
+
 /// Fullscreen, the English keyboard and the mouse capture are asked for
 /// (`=1`, or the F1 menu): left unset, the window and input stay as before.
 pub(super) fn enabled(name: &str) -> bool {
@@ -496,7 +532,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
     // stored before ours can run.
     unsafe {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
-        wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
+        set_title_proc(hwnd, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         if wm::GetParent(hwnd).is_null() {
             fullscreen(hwnd, orig_w, orig_h);
@@ -570,13 +606,14 @@ extern "system" fn window_proc(
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
-        let title = wm::GetPropW(hwnd, TITLE_PROC);
+        let title = title_proc(hwnd);
         if message == wm::WM_NCDESTROY {
             let backdrop = wm::RemovePropW(hwnd, BACKDROP_PROP);
             if !backdrop.is_null() {
                 wm::DestroyWindow(backdrop);
             }
             wm::RemovePropW(hwnd, TITLE_PROC);
+            title_procs().retain(|&(window, _)| window != hwnd as usize);
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
@@ -947,7 +984,8 @@ mod tests {
         // is destroyed.
         unsafe {
             let title = wm::GetPropW(hwnd, TITLE_PROC);
-            wm::SetPropW(hwnd, TITLE_PROC, recording as *const () as *mut c_void);
+            // (Through `set_title_proc`, which `window_proc` reads.)
+            set_title_proc(hwnd, recording as *const () as *mut c_void);
             let command = |c: u32, key: u8| {
                 wm::SendMessageW(hwnd, wm::WM_SYSCOMMAND, c as usize, LPARAM::from(key))
             };
@@ -955,10 +993,244 @@ mod tests {
             command(wm::SC_KEYMENU, b' '); // Alt+Space
             command(wm::SC_KEYMENU | 1, 0); // the low bits are the system's
             command(wm::SC_MINIMIZE, 0);
-            wm::SetPropW(hwnd, TITLE_PROC, title);
+            set_title_proc(hwnd, title);
             wm::DestroyWindow(hwnd);
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    /// A static window, hooked.
+    fn hooked_window() -> HWND {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("noted"),
+            0,
+            0,
+            0,
+            10,
+            10,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        hwnd
+    }
+
+    /// The title procedure noted for a window is what its property holds,
+    /// from the hook until the window goes (per-frame review 2026-12-01).
+    #[test]
+    fn the_noted_title_procedure_is_the_property() {
+        let noted = |hwnd: HWND| {
+            // SAFETY: a plain look at a window's property.
+            let property = unsafe { wm::GetPropW(hwnd, TITLE_PROC) };
+            assert_eq!(title_proc(hwnd), property);
+            property
+        };
+        let windows: Vec<HWND> = (0..3).map(|_| hooked_window()).collect();
+        for (i, &hwnd) in windows.iter().enumerate() {
+            assert!(!noted(hwnd).is_null());
+            // SAFETY: our window; the text is a short literal.
+            unsafe {
+                wm::SetWindowTextW(hwnd, w!("again"));
+                wm::SendMessageW(hwnd, wm::WM_SIZE, 0, 0);
+                wm::SendMessageW(hwnd, wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize, 0);
+            }
+            assert!(!noted(hwnd).is_null());
+            for &other in &windows[..i] {
+                assert!(!noted(other).is_null());
+            }
+        }
+        // Gone with the window's WM_NCDESTROY, as the property; the others'
+        // kept.
+        for (i, &hwnd) in windows.iter().enumerate().rev() {
+            // SAFETY: our window, destroyed once.
+            assert_ne!(unsafe { wm::DestroyWindow(hwnd) }, 0);
+            assert!(noted(hwnd).is_null());
+            for &other in &windows[..i] {
+                assert!(!noted(other).is_null());
+            }
+        }
+    }
+
+    /// `window_proc` as it was before the per-frame review of 2026-12-01
+    /// (the title's procedure read from the property): the reference for
+    /// what a message does. As it was but for the path to `gameinput`,
+    /// written from here.
+    extern "system" fn old_window_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == wm::WM_SETCURSOR
+            && (lparam as u16) == wm::HTCLIENT as u16
+            && crate::modules::gameinput::mnk::enabled()
+            && unsafe { wm::GetForegroundWindow() } == hwnd
+        {
+            // F1 open: the arrow, for the mouse is free then.
+            let menu = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            unsafe {
+                wm::SetCursor(if menu { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) } else { std::ptr::null_mut() })
+            };
+            return 1;
+        }
+        if message == wm::WM_SETFOCUS {
+            english_input();
+        }
+        match message {
+            wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),
+            wm::WM_ACTIVATE => {
+                let active = wparam & 0xffff != wm::WA_INACTIVE as usize;
+                capture_mouse(hwnd, active);
+                if active {
+                    // SAFETY: `backdrop` was stored by `spawn_backdrop` for this window.
+                    unsafe {
+                        let backdrop = wm::GetPropW(hwnd, BACKDROP_PROP);
+                        if !backdrop.is_null() {
+                            wm::SetWindowPos(
+                                backdrop,
+                                hwnd,
+                                0,
+                                0,
+                                0,
+                                0,
+                                wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                }
+            }
+            wm::WM_SETFOCUS | wm::WM_MOVE | wm::WM_SIZE => capture_mouse(hwnd, true),
+            _ => {}
+        }
+        // A user close (close button, Alt+F4, window or taskbar menu); a
+        // console title never sees one, nor a WM_CLOSE from it.
+        if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+            end_title("window closed", Box::new(|| {}));
+            return 0;
+        }
+        // Alt or F10 puts a window into menu mode: the system runs a modal menu
+        // loop on the thread that owns the window, which is the title's. The
+        // title then stops (no frames, no input) until a key ends the loop, and
+        // nothing shows it, since the window has no menu bar;
+        // the title aborts itself about half a minute later. A console has no window
+        // menu. The mouse still opens it from the title bar.
+        if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
+            return 0;
+        }
+        // SAFETY: the procedure `hook` stored, called the way the system would.
+        unsafe {
+            let title = wm::GetPropW(hwnd, TITLE_PROC);
+            if message == wm::WM_NCDESTROY {
+                let backdrop = wm::RemovePropW(hwnd, BACKDROP_PROP);
+                if !backdrop.is_null() {
+                    wm::DestroyWindow(backdrop);
+                }
+                wm::RemovePropW(hwnd, TITLE_PROC);
+            }
+            let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
+            wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+        }
+    }
+
+    thread_local! {
+        /// The messages `answering` received.
+        static SEEN: std::cell::RefCell<Vec<(u32, WPARAM, LPARAM)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Stands in for a title's procedure: notes each message and answers
+    /// with a number made of it, acting on none.
+    extern "system" fn answering(_: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        SEEN.with(|s| s.borrow_mut().push((message, wparam, lparam)));
+        (message as LRESULT).wrapping_mul(0x9e37) ^ wparam as LRESULT ^ lparam.rotate_left(17)
+    }
+
+    /// Each message `window_proc` gets reaches the title's procedure, or
+    /// not, and answers, as before the per-frame review of 2026-12-01
+    /// ([`old_window_proc`]): fixed and 3,000 seeded pseudo-random messages
+    /// (never a close, which ends the process), then a `WM_NCDESTROY`.
+    #[test]
+    fn messages_reach_the_title_procedure_as_before() {
+        let hwnd = hooked_window();
+        // SAFETY: our window; `answering` stands in for the title's procedure
+        // and the original is put back before the window is destroyed. Each
+        // message is one the window takes from its own thread.
+        unsafe {
+            let title = wm::GetPropW(hwnd, TITLE_PROC);
+            set_title_proc(hwnd, answering as *const () as *mut c_void);
+            let both = |message: u32, wparam: WPARAM, lparam: LPARAM| {
+                let old = old_window_proc(hwnd, message, wparam, lparam);
+                let old_seen = SEEN.take();
+                let new = window_proc(hwnd, message, wparam, lparam);
+                let new_seen = SEEN.take();
+                assert_eq!(
+                    (new, &new_seen),
+                    (old, &old_seen),
+                    "{message:#x} {wparam:#x} {lparam:#x}"
+                );
+                assert_eq!(title_proc(hwnd), wm::GetPropW(hwnd, TITLE_PROC));
+                new_seen.len()
+            };
+            let commands = [
+                wm::SC_KEYMENU,
+                wm::SC_KEYMENU | 1,
+                wm::SC_MINIMIZE,
+                wm::SC_RESTORE,
+                wm::SC_MAXIMIZE,
+                wm::SC_MOVE | 2,
+                wm::SC_MOUSEMENU,
+            ];
+            for command in commands {
+                let reached = both(wm::WM_SYSCOMMAND, command as usize, 0);
+                assert_eq!(reached, usize::from(command & 0xfff0 != wm::SC_KEYMENU));
+            }
+            assert_eq!(both(wm::WM_USER, 1, 2), 1);
+            let messages = [
+                wm::WM_NULL,
+                wm::WM_MOVE,
+                wm::WM_SIZE,
+                wm::WM_ACTIVATE,
+                wm::WM_SETFOCUS,
+                wm::WM_KILLFOCUS,
+                wm::WM_SETCURSOR,
+                wm::WM_SYSCOMMAND,
+                wm::WM_MOUSEMOVE,
+                wm::WM_KEYDOWN,
+                wm::WM_USER,
+                wm::WM_APP,
+            ];
+            let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+            for _ in 0..3000 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let mut message = messages[(seed % messages.len() as u64) as usize];
+                if message >= wm::WM_USER {
+                    message += (seed >> 8) as u32 & 0xff;
+                }
+                let mut wparam = (seed >> 16) as usize & 0xffff;
+                if message == wm::WM_SYSCOMMAND {
+                    wparam = commands[wparam % commands.len()] as usize;
+                }
+                let lparam = match seed >> 32 & 3 {
+                    0 => wm::HTCLIENT as LPARAM,
+                    1 => -1,
+                    _ => (seed >> 34) as LPARAM,
+                };
+                both(message, wparam, lparam);
+            }
+            // The last one: the title's procedure still gets it, and the
+            // property goes, and what was noted with it.
+            assert_eq!(both(wm::WM_NCDESTROY, 0, 0), 1);
+            assert!(title_proc(hwnd).is_null());
+            set_title_proc(hwnd, title);
+            wm::DestroyWindow(hwnd);
+            assert!(title_proc(hwnd).is_null());
+        }
     }
 }

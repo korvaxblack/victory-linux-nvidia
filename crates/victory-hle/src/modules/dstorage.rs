@@ -1220,7 +1220,11 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        // Drained, so that the list keeps its room: taken, it went with its
+        // room, and the queue's next batch (up to 4,095 commands) grew a new
+        // one under the scheduler's lock ([`queue`]; per-frame review
+        // 2026-12-01).
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -2150,14 +2154,27 @@ fn into_destination(
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
-    let mut pages = page_list(list, offset, len);
+    thread_local! {
+        /// The page list a request is written to and the list as read
+        /// again after the write, kept for the thread's next request: two
+        /// lists made for each were dropped after it (per-frame review
+        /// 2026-12-01).
+        static LISTS: std::cell::Cell<(Vec<usize>, Vec<usize>)> =
+            const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+    }
+    let (mut pages, mut now) = LISTS.take();
+    page_list_into(list, offset, len, &mut pages);
     // The title sees its destination through the pages its list names: if
     // it names others by the time the data is written, they get it as well.
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
+    let mut written = Ok(());
     for _ in 0..3 {
-        into_pages(&pages, offset, len, &mut fill)?;
-        let now = read_list(list, offset, len);
+        if let Err(error) = into_pages(&pages, offset, len, &mut fill) {
+            written = Err(error);
+            break;
+        }
+        read_list_into(list, offset, len, &mut now);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
         }
@@ -2169,9 +2186,10 @@ fn into_destination(
             first_now = now.first(),
             "dstorage: a destination's page list changed during the write; written to its new pages too"
         );
-        pages = now;
+        std::mem::swap(&mut pages, &mut now);
     }
-    Ok(())
+    LISTS.set((pages, now));
+    written
 }
 
 /// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
@@ -2230,12 +2248,23 @@ fn into_pages(
 
 /// The page numbers `list` holds now, one per 64 KiB of destination.
 fn read_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
-    (0..(offset + len).div_ceil(PAGE))
-        // SAFETY: the title passes a page number per 64 KiB of
-        // destination, which holds at least `len` bytes from `offset`;
-        // it may be writing them.
-        .map(|i| unsafe { list.add(i).read_volatile() })
-        .collect()
+    let mut pages = Vec::new();
+    read_list_into(list, offset, len, &mut pages);
+    pages
+}
+
+/// [`read_list`] into `pages` (emptied first), for a list kept from one
+/// request to the next ([`into_destination`]): the same numbers, each read
+/// once, in the same order.
+fn read_list_into(list: *const usize, offset: usize, len: usize, pages: &mut Vec<usize>) {
+    pages.clear();
+    pages.extend(
+        (0..(offset + len).div_ceil(PAGE))
+            // SAFETY: the title passes a page number per 64 KiB of
+            // destination, which holds at least `len` bytes from `offset`;
+            // it may be writing them.
+            .map(|i| unsafe { list.add(i).read_volatile() }),
+    );
 }
 
 /// The request's page numbers. A list is the part of the title's own page
@@ -2246,11 +2275,13 @@ fn read_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
 /// so a number the title owns says nothing about whether it is the right
 /// one ([`half_submits`]). Page 0 does (an address never mapped yet): a list
 /// with a page the title does not own is read again for a while, up to
-/// 1.5 s; what it holds then is used as it is.
-fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
-    let mut pages = read_list(list, offset, len);
-    if super::xmem::pages_known(&pages, offset, len) {
-        return pages;
+/// 1.5 s; what it holds then is used as it is. Into `pages` (emptied
+/// first), a list kept from one request to the next ([`into_destination`];
+/// per-frame review 2026-12-01).
+fn page_list_into(list: *const usize, offset: usize, len: usize, pages: &mut Vec<usize>) {
+    read_list_into(list, offset, len, pages);
+    if super::xmem::pages_known(pages, offset, len) {
+        return;
     }
     // Timed from here: what took long before was the lock on the page table
     // (which the title's mapping calls hold), not the list.
@@ -2258,15 +2289,14 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
     let mut known = false;
     while !known && started.elapsed().as_millis() < 1500 {
         std::thread::sleep(std::time::Duration::from_millis(1));
-        pages = read_list(list, offset, len);
-        known = super::xmem::pages_known(&pages, offset, len);
+        read_list_into(list, offset, len, pages);
+        known = super::xmem::pages_known(pages, offset, len);
     }
     tracing::warn!(
         ms = started.elapsed().as_millis() as u64,
         known,
         "dstorage: a destination's page list was not filled in yet"
     );
-    pages
 }
 
 /// Slots by the 2020 order, which the argument shapes at
@@ -2631,6 +2661,240 @@ mod tests {
         }
     }
 
+    /// [`read_list`] as it was before the per-frame review of 2026-12-01:
+    /// the reference.
+    fn old_read_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
+        (0..(offset + len).div_ceil(PAGE))
+            // SAFETY: the title passes a page number per 64 KiB of
+            // destination, which holds at least `len` bytes from `offset`;
+            // it may be writing them.
+            .map(|i| unsafe { list.add(i).read_volatile() })
+            .collect()
+    }
+
+    /// `page_list` as it was before the per-frame review of 2026-12-01: the
+    /// reference. (As it was but for the names of the old copies it calls
+    /// and the path to `xmem`, written from here.)
+    fn old_page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
+        let mut pages = old_read_list(list, offset, len);
+        if crate::modules::xmem::pages_known(&pages, offset, len) {
+            return pages;
+        }
+        // Timed from here: what took long before was the lock on the page table
+        // (which the title's mapping calls hold), not the list.
+        let started = std::time::Instant::now();
+        let mut known = false;
+        while !known && started.elapsed().as_millis() < 1500 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            pages = old_read_list(list, offset, len);
+            known = crate::modules::xmem::pages_known(&pages, offset, len);
+        }
+        tracing::warn!(
+            ms = started.elapsed().as_millis() as u64,
+            known,
+            "dstorage: a destination's page list was not filled in yet"
+        );
+        pages
+    }
+
+    /// [`into_destination`] as it was before the per-frame review of
+    /// 2026-12-01 (lists of its own for each request): the reference. (As
+    /// it was but for the names of the old copies it calls and the path to
+    /// `xmem`, written from here.)
+    fn old_into_destination(
+        request: &Request,
+        len: usize,
+        mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+    ) -> Result<(), HRESULT> {
+        if request.options & PAGE_DESTINATION == 0 {
+            // Raw reads land through the kernel, which does not fault into the
+            // GPU side's guard on title buffers; open them first, and until the
+            // bytes are there.
+            let writing = victory_gpu::kernel_writing(request.destination as usize, len);
+            // SAFETY: the title's destination holds `destination_size` bytes, at
+            // least `len`, and nothing else writes it until completion.
+            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
+            let filled = fill(out).map(drop);
+            drop(writing);
+            // Again now that the bytes are there: a texture looked at in between
+            // was uploaded without them (`xmem::pages_written`).
+            if crate::modules::xmem::stream_notice() {
+                victory_gpu::kernel_will_write(request.destination as usize, len);
+            } else {
+                victory_gpu::title_memory_written(request.destination as usize, len, false);
+            }
+            return filled;
+        }
+        let offset = (request.page_offset & 0xffff) as usize;
+        let list = request.destination.cast();
+        let mut pages = old_page_list(list, offset, len);
+        // The title sees its destination through the pages its list names: if
+        // it names others by the time the data is written, they get it as well.
+        // (Said aloud: by the title's protocol a submitted request's list stays
+        // as it is.)
+        for _ in 0..3 {
+            into_pages(&pages, offset, len, &mut fill)?;
+            let now = old_read_list(list, offset, len);
+            if now == pages || !crate::modules::xmem::pages_known(&now, offset, len) {
+                break;
+            }
+            tracing::warn!(
+                list = format_args!("{list:p}"),
+                offset,
+                len,
+                first = pages.first(),
+                first_now = now.first(),
+                "dstorage: a destination's page list changed during the write; written to its new pages too"
+            );
+            pages = now;
+        }
+        Ok(())
+    }
+
+    /// A request to pages writes the same bytes to the same pages, asks the
+    /// same of its decoder and answers the same as before the per-frame
+    /// review of 2026-12-01 ([`old_into_destination`]), with its lists kept
+    /// from one request to the next; its list is read the same
+    /// ([`old_read_list`]). Seeded pseudo-random destinations in the pages
+    /// of three allocations (consecutive ones, written in place, and others,
+    /// through a buffer), lists the title changes during the write (to
+    /// pages it owns, to unknown ones or page 0), decoders that fail or give
+    /// fewer bytes.
+    #[test]
+    fn page_destinations_are_written_as_before() {
+        use crate::modules::xmem;
+        let allocate = |n: usize| {
+            let (mut pages, mut given) = (vec![0; n], n);
+            assert_eq!(
+                xmem::XMemAllocatePhysicalPages(0, &mut given, pages.as_mut_ptr()),
+                1
+            );
+            pages
+        };
+        let allocations = [allocate(3), allocate(2), allocate(3)];
+        let pool = allocations.concat();
+        // What each of the decoder's first three calls writes.
+        let patterns: Vec<Vec<u8>> = (0..3u8)
+            .map(|k| {
+                (0..3 * PAGE)
+                    .map(|i| (i % 251) as u8 ^ (k * 0x55 + 1))
+                    .collect()
+            })
+            .collect();
+        let mut seed = 0x3c6e_f372_fe94_f82b_u64;
+        let mut below = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        // A list of four pages: in order in one allocation from a page on
+        // (half the time), then any; with an unknown page or page 0 now and
+        // then if `unknown`.
+        let list_of = |below: &mut dyn FnMut(usize) -> usize, unknown: bool| {
+            let mut list = [0; 4];
+            let mut i = 0;
+            if below(2) == 0 {
+                let of = &allocations[below(allocations.len())];
+                for &page in &of[below(of.len())..] {
+                    list[i] = page;
+                    i += 1;
+                }
+            }
+            for page in &mut list[i..] {
+                *page = pool[below(pool.len())];
+            }
+            if unknown && below(4) == 0 {
+                list[below(4)] = [0, 0x10][below(2)];
+            }
+            list
+        };
+        let clear = || {
+            for &page in &pool {
+                xmem::page_window(&[page], 0, PAGE).unwrap().bytes().fill(0);
+            }
+        };
+        let bytes = || -> Vec<Vec<u8>> {
+            pool.iter()
+                .map(|&page| {
+                    xmem::page_window(&[page], 0, PAGE)
+                        .unwrap()
+                        .bytes()
+                        .to_vec()
+                })
+                .collect()
+        };
+        // Requests that failed, that were written more than once.
+        let mut seen = [0; 2];
+        for case in 0..2000 {
+            let first = list_of(&mut below, false);
+            // What the title writes to the list at each call of the decoder.
+            let mut changes = [None; 3];
+            for change in &mut changes {
+                if below(3) == 0 {
+                    *change = Some(list_of(&mut below, true));
+                }
+            }
+            let offset = below(PAGE);
+            let len = 1 + below(2 * PAGE + 200);
+            let fails = (below(6) == 0).then(|| below(3));
+            let short = below(4) == 0;
+            let run = |old: bool| {
+                clear();
+                let mut list = first;
+                let at = list.as_mut_ptr();
+                let mut r = request(PAGE_DESTINATION, at.cast(), len, std::ptr::null(), 0, len);
+                r.page_offset = offset as u64;
+                let mut calls = Vec::new();
+                let fill = |out: &mut [u8]| -> Result<usize, HRESULT> {
+                    let k = calls.len();
+                    calls.push(out.len());
+                    out.copy_from_slice(&patterns[k.min(2)][..out.len()]);
+                    if let Some(new) = changes[k.min(2)] {
+                        // SAFETY: our own list, rewritten as the title would.
+                        unsafe { at.cast::<[usize; 4]>().write_volatile(new) };
+                    }
+                    if fails == Some(k) {
+                        return Err(INVALID_DATA);
+                    }
+                    Ok(if short {
+                        out.len() - out.len() / 3
+                    } else {
+                        out.len()
+                    })
+                };
+                let written = if old {
+                    old_into_destination(&r, len, fill)
+                } else {
+                    into_destination(&r, len, fill)
+                };
+                // SAFETY: our own list.
+                let list = unsafe { at.cast::<[usize; 4]>().read_volatile() };
+                let mut read = vec![1, 2, 3, 4, 5];
+                read_list_into(at, offset, len, &mut read);
+                assert_eq!(read, old_read_list(at, offset, len));
+                (written, calls, list, bytes())
+            };
+            let old = run(true);
+            let new = run(false);
+            assert!(
+                new == old,
+                "case {case}: {:?} {:?} now, {:?} {:?} before",
+                new.0,
+                new.1,
+                old.0,
+                old.1
+            );
+            seen[0] += usize::from(new.0.is_err());
+            seen[1] += usize::from(new.1.len() > 1);
+        }
+        clear();
+        assert!(seen.iter().all(|&n| n > 50), "{seen:?}");
+        for pages in &allocations {
+            assert_eq!(xmem::XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        }
+    }
+
     #[test]
     fn a_read_into_memory_guarded_for_a_moment_is_tried_again() {
         use windows_sys::Win32::System::Memory::{
@@ -2842,6 +3106,230 @@ mod tests {
         assert_eq!(results(), (E_PENDING, E_PENDING));
         l.finish(&jobs[1], Err(INVALID_DATA));
         assert_eq!(results(), (INVALID_DATA, S_OK));
+    }
+
+    impl Lanes {
+        /// [`Lanes::submit`] as it was before the per-frame review of
+        /// 2026-12-01 (the commands taken, and their list's room with them):
+        /// the reference.
+        fn old_submit(&mut self, id: u64, early: bool) {
+            let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
+                return;
+            };
+            // A class that had nothing waiting starts from now, not from the
+            // credit it left behind.
+            if !self
+                .lanes
+                .values()
+                .any(|l| l.class == class && !l.reads.is_empty())
+            {
+                self.clock[class] = self.clock[class].max(self.now);
+            }
+            let Some(lane) = self.lanes.get_mut(&id) else {
+                return;
+            };
+            if lane.reads.is_empty() {
+                lane.clock = lane.clock.max(self.lane_now[class]);
+            }
+            trace_batch(id, &lane.unsubmitted, early);
+            for command in std::mem::take(&mut lane.unsubmitted) {
+                let seq = self.next_seq;
+                self.next_seq += 1;
+                match command {
+                    Command::Read(mut read) => {
+                        read.note.submitted(&read.request, early);
+                        lane.reads.push_back((seq, read));
+                    }
+                    Command::Status(status) => lane.statuses.push_back((seq, Notice::Status(status))),
+                    Command::Signal(signal) => lane.statuses.push_back((seq, Notice::Signal(signal))),
+                }
+            }
+            lane.flush();
+        }
+    }
+
+    extern "system" fn quiet_count(_: usize) -> u32 {
+        1
+    }
+
+    extern "system" fn quiet_signal(_: usize, _: u64) -> HRESULT {
+        S_OK
+    }
+
+    /// The methods of a fence that counts no references and signals nothing
+    /// (slots 0x08, 0x10 and 0x50 are called), for signals that only pass
+    /// through the scheduler.
+    static QUIET_METHODS: Methods<11> = Methods([
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_count as *const (),
+        quiet_signal as *const (),
+    ]);
+
+    /// The fence: its method table first.
+    static QUIET_FENCE: &Methods<11> = &QUIET_METHODS;
+
+    /// What the scheduler holds that submits, starts and finishes change:
+    /// sequence numbers, staging and clocks, and by queue its clock, its
+    /// commands not submitted, its reads (sequence number, request, what the
+    /// note says of the submit), status entries and signals, running reads
+    /// and failures.
+    fn held(l: &Lanes) -> String {
+        let mut out = format!(
+            "next {} staged {} starved {} refused {} clocks {:?} {} {:?}\n",
+            l.next_seq, l.staged, l.starved, l.refused, l.clock, l.now, l.lane_now
+        );
+        let mut ids: Vec<u64> = l.lanes.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let lane = &l.lanes[&id];
+            let reads: Vec<_> = lane
+                .reads
+                .iter()
+                .map(|(seq, Read { request: r, note })| {
+                    (
+                        seq,
+                        r.options,
+                        r.destination_size,
+                        r.source_size,
+                        note.early,
+                    )
+                })
+                .collect();
+            let statuses: Vec<_> = lane
+                .statuses
+                .iter()
+                .map(|(seq, notice)| match notice {
+                    Notice::Status(s) => (seq, 0, s.array as usize, u64::from(s.index)),
+                    Notice::Signal(s) => (seq, 1, s.fence, s.value),
+                })
+                .collect();
+            out += &format!(
+                "{id}: clock {} errors {} unsubmitted {} reads {reads:?} statuses {statuses:?} running {:?} failures {:?}\n",
+                lane.clock,
+                lane.errors,
+                lane.unsubmitted.len(),
+                lane.running,
+                lane.failures
+            );
+        }
+        out
+    }
+
+    /// A submit moves a queue's commands into the scheduler as before the
+    /// per-frame review of 2026-12-01 ([`Lanes::old_submit`]): the same
+    /// commands in the same order with the same sequence numbers, and the
+    /// same starts and status entries after; and its list keeps its room.
+    /// Seeded pseudo-random reads, status entries and signals on three
+    /// queues of each class, submits (early or not), starts and finishes
+    /// (failing or not), the two schedulers compared after each step.
+    #[test]
+    fn submits_move_the_same_commands_as_before() {
+        let array = status_array(64).cast::<Instance<StatusArray>>();
+        let fence = &raw const QUIET_FENCE as usize;
+        let (mut old, mut new) = (lanes(1 << 16), lanes(1 << 16));
+        for l in [&mut old, &mut new] {
+            for (id, priority) in [(0, -1), (1, 0), (2, 1)] {
+                l.lanes.insert(id, Lane::new(priority, 4096));
+            }
+        }
+        let mut running: Vec<(Job, Job)> = Vec::new();
+        let (mut submitted, mut started) = (0, 0);
+        let mut seed = 0xd1b5_4a32_d192_ed03_u64;
+        for step in 0..6000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let (id, r) = (seed % 3, seed >> 8);
+            match r % 16 {
+                0..=6 => {
+                    let options =
+                        [0, ZLIB, PAGE_DESTINATION, ZLIB | MEMORY_SOURCE][(r >> 4) as usize % 4];
+                    let size = 1 + (r >> 6) as u32 % 100_000;
+                    for l in [&mut old, &mut new] {
+                        read(l, id, options, size);
+                    }
+                }
+                7 => {
+                    for l in [&mut old, &mut new] {
+                        add_ref_instance(array);
+                        let status = Status {
+                            array,
+                            index: (r >> 4) as u32 % 64,
+                            enqueued: 0,
+                        };
+                        l.lanes
+                            .get_mut(&id)
+                            .unwrap()
+                            .unsubmitted
+                            .push(Command::Status(status));
+                    }
+                }
+                8 => {
+                    for l in [&mut old, &mut new] {
+                        let signal = Signal {
+                            fence,
+                            value: r >> 4,
+                        };
+                        l.lanes
+                            .get_mut(&id)
+                            .unwrap()
+                            .unsubmitted
+                            .push(Command::Signal(signal));
+                    }
+                }
+                9 | 10 => {
+                    let early = r & 0x10 != 0;
+                    let waiting = new.lanes[&id].unsubmitted.len();
+                    old.old_submit(id, early);
+                    new.submit(id, early);
+                    assert!(
+                        new.lanes[&id].unsubmitted.capacity() >= waiting,
+                        "room kept"
+                    );
+                    submitted += waiting;
+                }
+                11..=13 => match (old.start(), new.start()) {
+                    (Some(a), Some(b)) => {
+                        assert_eq!((a.lane, a.seq, a.staging), (b.lane, b.seq, b.staging));
+                        running.push((a, b));
+                        started += 1;
+                    }
+                    (None, None) => {}
+                    _ => panic!("started by one of the two, step {step}"),
+                },
+                _ if !running.is_empty() => {
+                    let (a, b) = running.swap_remove((r >> 4) as usize % running.len());
+                    let result = if r & 0x100 != 0 {
+                        Err(INVALID_DATA)
+                    } else {
+                        Ok(())
+                    };
+                    old.finish(&a, result);
+                    new.finish(&b, result);
+                }
+                _ => {}
+            }
+            assert_eq!(held(&new), held(&old), "step {step}");
+        }
+        for (a, b) in running.drain(..) {
+            old.finish(&a, Ok(()));
+            new.finish(&b, Ok(()));
+        }
+        assert_eq!(held(&new), held(&old));
+        assert!(
+            submitted > 1000 && started > 500,
+            "{submitted} commands submitted, {started} reads started"
+        );
+        drop((old, new));
+        release(array);
     }
 
     #[test]

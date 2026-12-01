@@ -706,15 +706,28 @@ impl Shown {
 
     /// Where the title sees the page at `slice`: addresses and bytes.
     fn at(&self, slice: &Slice) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        self.at_into(slice, &mut out);
+        out
+    }
+
+    /// [`Shown::at`], added to `out`: the same places in the same order,
+    /// with no list of their own, for every page of every DirectStorage
+    /// request ([`shown_at_into`]; per-frame review 2026-12-01).
+    fn at_into(&self, slice: &Slice, out: &mut Vec<(usize, usize)>) {
         let section = Arc::as_ptr(&slice.section) as usize;
-        let mut out: Vec<(usize, usize)> =
-            self.pages.get(&(section, slice.index)).into_iter().flatten().map(|&at| (at, PAGE)).collect();
+        out.extend(
+            self.pages
+                .get(&(section, slice.index))
+                .into_iter()
+                .flatten()
+                .map(|&at| (at, PAGE)),
+        );
         for &(base, len, of, index) in &self.long {
             if of == section && (index..index + len / PAGE).contains(&slice.index) {
                 out.push((base + (slice.index - index) * PAGE, PAGE));
             }
         }
-        out
     }
 }
 
@@ -942,14 +955,28 @@ impl Drop for View {
 /// slice and its length in pages. One look at the page table. `None`
 /// if a page is unknown or `pages` ends early.
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
-    let end = offset.checked_add(len)?;
-    let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
+    let mut runs = Vec::new();
+    runs_into(pages, offset, len, &mut runs).then_some(runs)
+}
+
+/// [`runs`] into `runs`, which comes empty, for a list kept from one
+/// request to the next ([`page_window`]; per-frame review 2026-12-01):
+/// false where that is `None`, and `runs` empty again. The slices it holds
+/// are let go where those of [`runs`] were: under the page table's lock
+/// for an unknown page, by the caller otherwise.
+fn runs_into(pages: &[usize], offset: usize, len: usize, runs: &mut Vec<(Slice, usize)>) -> bool {
+    let Some(end) = offset.checked_add(len) else {
+        return false;
+    };
+    let Some(pages) = pages.get(offset / PAGE..end.div_ceil(PAGE)) else {
+        return false;
+    };
     let table = page_table();
-    let mut runs: Vec<(Slice, usize)> = Vec::new();
     for page in pages {
         let Some(slice) = table.pages.get(page) else {
             tracing::warn!(page, offset, len, "a physical page the title does not own (any more)");
-            return None;
+            runs.clear();
+            return false;
         };
         match runs.last_mut() {
             Some((first, n))
@@ -961,7 +988,7 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
             _ => runs.push((slice.clone(), 1)),
         }
     }
-    Some(runs)
+    true
 }
 
 /// Whether the title owns every page under bytes `[offset, offset + len)`.
@@ -1048,8 +1075,28 @@ impl PageWindow {
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
-    let runs = runs(pages, offset, len)?;
-    let [(slice, n)] = runs.as_slice() else {
+    thread_local! {
+        /// [`runs`]' list for [`page_window`], kept for the thread's next
+        /// request (per-frame review 2026-12-01): emptied before it is put
+        /// back, so that it holds no section.
+        static RUNS: std::cell::Cell<Vec<(Slice, usize)>> =
+            const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut runs = RUNS.take();
+    let window = if runs_into(pages, offset, len, &mut runs) {
+        window_on(&runs, offset, len)
+    } else {
+        None
+    };
+    // Where the list of runs was dropped.
+    runs.clear();
+    RUNS.set(runs);
+    window
+}
+
+/// [`page_window`] on its pages' `runs`, if they are one.
+fn window_on(runs: &[(Slice, usize)], offset: usize, len: usize) -> Option<PageWindow> {
+    let [(slice, n)] = runs else {
         return None;
     };
     let view = match slice.section.window(slice.index, *n) {
@@ -1070,19 +1117,41 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
 /// addresses sees it. Empty if no view shows them. Byte for byte, not by
 /// whole pages: the title packs several small textures into one page and
 /// fills each with a request of its own.
-pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
+#[cfg(test)]
+fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    shown_at_into(pages, offset, len, &mut runs);
+    runs
+}
+
+/// [`shown_at`] into `runs` (emptied first), for a list kept from one
+/// request to the next ([`pages_written`]): the same runs in the same
+/// order. Its slices and pieces are in lists kept the same way, not in
+/// lists of their own made for each request, and the pieces are joined
+/// into runs where they are (per-frame review 2026-12-01). The slices are
+/// let go where the list of them was dropped, after both locks.
+fn shown_at_into(pages: &[usize], offset: usize, len: usize, runs: &mut Vec<(usize, usize)>) {
+    thread_local! {
+        /// The slices of [`shown_at_into`], kept for the thread's next
+        /// request: emptied before they are put back, so that they hold no
+        /// section.
+        static SLICES: std::cell::Cell<Vec<Option<Slice>>> =
+            const { std::cell::Cell::new(Vec::new()) };
+    }
+    runs.clear();
     let Some(end) = offset.checked_add(len) else {
-        return Vec::new();
+        return;
     };
     let first = offset / PAGE;
     let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
-        return Vec::new();
+        return;
     };
-    let slices: Vec<Option<Slice>> = {
+    let mut slices = SLICES.take();
+    {
         let table = page_table();
-        touched.iter().map(|page| table.pages.get(page).cloned()).collect()
-    };
-    let mut pieces: Vec<(usize, usize)> = Vec::new();
+        slices.extend(touched.iter().map(|page| table.pages.get(page).cloned()));
+    }
+    // The pieces, in `runs`.
     {
         let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
         for (i, slice) in slices.iter().enumerate() {
@@ -1090,18 +1159,25 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
             // The bytes of this page that the write covers.
             let lo = if i == 0 { offset % PAGE } else { 0 };
             let hi = (end - (first + i) * PAGE).min(PAGE);
-            pieces.extend(shown.at(slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
+            let from = runs.len();
+            shown.at_into(slice, runs);
+            for piece in &mut runs[from..] {
+                *piece = (piece.0 + lo, hi - lo);
+            }
         }
     }
-    pieces.sort_unstable();
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (at, bytes) in pieces {
-        match runs.last_mut() {
-            Some((start, n)) if *start + *n == at => *n += bytes,
-            _ => runs.push((at, bytes)),
+    runs.sort_unstable();
+    // In order, each piece joined to the last run if it follows on, else a
+    // run of its own (`dedup_by` hands it the last kept).
+    runs.dedup_by(|&mut (at, bytes), (start, run)| {
+        let follows = *start + *run == at;
+        if follows {
+            *run += bytes;
         }
-    }
-    runs
+        follows
+    });
+    slices.clear();
+    SLICES.set(slices);
 }
 
 /// DirectStorage has put bytes `[offset, offset + len)` of `pages` into
@@ -1112,16 +1188,25 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
 /// `VICTORY_STREAM_NOTICE=0`: not told; what is then done is
 /// `VICTORY_PAGE_WRITES`' to say (`victory_gpu::title_memory_written`).
 pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
+    thread_local! {
+        /// The runs of [`pages_written`], kept for the thread's next request
+        /// (per-frame review 2026-12-01).
+        static RUNS: std::cell::Cell<Vec<(usize, usize)>> =
+            const { std::cell::Cell::new(Vec::new()) };
+    }
     if len == 0 {
         return;
     }
-    for (at, bytes) in shown_at(pages, offset, len) {
+    let mut runs = RUNS.take();
+    shown_at_into(pages, offset, len, &mut runs);
+    for &(at, bytes) in &runs {
         if stream_notice() {
             victory_gpu::kernel_will_write(at, bytes);
         } else {
             victory_gpu::title_memory_written(at, bytes, true);
         }
     }
+    RUNS.set(runs);
 }
 
 /// What the title's mapping calls cost since the last asking, for the
@@ -4123,5 +4208,260 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    impl Shown {
+        /// [`Shown::at`] as it was before the per-frame review of
+        /// 2026-12-01 (a list of its own): the reference.
+        fn old_at(&self, slice: &Slice) -> Vec<(usize, usize)> {
+            let section = Arc::as_ptr(&slice.section) as usize;
+            let mut out: Vec<(usize, usize)> =
+                self.pages.get(&(section, slice.index)).into_iter().flatten().map(|&at| (at, PAGE)).collect();
+            for &(base, len, of, index) in &self.long {
+                if of == section && (index..index + len / PAGE).contains(&slice.index) {
+                    out.push((base + (slice.index - index) * PAGE, PAGE));
+                }
+            }
+            out
+        }
+    }
+
+    /// [`runs`] as it was before the per-frame review of 2026-12-01: the
+    /// reference.
+    fn old_runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
+        let end = offset.checked_add(len)?;
+        let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
+        let table = page_table();
+        let mut runs: Vec<(Slice, usize)> = Vec::new();
+        for page in pages {
+            let Some(slice) = table.pages.get(page) else {
+                tracing::warn!(page, offset, len, "a physical page the title does not own (any more)");
+                return None;
+            };
+            match runs.last_mut() {
+                Some((first, n))
+                    if Arc::ptr_eq(&first.section, &slice.section)
+                        && slice.index == first.index + *n =>
+                {
+                    *n += 1;
+                }
+                _ => runs.push((slice.clone(), 1)),
+            }
+        }
+        Some(runs)
+    }
+
+    /// [`page_window`] as it was before the per-frame review of 2026-12-01
+    /// (on [`old_runs`]): the reference.
+    fn old_page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
+        let runs = old_runs(pages, offset, len)?;
+        let [(slice, n)] = runs.as_slice() else {
+            return None;
+        };
+        let view = match slice.section.window(slice.index, *n) {
+            Some(at) => Window::Kept(at, slice.section.clone()),
+            None => Window::Own(View::map(slice, *n)?),
+        };
+        Some(PageWindow {
+            view,
+            within: offset % PAGE,
+            len,
+        })
+    }
+
+    /// [`shown_at`] as it was before the per-frame review of 2026-12-01 (on
+    /// [`Shown::old_at`]): the reference.
+    fn old_shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
+        let Some(end) = offset.checked_add(len) else {
+            return Vec::new();
+        };
+        let first = offset / PAGE;
+        let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
+            return Vec::new();
+        };
+        let slices: Vec<Option<Slice>> = {
+            let table = page_table();
+            touched.iter().map(|page| table.pages.get(page).cloned()).collect()
+        };
+        let mut pieces: Vec<(usize, usize)> = Vec::new();
+        {
+            let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+            for (i, slice) in slices.iter().enumerate() {
+                let Some(slice) = slice else { continue };
+                // The bytes of this page that the write covers.
+                let lo = if i == 0 { offset % PAGE } else { 0 };
+                let hi = (end - (first + i) * PAGE).min(PAGE);
+                pieces.extend(shown.old_at(slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
+            }
+        }
+        pieces.sort_unstable();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (at, bytes) in pieces {
+            match runs.last_mut() {
+                Some((start, n)) if *start + *n == at => *n += bytes,
+                _ => runs.push((at, bytes)),
+            }
+        }
+        runs
+    }
+
+    /// Seeded pseudo-random numbers (xorshift): one below `n`.
+    fn below(seed: &mut u64, n: usize) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed % n as u64) as usize
+    }
+
+    /// The slice of a known page.
+    fn slice_of(page: usize) -> Slice {
+        page_table().pages.get(&page).cloned().expect("known page")
+    }
+
+    /// The first page and length of a view at random of `pages`: a long one
+    /// (more than [`SHORT`] pages) now and then if there is room.
+    fn view_of(seed: &mut u64, pages: &[usize]) -> (usize, usize) {
+        if pages.len() > SHORT + 1 && below(seed, 3) == 0 {
+            let first = below(seed, pages.len() - SHORT);
+            return (first, SHORT + 1 + below(seed, pages.len() - SHORT - first));
+        }
+        let first = below(seed, pages.len());
+        (first, 1 + below(seed, (pages.len() - first).min(8)))
+    }
+
+    /// Where a page is shown is found as before the per-frame review of
+    /// 2026-12-01 ([`Shown::old_at`]), also into a list of the caller's
+    /// ([`Shown::at_into`]): seeded pseudo-random views, short and long and
+    /// several of a page, noted and forgotten in a book of their own.
+    #[test]
+    fn pages_are_shown_where_they_were_noted() {
+        let numbers = [allocate(5), allocate(SHORT + 6), allocate(3)];
+        let mut shown = Shown::default();
+        let mut views: Vec<(usize, usize, Slice)> = Vec::new();
+        let mut seed = 0x6a09_e667_f3bc_c908_u64;
+        for step in 0..3000 {
+            if views.is_empty() || below(&mut seed, 3) != 0 {
+                let pages = &numbers[below(&mut seed, numbers.len())];
+                let (first, n) = view_of(&mut seed, pages);
+                // (Bases repeat at times: the book takes what it is given.)
+                let base = ((0x10 + below(&mut seed, 64)) << 32) + below(&mut seed, 4) * PAGE;
+                let slice = slice_of(pages[first]);
+                shown.note(base, n * PAGE, &slice);
+                views.push((base, n * PAGE, slice));
+            } else {
+                let (base, len, slice) = views.swap_remove(below(&mut seed, views.len()));
+                shown.forget(base, len, &slice);
+            }
+            for _ in 0..4 {
+                let pages = &numbers[below(&mut seed, numbers.len())];
+                let slice = slice_of(pages[below(&mut seed, pages.len())]);
+                let old = shown.old_at(&slice);
+                assert_eq!(shown.at(&slice), old, "step {step}");
+                let mut into = vec![(1, 2)];
+                shown.at_into(&slice, &mut into);
+                assert_eq!((into[0], &into[1..]), ((1, 2), &old[..]), "step {step}");
+            }
+        }
+        assert!(
+            shown.pages.len() > 10 && !shown.long.is_empty(),
+            "few views"
+        );
+        for pages in &numbers {
+            assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        }
+    }
+
+    /// What a DirectStorage request to pages finds is as before the
+    /// per-frame review of 2026-12-01, with lists kept from one request to
+    /// the next: the runs of its pages ([`old_runs`]), its window in place
+    /// ([`old_page_window`]) and where the title sees its bytes
+    /// ([`old_shown_at`]). Seeded pseudo-random requests (pages in order and
+    /// not, of several allocations, unknown ones, lists that end early,
+    /// offsets near the end of the address space, empty ones) over views
+    /// noted at random in the process's book, at addresses no title has (the
+    /// top half), forgotten after.
+    #[test]
+    fn page_requests_find_the_same_pages_as_before() {
+        let numbers = [allocate(5), allocate(SHORT + 6), allocate(3), allocate(1)];
+        let pool = numbers.concat();
+        // Each page's number at its start, to tell windows apart.
+        for &page in &pool {
+            assert!(write_physical(&[page], 0, &page.to_le_bytes()));
+        }
+        let mut seed = 0xbb67_ae85_84ca_a73b_u64;
+        // One or two views in each of 48 slots 4 GiB apart, the second right
+        // after the first.
+        let mut views = Vec::new();
+        for slot in 0..48 {
+            let mut base = 0xffff_8000_0000_0000 + (slot << 32);
+            for _ in 0..1 + below(&mut seed, 2) {
+                let pages = &numbers[below(&mut seed, numbers.len())];
+                let (first, n) = view_of(&mut seed, pages);
+                let slice = slice_of(pages[first]);
+                shown_mut().note(base, n * PAGE, &slice);
+                views.push((base, n * PAGE, slice));
+                base += n * PAGE;
+            }
+        }
+        let runs_seen = |runs: Option<Vec<(Slice, usize)>>| {
+            runs.map(|runs| {
+                runs.iter()
+                    .map(|(s, n)| (Arc::as_ptr(&s.section) as usize, s.index, *n))
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Requests with no runs, with a window, with bytes shown somewhere.
+        let mut seen = [0; 3];
+        for case in 0..3000 {
+            let count = 1 + below(&mut seed, 5);
+            let mut pages = Vec::new();
+            if below(&mut seed, 2) == 0 {
+                let of = &numbers[below(&mut seed, numbers.len())];
+                pages.extend(of.iter().skip(below(&mut seed, of.len())).take(count));
+            }
+            while pages.len() < count {
+                pages.push(pool[below(&mut seed, pool.len())]);
+            }
+            if below(&mut seed, 8) == 0 {
+                pages[below(&mut seed, count)] = [0, 0x10][below(&mut seed, 2)];
+            }
+            let offset = match below(&mut seed, 16) {
+                0 => usize::MAX - below(&mut seed, 2 * PAGE),
+                _ => below(&mut seed, PAGE),
+            };
+            let len = below(&mut seed, count * PAGE + PAGE / 2);
+            let at = format!("case {case}: {pages:x?} from {offset:#x}, {len:#x} bytes");
+            let old = old_runs(&pages, offset, len);
+            seen[0] += usize::from(old.is_none());
+            assert_eq!(runs_seen(runs(&pages, offset, len)), runs_seen(old), "{at}");
+            match (
+                page_window(&pages, offset, len),
+                old_page_window(&pages, offset, len),
+            ) {
+                (None, None) => {}
+                (Some(mut new), Some(mut old)) => {
+                    assert!(new.bytes() == old.bytes(), "{at}");
+                    seen[1] += 1;
+                }
+                (new, old) => panic!(
+                    "{at}: a window {} now, {} before",
+                    new.is_some(),
+                    old.is_some()
+                ),
+            }
+            let old = old_shown_at(&pages, offset, len);
+            seen[2] += usize::from(!old.is_empty());
+            assert_eq!(shown_at(&pages, offset, len), old, "{at}");
+            let mut into = vec![(1, 2), (3, 4)];
+            shown_at_into(&pages, offset, len, &mut into);
+            assert_eq!(into, old, "{at}");
+        }
+        for (base, len, slice) in views {
+            shown_mut().forget(base, len, &slice);
+        }
+        assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
+        for pages in &numbers {
+            assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        }
     }
 }
