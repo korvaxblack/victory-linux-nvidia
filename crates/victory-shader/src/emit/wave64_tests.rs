@@ -1054,6 +1054,57 @@ fn lds_accesses_after_the_last_plain_write_need_no_meeting() {
     assert!(unordered[0].1 > 0x10, "the read after the barrier");
 }
 
+/// A console wave64 program with console lanes (`v_mbcnt`) in a group of one dimension of 128
+/// threads, on 32-lane host waves: each host wave takes its console threads from the flat id
+/// (mandy 903e3731e), and every console thread 0..127 writes its own slot on the card.
+#[test]
+fn a_group_of_one_dimension_gives_each_console_thread_its_own_slot() {
+    let words = [
+        0xD765_0003, // v_mbcnt_lo_u32_b32 v3, exec_lo, 0
+        0x0001_007E,
+        0x4A0A_0081, // v_add_nc_u32 v5, 1, v0
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 5 << 8 | 4, // buffer_store_dword v5, v4, s[8:11], 0 offen
+    ];
+    let native = native_of(&words, true, 128);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else {
+        eprintln!("the hardware device takes no waves of 32; not run");
+        return;
+    };
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(128)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch");
+    let want: Vec<u32> = (1..=128).collect();
+    assert_eq!(
+        out[0], want,
+        "every console thread 0..127 writes its own slot"
+    );
+}
+
 /// A console wave32 program with console lanes (`v_mbcnt`) in a 32 x 2 group: thread (x, y)
 /// stores 1 at dword 32y + x. Every dword must be written once: the host's relabelled thread
 /// ids are a bijection of the group. A 32-lane host need not give a host wave a 32-aligned run

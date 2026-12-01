@@ -2165,6 +2165,31 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
     result
 }
 
+/// `halves` of a program whose console threads are taken from the flat id, with no LDS counter
+/// for [`Lower::wave_base`] ([`flat_wave_base_on`]).
+const NO_COUNTER: u32 = u32::MAX;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`flat_wave_base_on`], for its thread only.
+    pub(super) static TEST_FLAT_WAVE_BASE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a console wave64 program on 32-lane host waves in a group of one dimension takes
+/// each host wave's console threads from the flat id instead of an LDS counter (an entry group
+/// barrier and an LDS atomic, [`Lower::wave_base`]): such a group gives each host wave a run of
+/// consecutive ids. Also the paired form's groups, and no ticket for console lanes in groups
+/// of one dimension. Ported from mandy 903e3731e. `VICTORY_WAVE_BASE_FLAT=0`: the counter, as
+/// before.
+fn flat_wave_base_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FLAT_WAVE_BASE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_BASE_FLAT").is_none_or(|v| v != "0"))
+}
+
 /// Whether programs with console lanes in groups of several host waves take their console
 /// threads from a group counter (`ticket`). `VICTORY_THREAD_TICKET=0`: as before.
 fn ticket_on() -> bool {
@@ -2513,7 +2538,11 @@ impl<'a> Lower<'a> {
             s.threads = Some([32 * waves, 1, 1]);
             s.lds_dwords = cs.lds_bytes() / 4;
             s.title_lds_dwords = s.lds_dwords;
-            if waves > 1 {
+            if waves > 1 && flat_wave_base_on() {
+                // A paired host group is always of one dimension (`[32 * waves, 1, 1]`): host
+                // wave `k` holds flat ids `32k..32k+31`, console threads from `64k`.
+                halves = Some(NO_COUNTER);
+            } else if waves > 1 {
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
@@ -2624,17 +2653,31 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            // A group of one dimension gives each host wave a run of consecutive flat ids, so
+            // its console threads come from the flat id, without the counter's LDS dword, entry
+            // barrier and atomic (mandy 903e3731e); 2-D and 3-D groups, whose host waves may be
+            // tiles, keep the counter (#1243), and so do groups whose console waves meet on
+            // their own (`pairs`: `wave_base` zeroes their counters).
+            let one_d = flat_wave_base_on() && cs.threads[1] == 1 && cs.threads[2] == 1;
+            let meetings = PAIR_MEETINGS.get()
+                && group > 64
+                && group % 64 == 0
+                && (split_lds || exchange.is_some());
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
-                if PAIR_MEETINGS.get() && group > 64 && group % 64 == 0 && (split_lds || exchange.is_some()) {
+                if one_d && !meetings {
+                    halves = Some(NO_COUNTER);
+                } else {
+                    halves = Some(s.lds_dwords);
+                    s.lds_dwords += 1;
+                }
+                if meetings {
                     // a counter per console wave, then two exchange buffers of four dwords each
                     pairs = Some(s.lds_dwords);
                     pair_waves = group / 64;
                     s.lds_dwords += 9 * pair_waves;
                 }
-            } else if console_lanes && group > wave && ticket_on() {
+            } else if console_lanes && group > wave && ticket_on() && !one_d {
                 // the flat id rounded down is not a host wave's base on every host (#1243)
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
@@ -5901,6 +5944,9 @@ impl<'a> Lower<'a> {
     /// mandy).
     fn wave_base(&mut self) -> Option<V> {
         let slot = self.halves.or(self.ticket)?;
+        if slot == NO_COUNTER {
+            return None;
+        }
         if let Some(v) = self.wave_base {
             return Some(v);
         }
@@ -5978,10 +6024,35 @@ impl<'a> Lower<'a> {
             let half = self.s.m.i32(if self.upper { 32 } else { 0 });
             let t = self.s.m.bin(e, Bin::Add, lane, half);
             self.s.flags |= flags::WAVE_OPS;
-            return match self.wave_base() {
-                Some(base) => self.s.m.bin(e, Bin::Add, base, t),
-                None => t,
-            };
+            if let Some(base) = self.wave_base() {
+                return self.s.m.bin(e, Bin::Add, base, t);
+            }
+            if self.halves == Some(NO_COUNTER) {
+                // (host wave k of a group of one dimension: flat ids from 32k, console threads
+                // from 64k)
+                let flat = self.s.op(
+                    e,
+                    "flattenedThreadIdInGroup.i32",
+                    Attr::ReadNone,
+                    i32t,
+                    96,
+                    &[],
+                );
+                let first = self.s.op(
+                    e,
+                    "waveReadLaneFirst.i32",
+                    Attr::NoUnwind,
+                    i32t,
+                    118,
+                    &[flat],
+                );
+                let mask = self.s.m.i32(!31u32);
+                let host_base = self.s.m.bin(e, Bin::And, first, mask);
+                let one = self.s.m.i32(1);
+                let base = self.s.m.bin(e, Bin::Shl, host_base, one);
+                return self.s.m.bin(e, Bin::Add, base, t);
+            }
+            return t;
         }
         if let Some(base) = self.wave_base() {
             let rank = self.wave_rank.expect("made with the base");

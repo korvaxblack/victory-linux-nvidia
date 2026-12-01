@@ -5,7 +5,10 @@
 use super::Lowered;
 use super::tests::{INSPECT_OFFSETS, S_ENDPGM, lower_valu, lower_with, root};
 use crate::emit::bitcode::Module;
-use crate::native::{ResourceType, RootType, UsedResource};
+use crate::native::{
+    ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+};
+use crate::{io, ir, resource, structure};
 
 /// An image store of v[3:6] to texel (0, 0) of the image in the table at s0, after
 /// `data` puts its four channels in v3..v6.
@@ -151,4 +154,88 @@ fn float_compares_tell_a_nan_by_its_bits() {
         );
     }
     super::TEST_NAN_EXACT.set(None);
+}
+
+/// A console wave64 compute program of `threads` (thread ids x and y in v0 and v1) with the
+/// root constants in s0..s3 and a raw UAV's descriptor in s[8:11]: each thread takes its lane
+/// count (`v_mbcnt`, console lanes) and stores its x + 1 at dword x. Lowered for a host of
+/// 32-lane waves.
+fn lanes_program(threads: [u32; 3]) -> Lowered {
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xFA00_0000,
+        0xD765_0003, // v_mbcnt_lo_u32_b32 v3, exec_lo, 0
+        0x0001_007E,
+        0x4A0A_0081, // v_add_nc_u32 v5, 1, v0
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0xE070_1000, // buffer_store_dword v5, v4, s[8:11], 0 offen
+        0x8002_0504,
+        S_ENDPGM,
+    ];
+    let constants = RootParam {
+        sgprs: 4,
+        ..root(RootType::Constants, 0, 0)
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![constants, root(RootType::Table, 4, 1)],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            // 5 user SGPRs; thread ids x and y
+            rsrc2: 5 << 1 | 1 << 11,
+            threads,
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, true, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let was = super::TEST_HOST_WAVE.replace(Some(32));
+    let lowered = super::lower(&super::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    });
+    super::TEST_HOST_WAVE.set(was);
+    lowered.unwrap()
+}
+
+/// A console wave64 program in a group of one dimension on 32-lane host waves takes each
+/// host wave's console threads from the flat id: no counter, so no entry group barrier for it
+/// (mandy 903e3731e; the barriers left are the `v_mbcnt` exchange's). A 2-D group, whose host
+/// waves may be tiles, keeps the counter; `VICTORY_WAVE_BASE_FLAT=0` keeps it everywhere.
+#[test]
+fn a_group_of_one_dimension_takes_its_console_threads_from_the_flat_id() {
+    let flat = lanes_program([128, 1, 1]);
+    let tiles = lanes_program([64, 2, 1]);
+    assert_eq!(flat.wave_size, Some(32));
+    super::TEST_FLAT_WAVE_BASE.set(Some(false));
+    let counted = lanes_program([128, 1, 1]);
+    let tiles_counted = lanes_program([64, 2, 1]);
+    super::TEST_FLAT_WAVE_BASE.set(None);
+    // (the two of the `v_mbcnt` exchange, and the counter's)
+    assert_eq!(flat.group_barriers, 2);
+    assert_eq!(counted.group_barriers, 3);
+    assert_ne!(flat.dxil, counted.dxil);
+    assert_eq!(tiles.group_barriers, 3);
+    assert_eq!(tiles.dxil, tiles_counted.dxil);
 }
