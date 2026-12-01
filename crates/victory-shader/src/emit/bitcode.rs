@@ -370,6 +370,15 @@ impl Module {
         }
     }
 
+    /// The predicates of the module's compares ([`pred`]), in order.
+    #[cfg(test)]
+    pub(super) fn cmp_preds(&self) -> impl Iterator<Item = u8> + '_ {
+        self.insts.iter().filter_map(|inst| match inst.op {
+            Op::Cmp(p, ..) => Some(p),
+            _ => None,
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn call_args<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [V]> {
         self.insts.iter().filter_map(move |inst| match &inst.op {

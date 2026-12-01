@@ -457,12 +457,16 @@ fn lds_written_and_read_across_the_halves_inside_an_execz_branch() {
 }
 
 /// Without a branch, a group of one console wave and a group of two (whose host waves take
-/// their console waves from a counter: one more group barrier, at the start).
+/// their console waves from the flat id; with `VICTORY_WAVE_BASE_FLAT=0` from a counter: one
+/// more group barrier, at the start).
 #[test]
 fn lds_written_and_read_across_the_halves() {
     takes(&lds_between_halves(64), 2);
-    takes(&lds_between_halves(128), 3);
+    takes(&lds_between_halves(128), 2);
     takes(&lds_pairs(), 2);
+    lower::TEST_FLAT_WAVE_BASE.set(Some(false));
+    takes(&lds_between_halves(128), 3);
+    lower::TEST_FLAT_WAVE_BASE.set(None);
 }
 
 /// `ds_min_u32`, `ds_max_u32` and `ds_add_u32` of the lanes a branch leaves on: before the
@@ -475,12 +479,16 @@ fn masked_lds_minimum_maximum_and_add() {
 
 /// `s_bcnt1_i32_b64` of EXEC, `v_readfirstlane_b32` and `v_mbcnt` after a loop the lanes leave
 /// apart: no LDS, no barrier. A group of two console waves without LDS or barriers takes it
-/// too, with the one group barrier of the counter that hands the host waves their console
-/// waves, at the start.
+/// too, its host waves' console waves from the flat id (mandy 903e3731e); with
+/// `VICTORY_WAVE_BASE_FLAT=0` with the one group barrier of the counter that hands them out, at
+/// the start.
 #[test]
 fn counts_first_lanes_and_ranks_after_a_loop_lanes_leave_apart() {
     takes(&after_loop_program(64), 0);
+    takes(&after_loop_program(128), 0);
+    lower::TEST_FLAT_WAVE_BASE.set(Some(false));
     takes(&after_loop_program(128), 1);
+    lower::TEST_FLAT_WAVE_BASE.set(None);
 }
 
 /// `v_readlane_b32` and `v_writelane_b32` of lane 37 and of lane 101 (lane 37 of a wave of 64)

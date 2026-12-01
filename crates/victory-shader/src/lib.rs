@@ -15,6 +15,8 @@ pub mod io;
 pub mod ir;
 pub mod native;
 pub mod resource;
+#[cfg(test)]
+mod source_hash_tests;
 pub mod spill;
 pub mod structure;
 

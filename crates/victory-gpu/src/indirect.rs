@@ -284,7 +284,8 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
     vendor(device) == Some(0x1002)
 }
 
-/// The vendor of `device`'s card (PCI id), if the system tells.
+/// The PCI vendor of `device`'s adapter, as DXGI reports it (under Proton, NVIDIA's only where
+/// DXVK does not hide the card: `dxgi.hideNvidiaGpu = False`, which play.sh sets).
 pub(crate) fn vendor(device: &ID3D12Device) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.

@@ -47,7 +47,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 37] = [
+const KEYED: [&str; 49] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -69,13 +69,23 @@ const KEYED: [&str; 37] = [
     "VICTORY_BVH_FENCES",
     "VICTORY_BVH_BOUNDS",
     "VICTORY_BVH_MISS",
+    "VICTORY_SHADOW_RAYS_LIT",
     "VICTORY_NAN_SCRUB",
     "VICTORY_NAN_SCRUB_BITS",
     "VICTORY_NAN_SCRUB_INF",
+    "VICTORY_NAN_EXACT",
     "VICTORY_MEMORY_NEAR",
     "VICTORY_MESH_LINK",
     "VICTORY_QUAD_DIVERGENT",
     "VICTORY_THREAD_TICKET",
+    "VICTORY_WAVE_BASE_FLAT",
+    "VICTORY_WAVE_SECTIONS_PAST",
+    "VICTORY_CVT_SATURATE",
+    "VICTORY_LSHL_ADD_SCC",
+    "VICTORY_UAV_FENCE_GLOBAL",
+    "VICTORY_HOST_FLOAT",
+    "VICTORY_MINMAX_NONZERO",
+    "VICTORY_MED3_CLAMP",
     "VICTORY_LDS_LOOP_ATOMICS",
     "VICTORY_LDS_BOUNDS",
     "VICTORY_LDS_BOUNDS_EXEMPT",
@@ -85,6 +95,8 @@ const KEYED: [&str; 37] = [
     "VICTORY_HDR_CLAMP",
     "VICTORY_SAMPLED_MARKS",
     "VICTORY_DEFRAG",
+    "VICTORY_LOOP_SKIP_LANES",
+    "VICTORY_PACKED_STORE",
     // (where views a program from pieces takes from the resource heap are
     // placed: `victory_shader::pieces::heap_views_on`)
     "VICTORY_HEAP_VIEW",

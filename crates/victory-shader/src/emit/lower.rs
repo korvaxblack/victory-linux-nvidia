@@ -29,6 +29,25 @@ mod round16;
 /// a child module so it shares the emitter's state.
 mod paired;
 pub(super) use paired::{accesses_lds, supports_paired_lds};
+#[cfg(test)]
+mod dxil_tests;
+/// Float compares and NaN tests by the bits ([`nan_exact`]), a child module so it shares the
+/// emitter's state.
+mod nan_exact;
+#[cfg(test)]
+pub(super) use nan_exact::TEST_NAN_EXACT;
+use nan_exact::nan_exact;
+/// Saturating float-to-integer conversions and the carry of the shift-adds, a child module so
+/// it shares the emitter's state.
+mod int_edges;
+#[cfg(test)]
+pub(super) use int_edges::{TEST_CVT_SATURATE, TEST_LSHL_ADD_SCC};
+use int_edges::{cvt_saturate, lshl_add_scc};
+/// Exact rewrites of float maximums, minimums and medians with constants, a child module so it
+/// shares the emitter's state.
+mod float_rewrites;
+#[cfg(test)]
+pub(super) use float_rewrites::TEST_FLOAT_REWRITES;
 
 type Why = &'static str;
 
@@ -2089,6 +2108,24 @@ pub fn sampled_marks_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLED_MARKS").is_some_and(|v| v == "1"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`packed_store_on`] for a test's thread alone.
+    pub(crate) static PACKED_STORE_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether an image store of one word assembled from bit fields to all four
+/// channels goes out as an integer store ([`Lower::packed_word`]; upstream
+/// 033c372c). `VICTORY_PACKED_STORE=0`: as a float store, as before.
+fn packed_store_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PACKED_STORE_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PACKED_STORE").is_none_or(|v| v != "0"))
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
@@ -2104,6 +2141,14 @@ pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host's shaders run on NVIDIA hardware
+/// ([`super::host_float`]: its forms were checked on such a card only).
+pub fn set_host_nvidia(on: bool) {
+    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
@@ -2116,7 +2161,13 @@ pub(super) fn host_rdna() -> u32 {
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else if HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::host_float()
+    } else {
+        0
+    }
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -2137,6 +2188,31 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
     let result = translate();
     FIRST_HALF_PAIRS.set(before);
     result
+}
+
+/// `halves` of a program whose console threads are taken from the flat id, with no LDS counter
+/// for [`Lower::wave_base`] ([`flat_wave_base_on`]).
+const NO_COUNTER: u32 = u32::MAX;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`flat_wave_base_on`], for its thread only.
+    pub(super) static TEST_FLAT_WAVE_BASE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a console wave64 program on 32-lane host waves in a group of one dimension takes
+/// each host wave's console threads from the flat id instead of an LDS counter (an entry group
+/// barrier and an LDS atomic, [`Lower::wave_base`]): such a group gives each host wave a run of
+/// consecutive ids. Also the paired form's groups, and no ticket for console lanes in groups
+/// of one dimension. Ported from mandy 903e3731e. `VICTORY_WAVE_BASE_FLAT=0`: the counter, as
+/// before.
+fn flat_wave_base_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FLAT_WAVE_BASE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_BASE_FLAT").is_none_or(|v| v != "0"))
 }
 
 /// Whether programs with console lanes in groups of several host waves take their console
@@ -2419,6 +2495,42 @@ fn has_memory_or_export_side_effect(inst: &Inst) -> bool {
             && !(name.starts_with("ds_read") || name.starts_with("ds_swizzle") || name.contains("permute"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`uav_fence_global_on`], for its thread only.
+    pub(super) static TEST_UAV_FENCE_GLOBAL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether global and flat stores and atomics count as UAV writes for the UAV fence of group
+/// barriers ([`writes_uav`]; VIctory-RDNA 7bc31e7). `VICTORY_UAV_FENCE_GLOBAL=0`: only image
+/// and buffer ones, as before.
+fn uav_fence_global_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_UAV_FENCE_GLOBAL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UAV_FENCE_GLOBAL").is_none_or(|v| v != "0"))
+}
+
+/// Whether `inst` writes or atomically changes a UAV, so that the program's group barriers
+/// fence UAVs too (`Lower::writes_uavs`): an image, buffer or scalar store or atomic, and
+/// with [`uav_fence_global_on`] a global or flat one. A program writing only through
+/// `global_store` got no UAV fence at its group barriers, so another wave of the group could
+/// read what it wrote before the write was visible (VIctory-RDNA 7bc31e7, its counting part).
+fn writes_uav(inst: &Inst) -> bool {
+    let n = inst.name();
+    match inst.fields {
+        Fields::Image { .. } | Fields::Buffer { .. } => n.contains("store") || n.contains("atomic"),
+        Fields::Smem { .. } if uav_fence_global_on() => n.contains("store") || n.contains("atomic"),
+        Fields::Flat { .. } if uav_fence_global_on() => {
+            n.starts_with("global_") && !n.starts_with("global_load_")
+                || n.starts_with("flat_") && (n.contains("store") || n.contains("atomic"))
+        }
+        _ => false,
+    }
+}
+
 fn whole_wave_side_effect(inst: &Inst) -> bool {
     has_memory_or_export_side_effect(inst)
         || inst.name() == "s_barrier"
@@ -2446,10 +2558,7 @@ impl<'a> Lower<'a> {
             s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
-        });
+        let writes_uavs = insts().any(writes_uav);
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -2487,7 +2596,11 @@ impl<'a> Lower<'a> {
             s.threads = Some([32 * waves, 1, 1]);
             s.lds_dwords = cs.lds_bytes() / 4;
             s.title_lds_dwords = s.lds_dwords;
-            if waves > 1 {
+            if waves > 1 && flat_wave_base_on() {
+                // A paired host group is always of one dimension (`[32 * waves, 1, 1]`): host
+                // wave `k` holds flat ids `32k..32k+31`, console threads from `64k`.
+                halves = Some(NO_COUNTER);
+            } else if waves > 1 {
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
@@ -2598,17 +2711,31 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            // A group of one dimension gives each host wave a run of consecutive flat ids, so
+            // its console threads come from the flat id, without the counter's LDS dword, entry
+            // barrier and atomic (mandy 903e3731e); 2-D and 3-D groups, whose host waves may be
+            // tiles, keep the counter (#1243), and so do groups whose console waves meet on
+            // their own (`pairs`: `wave_base` zeroes their counters).
+            let one_d = flat_wave_base_on() && cs.threads[1] == 1 && cs.threads[2] == 1;
+            let meetings = PAIR_MEETINGS.get()
+                && group > 64
+                && group % 64 == 0
+                && (split_lds || exchange.is_some());
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
-                if PAIR_MEETINGS.get() && group > 64 && group % 64 == 0 && (split_lds || exchange.is_some()) {
+                if one_d && !meetings {
+                    halves = Some(NO_COUNTER);
+                } else {
+                    halves = Some(s.lds_dwords);
+                    s.lds_dwords += 1;
+                }
+                if meetings {
                     // a counter per console wave, then two exchange buffers of four dwords each
                     pairs = Some(s.lds_dwords);
                     pair_waves = group / 64;
                     s.lds_dwords += 9 * pair_waves;
                 }
-            } else if console_lanes && group > wave && ticket_on() {
+            } else if console_lanes && group > wave && ticket_on() && !one_d {
                 // the flat id rounded down is not a host wave's base on every host (#1243)
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
@@ -5348,7 +5475,13 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.f32(0);
         if !nan_scrub_holds_infinity() {
             // |f| >= inf, unordered: true for NaN too (an infinity alone whitened the picture).
-            let bad = self.s.m.cmp(c, pred::UGE, a, inf);
+            // By the bits with [`nan_exact`]: fast math may fold the unordered compare to an
+            // ordered one that lets a NaN by.
+            let bad = if nan_exact() {
+                self.nan_or_infinite(f)
+            } else {
+                self.s.m.cmp(c, pred::UGE, a, inf)
+            };
             return self.s.m.select(c, bad, zero, f);
         }
         // An infinity is the brightest a colour can be, and made 0 it was the darkest (mandy:
@@ -5440,7 +5573,8 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if host_rdna() & super::rdna::MAX_MIN != 0 {
+        // (`VICTORY_MINMAX_NONZERO=1`: no test for two zeros beside a constant that is none)
+        if host_rdna() & super::rdna::MAX_MIN != 0 || self.never_two_zeros(a, b) {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -5621,6 +5755,10 @@ impl<'a> Lower<'a> {
                 return self.binary(36, t, high);
             }
         }
+        // (`VICTORY_MED3_CLAMP=1`: between two normal constants, a clamp)
+        if let Some(r) = self.med3_clamp(a, b, third) {
+            return r;
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -5695,20 +5833,31 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY != 0 {
-            let m = self.s.m.bin(c, Bin::Mul, a, b);
+        let bits = host_rdna();
+        if bits & super::rdna::LEGACY != 0 {
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
             // infinity or no number: never of a value with itself, nor of two
             // finite ones, and only where the finite one of two is 0.
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
-                return m;
+            if a == b {
+                // Never -0.
+                return self.s.m.bin(c, Bin::Mul, a, b);
             }
+            // With the hardware's zero kept ([`super::rdna::ZERO_SIGN`], foxhound 9b11fac5),
+            // +0 exactly where a factor is 0: asked of the factors, not of the product (a
+            // product of two numbers that are not 0 may round to -0, and stays -0).
+            let exact = bits & super::rdna::ZERO_SIGN != 0;
+            if !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
+                return self.s.m.bin(c, Bin::Mul, a, b);
+            }
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
             let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
+                _ if exact && not_zero(self, a) => b,
+                _ if exact && not_zero(self, b) => a,
+                (true, _) if !exact => a,
+                (_, true) if !exact => b,
                 _ => {
                     let (a, b) = (self.unary(6, a), self.unary(6, b));
                     self.binary(36, a, b)
@@ -5869,6 +6018,9 @@ impl<'a> Lower<'a> {
     /// mandy).
     fn wave_base(&mut self) -> Option<V> {
         let slot = self.halves.or(self.ticket)?;
+        if slot == NO_COUNTER {
+            return None;
+        }
         if let Some(v) = self.wave_base {
             return Some(v);
         }
@@ -5946,10 +6098,35 @@ impl<'a> Lower<'a> {
             let half = self.s.m.i32(if self.upper { 32 } else { 0 });
             let t = self.s.m.bin(e, Bin::Add, lane, half);
             self.s.flags |= flags::WAVE_OPS;
-            return match self.wave_base() {
-                Some(base) => self.s.m.bin(e, Bin::Add, base, t),
-                None => t,
-            };
+            if let Some(base) = self.wave_base() {
+                return self.s.m.bin(e, Bin::Add, base, t);
+            }
+            if self.halves == Some(NO_COUNTER) {
+                // (host wave k of a group of one dimension: flat ids from 32k, console threads
+                // from 64k)
+                let flat = self.s.op(
+                    e,
+                    "flattenedThreadIdInGroup.i32",
+                    Attr::ReadNone,
+                    i32t,
+                    96,
+                    &[],
+                );
+                let first = self.s.op(
+                    e,
+                    "waveReadLaneFirst.i32",
+                    Attr::NoUnwind,
+                    i32t,
+                    118,
+                    &[flat],
+                );
+                let mask = self.s.m.i32(!31u32);
+                let host_base = self.s.m.bin(e, Bin::And, first, mask);
+                let one = self.s.m.i32(1);
+                let base = self.s.m.bin(e, Bin::Shl, host_base, one);
+                return self.s.m.bin(e, Bin::Add, base, t);
+            }
+            return t;
         }
         if let Some(base) = self.wave_base() {
             let rank = self.wave_rank.expect("made with the base");
@@ -7267,6 +7444,53 @@ impl<'a> Lower<'a> {
             117,
             &[x, lane],
         )
+    }
+
+    /// The value an image store at `inst` writes to all four channels from
+    /// VGPRs `reg..reg + 4`, if it is one word assembled from bit fields
+    /// (through plain `v_mov_b32` copies): see the store's notes.
+    fn packed_word(&self, inst: &Inst, reg: u8) -> Option<Value> {
+        let writer = |v: Value| {
+            self.x
+                .p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.writes.iter().any(|w| w.1 == v))
+        };
+        // Through copies to the value first computed.
+        let source = |mut v: Value| {
+            for _ in 0..8 {
+                let Some(w) = writer(v) else { return v };
+                let Fields::Valu(f) = &w.fields else { return v };
+                match (w.name(), f.src.first()) {
+                    ("v_mov_b32", Some(&Operand::Vector { reg, .. })) => {
+                        match w.read(Reg::V(reg)) {
+                            Some(from) => v = from,
+                            None => return v,
+                        }
+                    }
+                    _ => return v,
+                }
+            }
+            v
+        };
+        let first = source(inst.read(Reg::V(reg))?);
+        for k in 1..4u8 {
+            if source(inst.read(Reg::V(reg + k))?) != first {
+                return None;
+            }
+        }
+        const ASSEMBLY: [&str; 7] = [
+            "v_or_b32",
+            "v_or3_b32",
+            "v_lshl_or_b32",
+            "v_and_or_b32",
+            "v_bfi_b32",
+            "v_perm_b32",
+            "v_alignbit_b32",
+        ];
+        ASSEMBLY.contains(&writer(first)?.name()).then_some(first)
     }
 
     /// The float value of a register value.
@@ -8610,9 +8834,11 @@ impl<'a> Lower<'a> {
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
+                let n = u32::from(name.as_bytes()[6] - b'0');
+                let k = self.s.m.i32(n);
                 let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                let r = self.s.m.bin(c, Bin::Add, t, b);
+                (r, lshl_add_scc().then(|| self.lshl_add_carry(a, n, t, r)))
             }
             "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
                 // D = {S1 half, S0 half}: the low half is S0[15:0] (ll, lh) or
@@ -11297,13 +11523,24 @@ impl<'a> Lower<'a> {
                     a = self.unary(27, a);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
-                // hardware does (checked on the RX 6700 XT and WARP).
+                // hardware does (checked on the RX 6700 XT and WARP). With
+                // [`cvt_saturate`] the operand is also clamped here first: out
+                // of range, DXIL's conversion is undefined.
                 let op = if name == "v_cvt_u32_f32" {
                     Cast::FpToUi
                 } else {
                     Cast::FpToSi
                 };
-                let r = self.s.m.cast(c, op, a, self.s.t.i32);
+                let over = cvt_saturate().then(|| {
+                    let (clamped, over, top) = self.saturating_operand(a, name == "v_cvt_u32_f32");
+                    a = clamped;
+                    (over, top)
+                });
+                let mut r = self.s.m.cast(c, op, a, self.s.t.i32);
+                if let Some((over, top)) = over {
+                    let top = self.s.m.i32(top);
+                    r = self.s.m.select(c, over, top, r);
+                }
                 int(self, r)
             }
             "v_ldexp_f32" => {
@@ -12436,7 +12673,12 @@ impl<'a> Lower<'a> {
             let t = self.binary(35, a, lo);
             let t = self.binary(36, t, hi);
             let r = self.s.m.cast(c, Cast::FpToSi, t, i32t);
-            let nan = self.s.m.cmp(c, pred::UNO, a, a);
+            // (By its bits with [`nan_exact`]: an unordered fcmp may be folded away.)
+            let nan = if nan_exact() {
+                self.is_nan_f32(a)
+            } else {
+                self.s.m.cmp(c, pred::UNO, a, a)
+            };
             let z = self.s.m.i32(0);
             let r = self.s.m.select(c, nan, z, r);
             return self.write_half(inst, r, guard);
@@ -13239,7 +13481,9 @@ impl<'a> Lower<'a> {
                 } else {
                     (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?)
                 };
-                if op == "lg" {
+                if let Some(r) = nan_exact().then(|| self.exact_fcmp(op, a, b)).flatten() {
+                    r
+                } else if op == "lg" {
                     // Ordered and not equal, false for a NaN, as `olt | ogt`.
                     // `fcmp one` means the same, but the AMD D3D12 driver
                     // runs it as unordered (true for a NaN) where NVIDIA
@@ -13933,6 +14177,35 @@ impl<'a> Lower<'a> {
                 let at = self.begin_guarded(guard);
                 // All four channels are written (the validator wants them
                 // all): the view has the first alone.
+                let mut args = vec![h];
+                args.extend(cs);
+                args.extend([x; 4]);
+                args.push(self.s.m.i8(0xF));
+                let void = self.s.t.void;
+                self.s.op(
+                    self.cur,
+                    "textureStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    67,
+                    &args,
+                );
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
+            // One word put together from bit fields and written to all four
+            // channels is a packed texel for a 32-bit integer view (the TAA
+            // resolve's R9G9B9E5 into R32_UINT): the console writes its bits.
+            // Through the float store, words whose bits read as a NaN came out
+            // 0 on NVIDIA (black splotches; upstream 033c372c, PR #4003).
+            // `VICTORY_PACKED_STORE=0`: the float store, as before.
+            if !*d16
+                && packed_store_on()
+                && let Some(word) = self.packed_word(inst, reg)
+            {
+                let x = self.i32_of(word)?;
+                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x405))?;
+                let at = self.begin_guarded(guard);
                 let mut args = vec![h];
                 args.extend(cs);
                 args.extend([x; 4]);
@@ -16054,7 +16327,7 @@ mod tests {
     };
     use crate::{io, ir, resource, structure};
 
-    const S_ENDPGM: u32 = 0xBF81_0000;
+    pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
 
     thread_local! {
         pub(super) static INSPECT_OFFSETS: std::cell::Cell<Option<fn(&super::super::bitcode::Module)>> =
@@ -16457,7 +16730,7 @@ mod tests {
 
     /// Lowers a compute program with the root parameters `layout` (in user
     /// SGPRs from s0 on) and the used resources `used`.
-    fn lower_with(
+    pub(super) fn lower_with(
         words: &[u32],
         layout: Vec<RootParam>,
         used: Vec<UsedResource>,
@@ -16505,7 +16778,7 @@ mod tests {
     }
 
     /// Root parameter `slot` in user SGPRs from `user_data` on.
-    fn root(root: RootType, user_data: u8, slot: u8) -> RootParam {
+    pub(super) fn root(root: RootType, user_data: u8, slot: u8) -> RootParam {
         RootParam {
             root,
             table_offset_dwords: 0,
@@ -16603,7 +16876,7 @@ mod tests {
         lower_valu(body).map(|_| ())
     }
 
-    fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    pub(super) fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
         let mut words = vec![
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0

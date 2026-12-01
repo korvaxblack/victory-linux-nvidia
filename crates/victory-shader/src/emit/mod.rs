@@ -131,7 +131,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
+pub use lower::{
+    host_settings, sampled_marks_on, set_host_max_wave, set_host_nvidia, set_host_rdna,
+    with_pixel_mask, with_program,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_SAMPLED, SLOT_STRIDES,
@@ -397,6 +400,34 @@ pub fn rdna_float() -> u32 {
     })
 }
 
+/// On an NVIDIA host ([`set_host_nvidia`]): which of [`rdna`]'s forms are written all the same,
+/// each kept only where it gives the console's result to the bit on the card
+/// (`valu_tests::host_forms_give_what_the_spelled_out_ones_give`); the legacy product then asks
+/// its factors whether one is 0 even where they are bounded ([`rdna::ZERO_SIGN`]), so its zeros
+/// are the hardware's. Never [`rdna::FRACT`] (hosts that give 1.0). Ported from foxhound
+/// 9b11fac5, measured there on an RTX 4070 SUPER (a night drive replayed: in two of four replays
+/// the title's pipelines 50.7 -> 40.3 and 44.4 -> 36.5 ms, the raymarched local lights 5.0 ->
+/// 1.2 ms and the tiled lighting 4.1 -> 0.2 ms; in the other two the old forms ran fast too).
+///
+/// `VICTORY_HOST_FLOAT=1`: all of them ([`HOST_FLOAT_ALL`]); another number (decimal or `0x`
+/// hex) is a set of those bits; unset or `0`: none, as before (off until a playtest says
+/// otherwise). Part of the translation: the shader cache keys on it ([`host_settings`]).
+pub fn host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| parse_host_float(std::env::var("VICTORY_HOST_FLOAT").ok().as_deref()))
+}
+
+/// What [`host_float`] may hold.
+pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+
+/// `VICTORY_HOST_FLOAT`'s value ([`host_float`]). Pure, for testing.
+fn parse_host_float(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        Some("1") => HOST_FLOAT_ALL,
+        value => parse_set(value, 0, HOST_FLOAT_ALL),
+    }
+}
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
@@ -412,6 +443,9 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// With [`LEGACY`], +0 where a factor is 0 (as the hardware's zero), and the product as it
+    /// rounds elsewhere: no plain product of bounded factors (only [`super::host_float`]).
+    pub const ZERO_SIGN: u32 = 16;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
@@ -555,6 +589,8 @@ pub struct UserData {
 /// make is translated once more with them leaving at the kill, as before
 /// (`structure::without_live_quads`): 13 of the title's programs.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // (whether its rays are shadow rays: occluded while the structures are not built)
+    let _rays = lower::intersect::note_program(container);
     match translate_retried(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
             structure::without_live_quads(|| translate_retried(container))
@@ -1808,6 +1844,21 @@ mod tests {
             "clamp saturates the result"
         );
         assert!(!low.contains("dx.op.unary.f32(i32 7"));
+    }
+
+    #[test]
+    fn the_host_float_switch_is_off_unless_set() {
+        use super::rdna::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
+        assert_eq!(super::parse_host_float(None), 0);
+        assert_eq!(super::parse_host_float(Some("0")), 0);
+        assert_eq!(
+            super::parse_host_float(Some(" 1 ")),
+            MAX_MIN | LEGACY | MED3 | ZERO_SIGN
+        );
+        assert_eq!(super::parse_host_float(Some("0x12")), LEGACY | ZERO_SIGN);
+        // (never `FRACT`)
+        assert_eq!(super::parse_host_float(Some("0xff")), super::HOST_FLOAT_ALL);
+        assert_eq!(super::parse_host_float(Some("yes")), 0);
     }
 
     #[test]
