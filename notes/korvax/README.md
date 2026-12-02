@@ -1,0 +1,8 @@
+# korvax fork notes
+
+Results from the RTX 5060 Ti 16 GB / i5-10400 box go here, on branch `korvax/main` of
+https://github.com/korvaxblack/victory-linux-nvidia (not to BoyfriendOfMandy's repo, and not using its CI builds).
+Read `AGENT-ROADMAP.md` first (measurement contract, §0a), then the newest `AGENT-HANDOFF-*.md`.
+
+- `AGENT-HANDOFF-2026-12-02-masks.md`: thread-mask A/B, rejected (+0.29 fps, 3+3).
+- `ab-run.sh`: the stand-still A/B runner (arms none|wide|thin3); `ab-masks-summary.txt`: its rows.
