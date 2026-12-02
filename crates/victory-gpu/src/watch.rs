@@ -2435,6 +2435,11 @@ fn guards() -> GuardsLock {
         use std::sync::atomic::Ordering::Relaxed;
         SITE[line][0].fetch_add(1, Relaxed);
         SITE[line][1].fetch_add((took - began).as_nanos() as u64, Relaxed);
+        // The thread that sets the frame time: its own waits.
+        if std::thread::current().name() == Some("victory-submit") {
+            SUBMIT_WAIT[0].fetch_add(1, Relaxed);
+            SUBMIT_WAIT[1].fetch_add((took - began).as_nanos() as u64, Relaxed);
+        }
     }
     settle(&mut g);
     GuardsLock {
@@ -2483,10 +2488,21 @@ const SITES: usize = 8192;
 #[cfg(feature = "diagnostics")]
 static SITE: [[std::sync::atomic::AtomicU64; 3]; SITES] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; SITES];
 
+/// korvax: the submitting thread's takes of the guards' lock and the
+/// nanoseconds it waited for them.
+#[cfg(feature = "diagnostics")]
+static SUBMIT_WAIT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// [`SITE`], taken, for the log: the lines that waited or held longest, per frame.
 #[cfg(feature = "diagnostics")]
 fn guard_sites(frames: f64) -> String {
     use std::sync::atomic::Ordering::Relaxed;
+    let [takes, waited] = [0, 1].map(|i| SUBMIT_WAIT[i].swap(0, Relaxed));
+    let own = format!(
+        "the submitting thread: {:.0}x, waited {:.2} ms; others: ",
+        takes as f64 / frames,
+        waited as f64 / 1e6 / frames
+    );
     let mut all: Vec<(usize, [u64; 3])> = (0..SITES)
         .filter_map(|l| {
             let v = [0, 1, 2].map(|i| SITE[l][i].swap(0, Relaxed));
@@ -2494,7 +2510,8 @@ fn guard_sites(frames: f64) -> String {
         })
         .collect();
     all.sort_by_key(|(_, v)| std::cmp::Reverse(v[1] + v[2]));
-    all.iter()
+    own + &all
+        .iter()
         .take(10)
         .map(|(l, v)| {
             format!(
