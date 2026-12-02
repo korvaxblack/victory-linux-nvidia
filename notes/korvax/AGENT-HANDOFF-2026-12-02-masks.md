@@ -55,3 +55,26 @@ Valid runs only: none 12.47 / 13.18 / 13.07, mean **12.91** (sd 0.38, 77.5 ms). 
 - `capture.sh` changed: it no longer resets masks unless `AFFINITY` is set. Before, every profile run silently changed thread masks.
 - `series-affinity.sh` deleted: it wrote outside the project, its frames.py path did not exist, and its "base" arm was not a baseline.
 - Traps added to the roadmap §13: game comm is `main`; a 1000-draw "in world" trigger fires in cutscenes and loading; perf runs are not baselines.
+
+---
+
+# Addendum 2026-12-02 ~05:50: thin3 A/B (VICTORY_THIN_THREADS=3 vs default 8)
+
+Verdict: **REJECTED.** −0.16 fps (3+3, interleaved, same build fe5ef118, masks untouched in both arms). Command: `ab-run.sh thin3|none`; the runner logs the game's real `VICTORY_THIN*` environment at world entry (`VICTORY_THIN=1 VICTORY_THIN_THREADS=3` seen in thin3 runs).
+
+| stamp | arm | draws | fps (ms) | p50/p95/p99/max | >150 | swap KB/s | valid |
+|---|---|---|---|---|---|---|---|
+| 051122 | thin3 | 4,437 | 10.58 (94.5) | 89/144/176/242 | 19 | 479 | yes |
+| 051735 | none | 4,464 | 13.68 (73.1) | 68/114/131/154 | 1 | 3,243 | yes |
+| 052249 | thin3 | 4,447 | 14.08 (71.0) | 66/113/136/166 | 2 | 9 | yes |
+| 052822 | none | 4,456 | 13.57 (73.7) | 70/113/126/170 | 2 | 5,886 | yes |
+| 053427 | thin3 | 4,445 | 14.06 (71.1) | 67/107/126/166 | 2 | 85 | yes |
+| 054119 | none | 4,488 | 11.96 (83.6) | 79/132/151/186 | 7 | 210 | yes |
+
+thin3 mean 12.91 (sd 2.0); none mean 13.07 (sd 0.96). Δ −0.16 fps.
+
+**Noise finding (more important than the verdict):** in both arms, about one run in three is 2-3.5 fps slow with fatter tails (051122, 054119; earlier 040019 12.47). In 051122 the whole box showed 76 % user CPU vs 63-66 % in the others and load 28.8 vs 17-25. The cause is not identified (LibreWolf at ~12 % CPU and zram swap 4 GB are present in every run). With a per-arm sd of 1-2 fps, a 3+3 test cannot detect changes under ~2-3 fps. Next agent: find the source of the slow runs (record per-process CPU for the whole window, not one `ps` snapshot) or close background apps before measuring thread-level changes.
+
+**Correction:** the 8 threads on CPUs 0-7 stay with 3 list threads, so they are not the layer's list threads; most likely the title's own workers.
+
+**Next (user-agreed direction):** the memory side: the cost of turning the console's shared CPU/GPU memory into a separate card. Measure, without perf, how much of the submitting thread's frame goes to write tracking (guards' lock, GetWriteWatch/PAGEMAP scans) and copies/uploads, using the d2e77a65 diag lines in the report.

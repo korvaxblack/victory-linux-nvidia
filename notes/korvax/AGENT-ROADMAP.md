@@ -23,6 +23,7 @@ This document is the contract for every agent working in this folder. It exists 
 
 - **All results, handoffs, and code go to the korvax fork:** https://github.com/korvaxblack/victory-linux-nvidia, branch **`korvax/main`** (the fork's default; its `main` is only a mirror of BoyfriendOfMandy's main, do not commit there). Local remote `korvax`, worktree `$PROJECT/victory-run/korvax-tree`). Commit as `korvaxblack <korvaxblack@users.noreply.github.com>`.
 - **Do not open PRs, confirmations, or issues on `BoyfriendOfMandy/victory-linux-nvidia`** (remote `origin`). Do not use its CI builds: they are tuned for a 32 GB card (GPU brute force), which is out of scope here. Read its code and notes for leads only, then port and measure them on our build.
+- **Before committing to the fork:** the CI's "No title names" check (`.github/workflows/ci.yml`) fails on any title name in the tree, including this folder's own name in paths. Write local paths as `$PROJECT/...` and run its `git grep` line before pushing.
 - Convergence with BoyfriendOfMandy comes later, once our own performance is understood. Until then the fork stays independent.
 
 ---
