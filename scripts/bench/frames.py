@@ -642,22 +642,61 @@ def per_frame(log_path, skip_s=10.0, seconds=60.0, last=REPORT_LAST_S, end_skip=
 
 
 def read_threads(path):
-    """play.sh's threads file (FRAMES=1): the clock's ticks a second, and per sample its time,
-    the process ("title" or "wineserver"), the thread's id and name, and its processor ticks
-    so far (user and system)."""
+    """play.sh's threads file (FRAMES=1): the clock's ticks a second, and the threads' rows:
+    per sample its time, the process ("title" or "wineserver"), the thread's id and name, its
+    processor ticks so far (user and system) and the CPU it last ran on (None in a file from
+    before that column)."""
     hz, rows = 100.0, []
     for line in complete_lines(path):
         if line.startswith("# hz "):
             hz = float(line.split()[2])
             continue
         parts = line.split(",")
-        if len(parts) != 5 or parts[0] == "at_s":
+        if len(parts) not in (5, 6) or parts[0] == "at_s" or parts[1] not in ("title", "wineserver"):
             continue
         try:
-            rows.append((float(parts[0]), parts[1], parts[2], parts[3], int(parts[4])))
+            cpu = int(parts[5]) if len(parts) == 6 and parts[5] != "" else None
+            rows.append((float(parts[0]), parts[1], parts[2], parts[3], int(parts[4]), cpu))
         except ValueError:
             continue
     return hz, rows
+
+
+def cpu_list(text):
+    """A kernel CPU list (0-7,16-23) as a set of numbers."""
+    cpus = set()
+    for part in text.split(","):
+        if "-" in part:
+            low, high = part.split("-", 1)
+            cpus.update(range(int(low), int(high) + 1))
+        elif part.strip():
+            cpus.add(int(part))
+    return cpus
+
+
+def read_machine(path):
+    """From the same file: the CPUs that share each L3 (a die each on a processor of two dies),
+    in order of their first CPU; each CPU's clock per sample, (time, cpu, kHz); and the
+    processor's temperature per sample, (time, sensor, milli-degrees)."""
+    groups, clocks, temps = [], [], []
+    for line in complete_lines(path):
+        if line.startswith("# l3 "):
+            try:
+                groups.append(cpu_list(line[len("# l3 "):].strip()))
+            except ValueError:
+                pass
+            continue
+        parts = line.split(",")
+        if len(parts) != 6 or parts[1] not in ("clock", "temp"):
+            continue
+        try:
+            if parts[1] == "clock":
+                clocks.append((float(parts[0]), int(parts[2]), int(parts[4])))
+            else:
+                temps.append((float(parts[0]), parts[2], int(parts[4])))
+        except ValueError:
+            continue
+    return sorted((g for g in groups if g), key=min), clocks, temps
 
 
 def thread_group(kind, name):
@@ -668,22 +707,29 @@ def thread_group(kind, name):
     return re.sub(r"\d+$", "*", name) if re.search(r"\D\d+$", name) else name
 
 
+def threads_span(rows, last=REPORT_LAST_S, end_skip=END_SKIP_S):
+    """The sample times in the run's last `last` s, ending `end_skip` s before the title's last
+    sample; None if the title's process was never seen."""
+    title = sorted({r[0] for r in rows if r[1] == "title"})
+    if not title:
+        return None
+    end = title[-1] - end_skip
+    return sorted({r[0] for r in rows if end - last <= r[0] <= end})
+
+
 def thread_shares(path, last=REPORT_LAST_S, end_skip=END_SKIP_S):
     """Per group of threads, the processor over the run's last `last` s, ending `end_skip` s
     before the title's last sample, in % of one core: (seconds, [(group, threads, all, the
     busiest one)] busiest group first), or (0, []) with fewer than two samples in the span."""
     hz, rows = read_threads(path)
-    title = sorted({t for t, kind, *_ in rows if kind == "title"})
-    if not title:
+    times = threads_span(rows, last, end_skip)
+    if times is None:
         return None
-    end = title[-1] - end_skip
-    start = end - last
-    times = sorted({t for t, *_ in rows if start <= t <= end})
     if len(times) < 2:
         return 0.0, []
     seconds = times[-1] - times[0]
     first, final = {}, {}
-    for t, kind, tid, name, ticks in rows:
+    for t, kind, tid, name, ticks, _ in rows:
         if not times[0] <= t <= times[-1]:
             continue
         key = (kind, tid)
@@ -701,15 +747,95 @@ def thread_shares(path, last=REPORT_LAST_S, end_skip=END_SKIP_S):
     return seconds, shares
 
 
+def die_shares(rows, times, groups, wanted):
+    """Per group of threads in `wanted`, the share of its processor time spent on each die:
+    the ticks between two samples go to the die of the CPU the later one found it on."""
+    die_of = {cpu: i for i, group in enumerate(groups) for cpu in group}
+    by_thread = {}
+    for t, kind, tid, name, ticks, cpu in rows:
+        if times[0] <= t <= times[-1]:
+            by_thread.setdefault((kind, tid), []).append((t, ticks, cpu, name))
+    out = {}
+    for key, samples in by_thread.items():
+        group = thread_group(key[0], samples[-1][3])
+        if group not in wanted:
+            continue
+        on = out.setdefault(group, [0] * len(groups))
+        for (_, ticks0, _, _), (_, ticks1, cpu, _) in zip(samples, samples[1:]):
+            if cpu in die_of and ticks1 > ticks0:
+                on[die_of[cpu]] += ticks1 - ticks0
+    return out
+
+
+def machine_lines(path, shares, last=REPORT_LAST_S, end_skip=END_SKIP_S):
+    """The report's lines on where the busiest threads ran, by die, and on the clocks and the
+    temperature, over the same span as the shares; each only where the file has it."""
+    _, rows = read_threads(path)
+    times = threads_span(rows, last, end_skip)
+    if not times or len(times) < 2:
+        return []
+    groups, clocks, temps = read_machine(path)
+    span = f"last {times[-1] - times[0]:.0f} s"
+    out = []
+    shown = [g[0] for g in shares[:4]]
+    if len(groups) > 1 and any(r[5] is not None for r in rows):
+        placed = die_shares(rows, times, groups, set(shown))
+        dies = ", ".join(f"die {i + 1} = CPUs {cpu_ranges(g)}" for i, g in enumerate(groups))
+        parts = []
+        for name in shown:
+            ticks = placed.get(name)
+            if not ticks or sum(ticks) == 0:
+                continue
+            parts.append(f"{name} " + ", ".join(f"die {i + 1} {100.0 * n / sum(ticks):.0f} %" for i, n in enumerate(ticks)))
+        if parts:
+            out.append(f"where the busiest threads ran ({span}; {dies}): " + "; ".join(parts))
+    in_span = [c for c in clocks if times[0] <= c[0] <= times[-1]]
+    in_temps = [x for x in temps if times[0] <= x[0] <= times[-1]]
+    heat = []
+    if in_span:
+        mean = sum(c[2] for c in in_span) / len(in_span) / 1e6
+        by_die = []
+        if len(groups) > 1:
+            for i, g in enumerate(groups):
+                mine = [c[2] for c in in_span if c[1] in g]
+                if mine:
+                    by_die.append(f"die {i + 1} {sum(mine) / len(mine) / 1e6:.2f}")
+        heat.append(f"clocks mean {mean:.2f} GHz" + (f" ({', '.join(by_die)})" if by_die else "")
+                    + f", lowest {min(c[2] for c in in_span) / 1e6:.2f}")
+    if in_temps:
+        heat.append(f"{in_temps[0][1]} mean {sum(x[2] for x in in_temps) / len(in_temps) / 1000:.0f} C, "
+                    f"highest {max(x[2] for x in in_temps) / 1000:.0f} C")
+    if heat:
+        out.append(f"the processor ({span}): " + "; ".join(heat))
+    return out
+
+
+def cpu_ranges(cpus):
+    """A set of CPU numbers as a kernel CPU list (0-7,16-23)."""
+    out, run = [], []
+    for c in sorted(cpus):
+        if run and c == run[-1] + 1:
+            run.append(c)
+            continue
+        if run:
+            out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+        run = [c]
+    if run:
+        out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+    return ",".join(out)
+
+
 # Groups named in the report's line; the rest are summed.
 THREAD_GROUPS_SHOWN = 8
 
 
 def threads_lines(log_path, last=REPORT_LAST_S, end_skip=END_SKIP_S):
-    """The report's line on processor time by thread, from the threads file beside a run's log."""
+    """The report's lines on processor time by thread, from the threads file beside a run's
+    log: the shares, then where the busiest threads ran and the clocks, where it has them."""
     if not log_path.endswith(".log") or not os.path.exists(log_path[: -len(".log")] + ".threads.csv"):
         return ["processor by thread: no threads file beside the log (FRAMES=1 writes it)"]
-    shares = thread_shares(log_path[: -len(".log")] + ".threads.csv", last, end_skip)
+    path = log_path[: -len(".log")] + ".threads.csv"
+    shares = thread_shares(path, last, end_skip)
     if shares is None:
         return ["processor by thread: the title's process was never seen (its name is not the exe's?)"]
     seconds, groups = shares
@@ -723,7 +849,8 @@ def threads_lines(log_path, last=REPORT_LAST_S, end_skip=END_SKIP_S):
     if rest:
         shown.append(f"{len(rest)} other groups {sum(g[2] for g in rest):.0f} ({sum(g[1] for g in rest)} threads)")
     every = sum(g[2] for g in groups)
-    return [f"processor by thread, % of one core ({span}): " + "; ".join(shown) + f"; all {every:.0f} ({every / 100:.1f} cores)"]
+    out = [f"processor by thread, % of one core ({span}): " + "; ".join(shown) + f"; all {every:.0f} ({every / 100:.1f} cores)"]
+    return out + machine_lines(path, groups, last, end_skip)
 
 
 def main(argv=None):

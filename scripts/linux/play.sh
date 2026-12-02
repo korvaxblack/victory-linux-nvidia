@@ -301,13 +301,21 @@ exe_named() {
 cd "$(dirname "$VICTORY_EXE")"
 # Processor time by thread, read from outside (FRAMES=1): every 5 s
 # (VL_THREADS_EVERY), the ticks of each thread of the process that runs and of
-# wineserver, as /proc has them, into RUN.threads.csv. Nothing in the process
-# pays for it (the diag build's own table asks Wine for a thread's times at
-# every submission, the release build has none). The report's "processor by
-# thread" line comes from it (frames.py). Only read: nothing is changed.
+# wineserver and the CPU each last ran on, as /proc has them, with each CPU's
+# clock and the processor's temperature where the kernel gives them, into
+# RUN.threads.csv; its head names the CPUs that share each L3 (on a processor of
+# two dies, a die each). Nothing in the process pays for it (the diag build's own
+# table asks Wine for a thread's times at every submission, the release build has
+# none). The report's "processor by thread" lines come from it (frames.py). Only
+# read: nothing is changed. (VL_SYS: where /sys is, for the tests.)
+SYS_DIR="${VL_SYS:-/sys}"
 sample_threads() {
-    local out="$1" name="$2" every="$3" t kind pid task stat comm
+    local out="$1" name="$2" every="$3" t kind pid task stat comm freq cpu khz mdeg h n temp="" sensor=""
     local -a f
+    for h in "$SYS_DIR"/class/hwmon/hwmon*; do
+        { read -r n < "$h/name"; } 2>/dev/null || continue
+        case "$n" in k10temp|zenpower|coretemp) temp="$h/temp1_input"; sensor="$n"; break ;; esac
+    done
     while :; do
         t="$(date +%s.%N)"
         for kind in title wineserver; do
@@ -317,22 +325,37 @@ sample_threads() {
                 pid="$(pgrep -n -x wineserver 2>/dev/null)" || continue
             fi
             for task in /proc/"$pid"/task/*; do
-                stat="$(cat "$task/stat" 2>/dev/null)" || continue
+                { IFS= read -r stat < "$task/stat"; } 2>/dev/null || continue
                 comm="${stat#*(}"
                 comm="${comm%)*}"
                 read -r -a f <<< "${stat##*) }"
-                # utime and stime: fields 14 and 15, the 12th and 13th after the name.
-                [ "${#f[@]}" -gt 12 ] || continue
-                echo "$t,$kind,${task##*/},${comm//,/ },$(( f[11] + f[12] ))"
+                # utime and stime, fields 14 and 15, and the CPU it last ran on, field 39:
+                # the 12th, 13th and 37th after the name.
+                [ "${#f[@]}" -gt 36 ] || continue
+                echo "$t,$kind,${task##*/},${comm//,/ },$(( f[11] + f[12] )),${f[36]}"
             done
         done
+        for freq in "$SYS_DIR"/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq; do
+            { read -r khz < "$freq"; } 2>/dev/null || continue
+            cpu="${freq#"$SYS_DIR"/devices/system/cpu/cpu}"
+            echo "$t,clock,${cpu%%/*},,$khz,"
+        done
+        if [ -n "$temp" ] && { read -r mdeg < "$temp"; } 2>/dev/null; then
+            echo "$t,temp,$sensor,,$mdeg,"
+        fi
         sleep "$every"
     done >> "$out"
 }
 SAMPLER=""
 if [ "${FRAMES:-0}" = 1 ] && command -v pgrep >/dev/null 2>&1; then
     THREADS="${LOG%.log}.threads.csv"
-    { echo "# hz $(getconf CLK_TCK 2>/dev/null || echo 100)"; echo "at_s,kind,tid,name,ticks"; } > "$THREADS"
+    {
+        echo "# hz $(getconf CLK_TCK 2>/dev/null || echo 100)"
+        for l3 in "$SYS_DIR"/devices/system/cpu/cpu[0-9]*/cache/index3/shared_cpu_list; do
+            { read -r group < "$l3"; } 2>/dev/null && echo "# l3 $group"
+        done | sort -u
+        echo "at_s,kind,tid,name,ticks,cpu"
+    } > "$THREADS"
     # (The kernel keeps a process's name to 15 bytes.)
     exe_name="${VICTORY_EXE##*/}"
     sample_threads "$THREADS" "${exe_name:0:15}" "${VL_THREADS_EVERY:-5}" &

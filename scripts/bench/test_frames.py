@@ -924,6 +924,46 @@ class PlaySh(unittest.TestCase):
         share = float(re.search(r"\): victory\.exe (\d+)", line).group(1))
         self.assertGreater(share, 30, line)
 
+    def test_the_threads_cpus_clocks_and_temperature_come_from_sys(self):
+        # VL_SYS stands for /sys: two L3s over this machine's CPUs, a clock for each, and k10temp. The rows name
+        # the CPU each thread last ran on; the report says where it ran and how fast and hot the processor was.
+        with tempfile.TemporaryDirectory() as d:
+            sys_dir = os.path.join(d, "sys")
+            cpus = os.cpu_count() or 2
+            half = max(1, cpus // 2)
+            for cpu in range(cpus):
+                base = os.path.join(sys_dir, "devices", "system", "cpu", f"cpu{cpu}")
+                os.makedirs(os.path.join(base, "cache", "index3"))
+                os.makedirs(os.path.join(base, "cpufreq"))
+                group = f"0-{half - 1}" if cpu < half else f"{half}-{cpus - 1}"
+                write(os.path.join(base, "cache", "index3"), "shared_cpu_list", group + "\n")
+                write(os.path.join(base, "cpufreq"), "scaling_cur_freq", "4200000\n")
+            hwmon = os.path.join(sys_dir, "class", "hwmon", "hwmon3")
+            os.makedirs(hwmon)
+            write(hwmon, "name", "k10temp\n")
+            write(hwmon, "temp1_input", "87500\n")
+            busy = os.path.join(d, "busy", "victory.exe")
+            os.makedirs(os.path.dirname(busy))
+            os.symlink(sys.executable, busy)
+            _, logs = self.run_play(d, FRAMES="1", BUSY=busy, BUSY_S="3.5", VL_THREADS_EVERY="0.2", VL_SYS=sys_dir)
+            path = os.path.join(logs, "play-t.threads.csv")
+            groups, clocks, temps = frames.read_machine(path)
+            _, rows = frames.read_threads(path)
+            with open(os.path.join(logs, "play-t.report.txt")) as f:
+                report = f.read()
+        if cpus > 1:
+            self.assertEqual(groups, [set(range(half)), set(range(half, cpus))])
+        self.assertEqual({c[1] for c in clocks}, set(range(cpus)))
+        self.assertTrue(all(c[2] == 4200000 for c in clocks))
+        self.assertTrue(temps and all(x[1:] == ("k10temp", 87500) for x in temps))
+        title = [r for r in rows if r[1] == "title"]
+        self.assertTrue(title and all(r[5] is not None and 0 <= r[5] < cpus for r in title), title[:3])
+        self.assertIn("the processor (last ", report)
+        self.assertIn("clocks mean 4.20 GHz", report)
+        self.assertIn("k10temp mean 88 C, highest 88 C", report)
+        if cpus > 1:
+            self.assertIn("where the busiest threads ran (last ", report)
+
     def test_without_frames_there_is_no_threads_file(self):
         with tempfile.TemporaryDirectory() as d:
             _, logs = self.run_play(d)
@@ -1249,6 +1289,35 @@ class Threads(unittest.TestCase):
         # The busiest eight by name, then the other two (2 % and 4 % of a core).
         self.assertIn("threadc 6; 2 other groups 6 (2 threads); all 110 (1.1 cores)", line)
         self.assertTrue(line.split(": ", 1)[1].startswith("threadj 20; threadi 18;"), line)
+
+    def test_where_the_busiest_threads_ran_and_the_clocks(self):
+        # Two dies; the submitting thread moves from die 1 to die 2 at 1070; the list threads stay on die 1 and
+        # wineserver on die 2. CPU 0 (die 1) at 4.5 GHz, CPU 8 (die 2) at 4.0; the temperature 86 and 90 C in turn.
+        lines = ["# hz 100", "# l3 0-7,16-23", "# l3 8-15,24-31", "at_s,kind,tid,name,ticks,cpu"]
+        for t in range(1000, 1101, 5):
+            k = (t - 1000) // 5
+            lines.append(f"{t}.25,title,11,victory-submit,{k * 475},{3 if t < 1070 else 9}")
+            lines += [f"{t}.25,title,{20 + i},victory-list-{i},{k * 150},20" for i in range(2)]
+            lines.append(f"{t}.25,wineserver,500,wineserver,{k * 100},12")
+            lines += [f"{t}.25,clock,0,,4500000,", f"{t}.25,clock,8,,4000000,"]
+            lines.append(f"{t}.25,temp,k10temp,,{86000 if k % 2 == 0 else 90000},")
+        write(self.dir.name, "play.log", "")
+        write(self.dir.name, "play.threads.csv", "\n".join(lines) + "\n")
+        shares, placed, heat = frames.threads_lines(os.path.join(self.dir.name, "play.log"))
+        self.assertTrue(shares.endswith("victory-submit 95; victory-list-* 60 (2 threads, the busiest 30); wineserver 20; "
+                                        "all 175 (1.8 cores)"), shares)
+        # The span's 11 intervals: 5 ending on die 1 (1045-1065), 6 on die 2 (1070-1095).
+        self.assertEqual(placed, "where the busiest threads ran (last 55 s; die 1 = CPUs 0-7,16-23, die 2 = CPUs 8-15,24-31): "
+                                 "victory-submit die 1 45 %, die 2 55 %; victory-list-* die 1 100 %, die 2 0 %; wineserver "
+                                 "die 1 0 %, die 2 100 %")
+        self.assertEqual(heat, "the processor (last 55 s): clocks mean 4.25 GHz (die 1 4.50, die 2 4.00), lowest 4.00; "
+                               "k10temp mean 88 C, highest 90 C")
+        self.assertEqual(frames.cpu_list("0-7,16-23"), set(range(8)) | set(range(16, 24)))
+        self.assertEqual(frames.cpu_ranges(set(range(8)) | set(range(16, 24)) | {30}), "0-7,16-23,30")
+        # One L3 (one die), and no clocks: no placement line, the shares alone.
+        one_die = [x for x in lines if not x.startswith("# l3 8") and ",clock," not in x and ",temp," not in x]
+        write(self.dir.name, "play.threads.csv", "\n".join(one_die) + "\n")
+        self.assertEqual(len(frames.threads_lines(os.path.join(self.dir.name, "play.log"))), 1)
 
     def test_what_cannot_be_read_says_so(self):
         log = write(self.dir.name, "play.log", "")
