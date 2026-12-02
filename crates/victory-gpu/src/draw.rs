@@ -1165,6 +1165,109 @@ fn reupload_when_full() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
 }
 
+/// [`look_ms`] unless `VICTORY_TEXTURE_LOOK_MS` says otherwise: the four
+/// seconds the wait was meant to be.
+const LOOK_MS: u64 = 4000;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`look_ms`], for its thread only.
+    static TEST_LOOK_MS: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+}
+
+/// The longest wait, in milliseconds, between two looks at a texture slot
+/// whose memory is away (and how long a full card holds a slot back),
+/// counted by the frames' time (`VICTORY_TEXTURE_LOOK_MS`, [`LOOK_MS`]
+/// unless set; `None` with `0`: about four seconds counted in passes, as
+/// before). The looks back off 1, 2, 4, ... frames up to it
+/// ([`longest_wait`]).
+///
+/// The wait was the frames in 4000 ms divided by the time since the last
+/// pass, of any heap and list: several passes a frame, so it was mostly
+/// 256 frames, 13-18 s at 14-20 frames a second (VIctory-RDNA's finding;
+/// ~9 s at our 27), while the title streams by the clock. And with a pass a
+/// frame at half a frame a second (the opening cutscene) it was 16 frames,
+/// 32 s. Measured there (run light-22, its `texlate` meter): from the last
+/// look that found a slot's memory away to its upload, half under 0.5 s
+/// but nine in ten under 32 s: the memory had come long before.
+///
+/// Ported from XaviFortes/VIctory-RDNA d5662ea (`look_ms`, `frame_ms` in
+/// `draw.rs`, from its 9386b82; GPL-3.0), where it is off unless set; here
+/// it is on, at the four seconds our own comment meant. Fork review
+/// 2026-12-02.
+fn look_ms() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(ms) = TEST_LOOK_MS.get() {
+        return ms;
+    }
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = parse_look_ms(std::env::var("VICTORY_TEXTURE_LOOK_MS").ok().as_deref());
+        tracing::info!(
+            ?ms,
+            "texture slots waiting for their memory are looked at at least this often, in ms of frames (VICTORY_TEXTURE_LOOK_MS; 0: about four seconds counted in passes, as before)"
+        );
+        ms
+    })
+}
+
+/// [`look_ms`] for the variable's value: [`LOOK_MS`] unset or unreadable,
+/// `None` for `0`, else the milliseconds it says.
+fn parse_look_ms(value: Option<&str>) -> Option<u64> {
+    match value.map(|v| v.trim().parse::<u64>()) {
+        Some(Ok(0)) => None,
+        Some(Ok(ms)) => Some(ms),
+        None | Some(Err(_)) => Some(LOOK_MS),
+    }
+}
+
+/// The frames a slot with nothing to upload waits at most for its next
+/// look: by [`look_ms`] (`look`) and the frames' time (`frame_ms`, asked only
+/// then), between 1 and 256; without it, as before, the frames in 4000 ms
+/// by the milliseconds since the last pass (`took`), between 16 and 256.
+fn longest_wait(look: Option<u64>, took: u64, frame_ms: impl FnOnce() -> u64) -> u64 {
+    match look {
+        Some(ms) => (ms / frame_ms().max(1)).clamp(1, 256),
+        None => (4000 / took).clamp(16, 256),
+    }
+}
+
+/// The milliseconds of a frame lately ([`FrameClock::tick`]), from the
+/// pass's frame number and clock.
+static FRAME_CLOCK: std::sync::Mutex<FrameClock> = std::sync::Mutex::new(FrameClock::new());
+
+/// The frames' time: a mean over the last frames, nine tenths of the last
+/// mean and one tenth of the newest frame's time (VIctory-RDNA's
+/// `frame_ms`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FrameClock {
+    /// The frame and the time (ms) last seen (frame 0: none yet).
+    frame: u64,
+    at: u64,
+    /// The mean, in milliseconds (50 until two frames were seen).
+    mean: f64,
+}
+
+impl FrameClock {
+    const fn new() -> Self {
+        Self { frame: 0, at: 0, mean: 50.0 }
+    }
+
+    /// Frame `frame` is under way at `now` (ms): the mean after it, at least
+    /// 1 ms. A frame not past the last changes nothing.
+    fn tick(&mut self, frame: u64, now: u64) -> u64 {
+        if frame > self.frame {
+            if self.frame != 0 {
+                let each = now.saturating_sub(self.at) as f64 / (frame - self.frame) as f64;
+                self.mean = self.mean * 0.9 + each.clamp(1.0, 2000.0) * 0.1;
+            }
+            self.frame = frame;
+            self.at = now;
+        }
+        (self.mean as u64).max(1)
+    }
+}
+
 /// Whether textures picked by index are looked at again after their upload
 /// (`VICTORY_HEAP_RECHECK=0`: no).
 fn heap_recheck() -> bool {
@@ -3685,10 +3788,15 @@ impl State {
         // half a frame per second, while the title streams by the clock.
         // (About a second before the runtime told of the memory it maps:
         // the looks are now only for what that does not tell.)
+        // (`took` is since the last pass, of any heap and list: several a
+        // frame, so this was mostly 256 frames; `VICTORY_TEXTURE_LOOK_MS`,
+        // 4000 unless set, counts by the frames' time: [`look_ms`].)
         static PASSED: AtomicU64 = AtomicU64::new(0);
         let now = crate::host::now_ms();
         let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
-        let most = (4000 / took).clamp(16, 256);
+        let most = longest_wait(look_ms(), took, || {
+            FRAME_CLOCK.lock().unwrap_or_else(|e| e.into_inner()).tick(frame, now)
+        });
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
             kind: ResourceType::Srv,
@@ -7891,5 +7999,125 @@ mod first_of_frame_tests {
             assert_eq!(old_first_of_frame(&old, asked), first_of_frame(&new, asked));
             assert_eq!(old.load(Ordering::Relaxed), new.load(Ordering::Relaxed));
         }
+    }
+}
+
+/// `VICTORY_TEXTURE_LOOK_MS` (fork review 2026-12-02): the longest wait
+/// between looks at a slot whose memory is away, counted by the frames'
+/// time.
+#[cfg(test)]
+mod look_ms_tests {
+    use super::*;
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// `most` in `State::heap_textures` at 718d9145, from the milliseconds
+    /// since the last pass (`took`, at least 1).
+    fn old_most(took: u64) -> u64 {
+        (4000 / took).clamp(16, 256)
+    }
+
+    /// The milliseconds a slot waits at most, at `frame_ms` a frame.
+    fn waited(frames: u64, frame_ms: u64) -> u64 {
+        frames * frame_ms
+    }
+
+    /// The switch: 4000 unless set, `0` the old count, a number as said.
+    #[test]
+    fn the_look_is_four_seconds_unless_set_and_zero_is_the_old_count() {
+        assert_eq!(parse_look_ms(None), Some(4000));
+        assert_eq!(parse_look_ms(Some("0")), None);
+        assert_eq!(parse_look_ms(Some(" 0 ")), None);
+        assert_eq!(parse_look_ms(Some("250")), Some(250));
+        assert_eq!(parse_look_ms(Some("x")), Some(4000));
+        assert_eq!(parse_look_ms(Some("")), Some(4000));
+        TEST_LOOK_MS.set(Some(None));
+        assert_eq!(look_ms(), None);
+        TEST_LOOK_MS.set(None);
+    }
+
+    /// `VICTORY_TEXTURE_LOOK_MS=0` waits as before for every time since
+    /// the last pass, edges and 5,000 seeded, and never asks the frames'
+    /// clock (its state is as before: untouched).
+    #[test]
+    fn zero_waits_as_before_and_leaves_the_clock() {
+        let mut seed = 0x8a5c_d789_635d_2dff;
+        let edges = [1, 2, 15, 16, 17, 249, 250, 251, 256, 257, 1000, 3999, 4000, 4001, 1 << 20, u64::MAX];
+        let seeded = (0..5_000).map(|i| {
+            let r = xorshift(&mut seed);
+            1 + if i % 2 == 0 { r % 600 } else { r % 100_000 }
+        });
+        for took in edges.into_iter().chain(seeded) {
+            assert_eq!(longest_wait(None, took, || panic!("the clock is not asked")), old_most(took), "took {took}");
+        }
+    }
+
+    /// The fix: several passes a frame made the old wait 256 frames, far
+    /// past four seconds; and one pass a frame at half a frame a second
+    /// made it 16 frames, 32 s. By the frames' time it is about four
+    /// seconds in both, and wherever the frames' time lets it.
+    #[test]
+    fn the_longest_wait_is_four_seconds_of_frames() {
+        // 27 frames a second, four passes a frame: 9.5 s before.
+        let (frame_ms, took) = (37, 9);
+        assert_eq!(old_most(took), 256);
+        assert!(waited(old_most(took), frame_ms) > 9_000);
+        let new = longest_wait(Some(LOOK_MS), took, || frame_ms);
+        assert_eq!(new, 108);
+        assert!(waited(new, frame_ms) <= 4000 && waited(new, frame_ms) > 4000 - frame_ms);
+        // Half a frame a second, a pass a frame: 32 s before, 4 s now.
+        assert_eq!(waited(old_most(2000), 2000), 32_000);
+        assert_eq!(waited(longest_wait(Some(LOOK_MS), 2000, || 2000), 2000), 4000);
+        // Within 1 and 256 frames: a frame's time from 16 to 4000 ms
+        // waits four seconds less a frame at most.
+        for frame_ms in 16..=4000 {
+            for took in [1, frame_ms / 4 + 1, frame_ms] {
+                let frames = longest_wait(Some(LOOK_MS), took, || frame_ms);
+                assert!((1..=256).contains(&frames));
+                assert!(waited(frames, frame_ms) <= 4000.max(frame_ms), "{frame_ms} ms");
+                assert!(waited(frames, frame_ms) + frame_ms > 4000, "{frame_ms} ms");
+            }
+        }
+        // Faster than 64 frames a second the wait is cut at 256 frames, as
+        // before (under four seconds then).
+        assert_eq!(longest_wait(Some(LOOK_MS), 1, || 10), 256);
+        assert_eq!(longest_wait(Some(LOOK_MS), 1, || 0), 256);
+    }
+
+    /// The frames' clock: a mean of the last frames' times, from 50 ms,
+    /// moved only by a later frame; each frame's time counted between 1 and
+    /// 2000 ms.
+    #[test]
+    fn the_frames_clock_follows_the_frames() {
+        let mut clock = FrameClock::new();
+        assert_eq!(clock.tick(10, 1_000), 50);
+        // Passes of the same frame, and an earlier one, change nothing.
+        assert_eq!(clock.tick(10, 1_030), 50);
+        assert_eq!(clock.tick(9, 1_040), 50);
+        assert_eq!(clock, FrameClock { frame: 10, at: 1_000, mean: 50.0 });
+        // Frames of 37 ms: the mean comes to them.
+        let mut now = 1_000;
+        for frame in 11..200 {
+            now += 37;
+            clock.tick(frame, now);
+        }
+        assert_eq!(clock.tick(200, now + 37), 37);
+        // Two frames at once: their mean time each.
+        let before = clock;
+        clock.tick(202, now + 37 + 2 * 37);
+        assert_eq!(clock.mean.round(), before.mean.round());
+        // A frame of ten seconds counts as two.
+        let mut long = FrameClock { frame: 1, at: 0, mean: 50.0 };
+        assert_eq!(long.tick(2, 10_000), (50.0 * 0.9 + 2000.0 * 0.1) as u64);
+        // And none as one millisecond.
+        let mut short = FrameClock { frame: 1, at: 5, mean: 1.0 };
+        assert_eq!(short.tick(2, 5), 1);
     }
 }
