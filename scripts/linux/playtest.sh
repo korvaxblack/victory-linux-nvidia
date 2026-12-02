@@ -110,6 +110,7 @@ placedreads|VICTORY_PLACED_READS=1|two|the same fill done on the card out of the
 storebeside|VICTORY_STORE_BESIDE=1|two|a store that faults is done through a view of our own, with no protection change: protect and faults in the report (013)
 relay0|VICTORY_RELAY_COPY=0|two|the relay fetches on the drawing queue (the launcher sets 1, which a collaborator tree measured slower: 240.5 against 219.8 ms) (013)
 askfirst|VICTORY_ASK_FIRST=1|two|the submission write-watch asking begun beside its planning: ask and preparing in the report (013)
+settleunlocked|VICTORY_SETTLE_UNLOCKED=1|no|korvax: settles from other threads (fence waits, presents, memory values) wait for the relay without holding the submission lock: the submission lock line (what the submitting thread waits), preparing, fps
 tabledlevels|VICTORY_TABLED_LEVELS=1|two|textures read through tables get their larger levels: sharper textures, or new faults (PR 25; 013)
 samplemask0|VICTORY_SAMPLE_MASK=0|two|draws under the sample mask without the pixel program that leaves pixels out: do plants flicker, or objects come and go (013)'
 
