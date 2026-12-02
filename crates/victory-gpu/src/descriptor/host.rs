@@ -488,7 +488,49 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
-/// A 1x1 gray texture, in the place of one that is not there yet.
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`standin_opaque`], for its thread only.
+    static TEST_STANDIN_OPAQUE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the grey stand-in ([`neutral`]) is opaque
+/// (`VICTORY_STANDIN_OPAQUE=1`; off by default: alpha 0x80, as before).
+///
+/// Every byte of the stand-in was 0x80, its alpha too: 0.5, the threshold
+/// alpha-tested foliage (distant trees) is cut at, so such a surface shown
+/// with the stand-in while its texture is on the way could flip in and out
+/// from frame to frame (the lead for the distant-tree flicker). Opaque, it
+/// shows grey instead until its texture is there. A change of the picture,
+/// so off unless asked for.
+///
+/// Ported from Slaktarn700/SlaktarnVI dd0bd32 (Timmybread22,
+/// `VICTORY_ANTI_FLICKER`, its alpha part only: the rest made a shelf stay
+/// black in 2 of 15 runs there; GPL-3.0). Fork review 2026-12-02.
+fn standin_opaque() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_STANDIN_OPAQUE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STANDIN_OPAQUE").is_some_and(|v| v != "0"))
+}
+
+/// The row of 256 bytes [`neutral`]'s one texel (RGBA8, the first four
+/// bytes) is copied from: 0x80 in every byte; with `opaque` every fourth
+/// byte, the alpha, 0xff.
+fn neutral_row(opaque: bool) -> [u8; 256] {
+    let mut row = [0x80; 256];
+    if opaque {
+        for texel in row.chunks_exact_mut(4) {
+            texel[3] = 0xff;
+        }
+    }
+    row
+}
+
+/// A 1x1 gray texture, in the place of one that is not there yet (opaque
+/// with [`standin_opaque`]).
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
     TEXTURE
@@ -499,7 +541,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
             unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
+                std::ptr::copy_nonoverlapping(neutral_row(standin_opaque()).as_ptr(), data, 256);
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -10365,5 +10407,38 @@ mod notice_heap_tests {
             assert_eq!(other.texture_slots_remapped(52), 0);
         }
         TEST_NOTICE_PER_HEAP.set(None);
+    }
+}
+
+/// `VICTORY_STANDIN_OPAQUE` (fork review 2026-12-02): the grey stand-in
+/// made opaque.
+#[cfg(test)]
+mod standin_tests {
+    use super::*;
+
+    /// The row [`neutral`] filled at 718d9145: `write_bytes(data, 0x80, 256)`.
+    fn old_neutral_row() -> [u8; 256] {
+        let mut row = [0u8; 256];
+        // SAFETY: 256 bytes of our own.
+        unsafe { std::ptr::write_bytes(row.as_mut_ptr(), 0x80, 256) };
+        row
+    }
+
+    /// Off (unset or `0`): every byte as before. On: the texel the 1x1
+    /// texture reads (bytes 0 to 3, RGBA8) is the same grey with alpha 1.0
+    /// instead of 0.5, every texel of the row alike, nothing else changed.
+    #[test]
+    fn the_stand_in_is_opaque_only_when_asked() {
+        assert_eq!(neutral_row(false), old_neutral_row());
+        let (old, new) = (old_neutral_row(), neutral_row(true));
+        assert_eq!(old[..4], [0x80, 0x80, 0x80, 0x80], "before: alpha 0.5, the cut of alpha-tested foliage");
+        assert_eq!(new[..4], [0x80, 0x80, 0x80, 0xff]);
+        for (i, (&o, &n)) in old.iter().zip(&new).enumerate() {
+            assert_eq!(n, if i % 4 == 3 { 0xff } else { o }, "byte {i}");
+        }
+        TEST_STANDIN_OPAQUE.set(Some(true));
+        assert!(standin_opaque());
+        assert_eq!(neutral_row(standin_opaque()), new);
+        TEST_STANDIN_OPAQUE.set(None);
     }
 }
