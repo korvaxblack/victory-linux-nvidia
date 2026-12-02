@@ -7991,7 +7991,7 @@ impl Host {
         late_threads();
         if let Some(cut) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            card_steps::cut_for(&runs)
+            walked(|| card_steps::cut_for(&runs))
         } {
             match split(lists, order, cut) {
                 Ok([(lists, order), (more, behind)]) => {
@@ -8278,7 +8278,7 @@ impl Host {
                 blame_stale(&stale);
                 relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
                 crate::watch::ask_once(ranges);
-                stale = stale_under_flights(runs);
+                stale = walked(|| stale_under_flights(runs));
                 if stale.is_empty() {
                     return;
                 }
@@ -8354,7 +8354,7 @@ impl Host {
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
-            && let Some(why) = late_blocked(runs)
+            && let Some(why) = walked(|| late_blocked(runs))
         {
             waited_for_flights = true;
             if relay_exact() && why == WHY_READ {
@@ -8482,7 +8482,7 @@ impl Host {
             // (`crate::watch::guard_ahead`): the refreshes then find it
             // published.
             if crate::watch::guard_batch() {
-                crate::watch::guard_ahead(&guarded_refreshes(runs));
+                crate::watch::guard_ahead(&walked(|| guarded_refreshes(runs)));
             }
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
@@ -8502,7 +8502,7 @@ impl Host {
                 self.settle_stale(&mut submitted, runs, stale, &batch.ranges);
                 settled += settling.elapsed();
             }
-        } else if behind && !stale_under_flights(runs).is_empty() {
+        } else if behind && !walked(|| stale_under_flights(runs)).is_empty() {
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
@@ -8521,8 +8521,11 @@ impl Host {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
+            let preluding = std::time::Instant::now();
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads, this_submission) {
+            let prelude = list.prelude(&uploads, this_submission);
+            FINER[PRELUDE].fetch_add(preluding.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if let Some(prelude) = prelude {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -8556,11 +8559,11 @@ impl Host {
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
-        let picked = crate::picked::declare(runs);
+        let picked = walked(|| crate::picked::declare(runs));
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
-        let declared = declared_writes(runs);
+        let declared = walked(|| declared_writes(runs));
         let card = self.card_before(&declared, &picked, flown);
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
@@ -10851,6 +10854,66 @@ impl std::hash::Hasher for AddressHash {
 /// ([`submit_split_line`]).
 static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
+/// Since the last frame line, nanoseconds of two parts inside the
+/// submitting thread's columns, for `VICTORY_FRAMELOG` (the counters of the
+/// processor plan's first step, 2026-12-02): the lists' preludes made, in
+/// the lists' steps ([`PRELUDE`]); and the walks over every step of a
+/// submission's lists for what depends on those lists alone ([`walked`],
+/// [`WALKS`]). Two clock reads a list and two a walk; nothing else changes.
+static FINER: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+const PRELUDE: usize = 0;
+const WALKS: usize = 1;
+
+/// `walk()`, its time counted in [`FINER`]'s [`WALKS`]: a walk over every
+/// step of a submission's lists for something that depends on those lists
+/// alone (where they are cut for steps done on the card, what they read of
+/// flights' writes, the view memory they guard, the copies stale under
+/// flights, the writes they declare). What a digest made as each list
+/// closes would hold instead (the processor plan's C2). Not counted: the
+/// copies' spans (`ask_finding_ms` has them), the refreshes in front
+/// (inside `refresh_ms`, with their work) and the look at joining parts.
+fn walked<T>(walk: impl FnOnce() -> T) -> T {
+    let began = std::time::Instant::now();
+    let found = walk();
+    FINER[WALKS].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    found
+}
+
+/// [`FINER`] per frame, ms: the preludes, the walks.
+fn finer_line(frames: f64) -> (f64, f64) {
+    let [prelude, walks] = [PRELUDE, WALKS].map(|i| FINER[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+    (prelude, walks)
+}
+
+#[cfg(test)]
+mod walked_tests {
+    use super::*;
+
+    /// A walk counted gives what the walk gives, runs once, and adds its
+    /// time to the walks' count, and to nothing else; with what it holds
+    /// borrowed and given back as it was.
+    #[test]
+    fn a_walk_counted_finds_what_it_found() {
+        let steps: Vec<u64> = (1..=10_000).collect();
+        let mut ran = 0;
+        let before = FINER[WALKS].load(Ordering::Relaxed);
+        let found = walked(|| {
+            ran += 1;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            steps.iter().filter(|s| *s % 7 == 0).count()
+        });
+        assert_eq!((found, ran), (steps.iter().filter(|s| *s % 7 == 0).count(), 1));
+        // (Other tests may add to it, and a frame line may take it: at
+        // least this walk's 2 ms, unless taken meanwhile.)
+        let after = FINER[WALKS].load(Ordering::Relaxed);
+        assert!(after >= before + 2_000_000 || after < before, "{before} -> {after}");
+        // An `Option` and a `Vec` come back as the walks give them.
+        assert_eq!(walked(|| None::<usize>), None);
+        assert_eq!(walked(|| vec![(1usize, 2usize)]), vec![(1, 2)]);
+        assert_ne!(PRELUDE, WALKS);
+    }
+}
+
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
 /// those known to copy nothing, and those done on several threads.
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -12508,7 +12571,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         ownstamps::line(frames);
         late_line(frames);
-        crate::queue::behind_line(frames);
+        let line = crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         let card_clock = card_clock_line(frames, ms);
         two_queues::line(frames);
@@ -12516,6 +12579,7 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         let (split, after_send_ms) = submit_split_line(frames);
+        let (prelude_ms, walks_ms) = finer_line(frames);
         crate::heap::say();
         let wine = crate::wincount::take();
         let counted = crate::wincount::take_counted();
@@ -12553,6 +12617,9 @@ impl Meter {
                     wine,
                     counted,
                     vram_terms: crate::resource::framelog_vram_terms(crate::resource::room_terms(vram)),
+                    line,
+                    prelude_ms,
+                    walks_ms,
                 },
             );
         }

@@ -55,6 +55,19 @@ WAIT_COLUMNS = (
     "frame_ms", "preparing_ms", "copy_ms", "ask_ms", "flights_wait_ms", "gpu_wait_ms",
     "lock_wait_ms", "after_send_ms", "card_idle_ms",
 )
+# The submitting thread's split, ms per frame (framelog.rs COLUMNS; host.rs SPLIT), in the
+# order a submission does its parts: ahead of preparing, preparing, then the send.
+SUBMIT_COLUMNS = (
+    "lock_wait_ms", "plan_ms", "flights_wait_ms", "ask_ms", "ask_finding_ms", "under_flights_ms", "steps_ms",
+    "refresh_ms", "copies_fills_ms", "snapshots_ms", "card_copies_ms", "heaps_ms", "send_ms", "after_send_ms",
+)
+# The processor plan's counters (2026-12-02): two parts inside those columns, the line of
+# submissions and its thread, the title's waits for it and the list threads.
+FINER_COLUMNS = ("prelude_ms", "walks_ms")
+LINE_COLUMNS = (
+    "line_busy_ms", "line_busy_direct_ms", "line_busy_compute_ms", "line_busy_copy_ms", "line_unfold_ms",
+    "line_wait_lists_ms", "title_room_ms", "title_present_ms", "thin_calls", "thin_ms",
+)
 # Wine's wait settings (Proton's own launcher sets all three; play.sh none).
 WINE_SYNC = re.compile(r"(WINEFSYNC|WINEESYNC|WINENTSYNC)=(.*)$")
 
@@ -493,6 +506,7 @@ def report(path, defaults):
     )
 
     out.extend(per_frame(path))
+    out.extend(threads_lines(path))
 
     errors = [text for level, text in messages if level == "ERROR"]
     problems = [line for line in lines if "panicked" in line or "device removed" in line]
@@ -556,6 +570,36 @@ def counted_beside(means, span):
     return out
 
 
+def submitting_lines(means, span):
+    """Lines on the submitting thread's split and on the line of submissions, from a
+    framelog's means: each line whose columns the file has."""
+    has = lambda *names: all(name in means for name in names)  # noqa: E731
+    m = lambda name: f"{means[name]:.1f}"  # noqa: E731
+    out = []
+    if has(*SUBMIT_COLUMNS):
+        steps = f"steps {m('steps_ms')} (refreshes {m('refresh_ms')}, copies and fills {m('copies_fills_ms')}"
+        if has(*FINER_COLUMNS):
+            steps += f", preludes {m('prelude_ms')}"
+        out.append(
+            f"submitting thread ms per frame ({span}): lock {m('lock_wait_ms')}, plan {m('plan_ms')}, flights "
+            f"{m('flights_wait_ms')}, ask {m('ask_ms')} (finding {m('ask_finding_ms')}), under flights "
+            f"{m('under_flights_ms')}, {steps}), snapshots {m('snapshots_ms')}, card copies {m('card_copies_ms')}, "
+            f"heaps {m('heaps_ms')}, send {m('send_ms')}; after send {m('after_send_ms')}"
+            + (f"; walks over the lists' steps {m('walks_ms')} (inside these)" if has(*FINER_COLUMNS) else "")
+        )
+    if has(*LINE_COLUMNS):
+        out.append(
+            f"line of submissions ms per frame ({span}): its thread busy {m('line_busy_ms')} (drawing "
+            f"{m('line_busy_direct_ms')}, compute {m('line_busy_compute_ms')}, copy {m('line_busy_copy_ms')}), taking "
+            f"lists out {m('line_unfold_ms')}, stood for lists being translated {m('line_wait_lists_ms')}; the title "
+            f"waited {m('title_room_ms')} for room, {m('title_present_ms')} at presents; list threads "
+            f"{means['thin_calls']:.0f} calls in {m('thin_ms')} (all threads)"
+        )
+    elif out:
+        out.append("line of submissions: not in this framelog (a build before these columns)")
+    return out
+
+
 # The span of the report's lines per frame: the minute a playtest run ends with.
 REPORT_LAST_S = 60.0
 
@@ -593,7 +637,93 @@ def per_frame(log_path, skip_s=10.0, seconds=60.0, last=REPORT_LAST_S, end_skip=
     waits = [f"{c[: -len('_ms')]} {means[c]:.1f}" for c in WAIT_COLUMNS if c in means]
     if waits:
         out.append(f"ms per frame ({span}): " + ", ".join(waits))
+    out.extend(submitting_lines(means, span))
     return out
+
+
+def read_threads(path):
+    """play.sh's threads file (FRAMES=1): the clock's ticks a second, and per sample its time,
+    the process ("title" or "wineserver"), the thread's id and name, and its processor ticks
+    so far (user and system)."""
+    hz, rows = 100.0, []
+    for line in complete_lines(path):
+        if line.startswith("# hz "):
+            hz = float(line.split()[2])
+            continue
+        parts = line.split(",")
+        if len(parts) != 5 or parts[0] == "at_s":
+            continue
+        try:
+            rows.append((float(parts[0]), parts[1], parts[2], parts[3], int(parts[4])))
+        except ValueError:
+            continue
+    return hz, rows
+
+
+def thread_group(kind, name):
+    """A thread's group in the lines: wineserver's threads as one; else its name, a number at
+    its end made a star (victory-list-3: victory-list-*)."""
+    if kind == "wineserver":
+        return "wineserver"
+    return re.sub(r"\d+$", "*", name) if re.search(r"\D\d+$", name) else name
+
+
+def thread_shares(path, last=REPORT_LAST_S, end_skip=END_SKIP_S):
+    """Per group of threads, the processor over the run's last `last` s, ending `end_skip` s
+    before the title's last sample, in % of one core: (seconds, [(group, threads, all, the
+    busiest one)] busiest group first), or (0, []) with fewer than two samples in the span."""
+    hz, rows = read_threads(path)
+    title = sorted({t for t, kind, *_ in rows if kind == "title"})
+    if not title:
+        return None
+    end = title[-1] - end_skip
+    start = end - last
+    times = sorted({t for t, *_ in rows if start <= t <= end})
+    if len(times) < 2:
+        return 0.0, []
+    seconds = times[-1] - times[0]
+    first, final = {}, {}
+    for t, kind, tid, name, ticks in rows:
+        if not times[0] <= t <= times[-1]:
+            continue
+        key = (kind, tid)
+        first.setdefault(key, (t, ticks, name))
+        final[key] = (t, ticks, name)
+    groups = {}
+    for key, (_, ticks0, _) in first.items():
+        _, ticks1, name = final[key]
+        pct = (ticks1 - ticks0) / hz / seconds * 100.0
+        g = groups.setdefault(thread_group(key[0], name), [0, 0.0, 0.0])
+        g[0] += 1
+        g[1] += pct
+        g[2] = max(g[2], pct)
+    shares = sorted(((name, n, total, most) for name, (n, total, most) in groups.items()), key=lambda g: -g[2])
+    return seconds, shares
+
+
+# Groups named in the report's line; the rest are summed.
+THREAD_GROUPS_SHOWN = 8
+
+
+def threads_lines(log_path, last=REPORT_LAST_S, end_skip=END_SKIP_S):
+    """The report's line on processor time by thread, from the threads file beside a run's log."""
+    if not log_path.endswith(".log") or not os.path.exists(log_path[: -len(".log")] + ".threads.csv"):
+        return ["processor by thread: no threads file beside the log (FRAMES=1 writes it)"]
+    shares = thread_shares(log_path[: -len(".log")] + ".threads.csv", last, end_skip)
+    if shares is None:
+        return ["processor by thread: the title's process was never seen (its name is not the exe's?)"]
+    seconds, groups = shares
+    if not groups:
+        return ["processor by thread: under two samples in the run's last minute"]
+    span = f"last {seconds:.0f} s, ending {end_skip:g} s before the title's end"
+    def one(name, n, total, most):  # noqa: E306
+        return f"{name} {total:.0f}" + (f" ({n} threads, the busiest {most:.0f})" if n > 1 else "")
+    shown = [one(*g) for g in groups[:THREAD_GROUPS_SHOWN]]
+    rest = groups[THREAD_GROUPS_SHOWN:]
+    if rest:
+        shown.append(f"{len(rest)} other groups {sum(g[2] for g in rest):.0f} ({sum(g[1] for g in rest)} threads)")
+    every = sum(g[2] for g in groups)
+    return [f"processor by thread, % of one core ({span}): " + "; ".join(shown) + f"; all {every:.0f} ({every / 100:.1f} cores)"]
 
 
 def main(argv=None):

@@ -20,6 +20,17 @@ code exactly. The other changes are off, each with a run that turns it on.
 - foxhound's `PLANE_SAME` (planes not uploaded again while unchanged). Its model differed from the old code in 48 of 2,000 runs, during video playback. With that mended it still shows a plane a frame late whenever the title writes it after the frame's first use, or lists go out of order: not the same results.
 - VIctory-RDNA's texture-lateness meter (timestamps in the texture queue): later.
 
+**Counters (the processor plan's first step; no switch, nothing changes but what is counted):**
+- New framelog columns, at the end: the line's thread busy (and by queue kind), taking lists out, standing for lists
+  being translated; the title's waits for room and at presents; the list threads' calls and time; the preludes
+  inside the steps; the walks over every step of a submission's lists.
+- `play.sh` with `FRAMES=1` reads each thread's processor time from `/proc` every 5 s (`RUN.threads.csv`): the
+  release build and wineserver included, at no cost inside the process.
+- The report gains three lines: the submitting thread's split, the line of submissions, and processor by thread.
+- What they decide: whether `victory-submit` is the frame's limit (busy near the frame time), whether it waits for
+  the list threads, how big the tail of a submission is (`heaps` + `card copies` + `send`), how big the walks are;
+  on six cores, who takes the cores.
+
 **Runs (with session H's winners folded in first):**
 - the fixes' undo runs in one part, with the base's picture checked for grey stand-ins;
 - `opaquegrey`, `widenv` and `planes` with the picture;

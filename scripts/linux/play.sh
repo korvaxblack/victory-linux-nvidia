@@ -30,7 +30,8 @@
 #                 memory calls, the calls on events and semaphores, the heap's
 #                 calls and the lock waits counted: VICTORY_WINE_COUNT=1), read by
 #                 scripts/bench/frames.py; a Unix path set in either variable
-#                 is handed to Wine as Z:\...
+#                 is handed to Wine as Z:\...; and RUN.threads.csv, each thread's
+#                 processor time every 5 s (VL_THREADS_EVERY), read from /proc
 #   Any VICTORY_*, VKD3D_*, DXVK_*, WINE* variable already set wins over the
 #   defaults below.
 #   PRELOAD=1     instead of a run, `victory preload` over the title's folder: every
@@ -298,6 +299,45 @@ exe_named() {
     env | grep -E '^(VICTORY_|VKD3D_|DXVK_|WINE|__GL_)' | sort | sed 's/^/# /'
 } > "$LOG"
 cd "$(dirname "$VICTORY_EXE")"
+# Processor time by thread, read from outside (FRAMES=1): every 5 s
+# (VL_THREADS_EVERY), the ticks of each thread of the process that runs and of
+# wineserver, as /proc has them, into RUN.threads.csv. Nothing in the process
+# pays for it (the diag build's own table asks Wine for a thread's times at
+# every submission, the release build has none). The report's "processor by
+# thread" line comes from it (frames.py). Only read: nothing is changed.
+sample_threads() {
+    local out="$1" name="$2" every="$3" t kind pid task stat comm
+    local -a f
+    while :; do
+        t="$(date +%s.%N)"
+        for kind in title wineserver; do
+            if [ "$kind" = title ]; then
+                pid="$(pgrep -n -x "$name" 2>/dev/null)" || continue
+            else
+                pid="$(pgrep -n -x wineserver 2>/dev/null)" || continue
+            fi
+            for task in /proc/"$pid"/task/*; do
+                stat="$(cat "$task/stat" 2>/dev/null)" || continue
+                comm="${stat#*(}"
+                comm="${comm%)*}"
+                read -r -a f <<< "${stat##*) }"
+                # utime and stime: fields 14 and 15, the 12th and 13th after the name.
+                [ "${#f[@]}" -gt 12 ] || continue
+                echo "$t,$kind,${task##*/},${comm//,/ },$(( f[11] + f[12] ))"
+            done
+        done
+        sleep "$every"
+    done >> "$out"
+}
+SAMPLER=""
+if [ "${FRAMES:-0}" = 1 ] && command -v pgrep >/dev/null 2>&1; then
+    THREADS="${LOG%.log}.threads.csv"
+    { echo "# hz $(getconf CLK_TCK 2>/dev/null || echo 100)"; echo "at_s,kind,tid,name,ticks"; } > "$THREADS"
+    # (The kernel keeps a process's name to 15 bytes.)
+    exe_name="${VICTORY_EXE##*/}"
+    sample_threads "$THREADS" "${exe_name:0:15}" "${VL_THREADS_EVERY:-5}" &
+    SAMPLER=$!
+fi
 # The run's status, kept for the end: a run that fails or is killed ends the pipe
 # with it, which set -e would turn into the script's end before the report.
 status=0
@@ -305,6 +345,10 @@ if [ "${NET:-0}" = 1 ]; then
     "${CMD[@]}" 2>&1 | tee -a "$LOG" || status="${PIPESTATUS[0]}"
 else
     unshare -rn sh -c 'ip link set lo up 2>/dev/null; exec "$@"' sh "${CMD[@]}" 2>&1 | tee -a "$LOG" || status="${PIPESTATUS[0]}"
+fi
+if [ -n "$SAMPLER" ]; then
+    kill "$SAMPLER" 2>/dev/null || true
+    wait "$SAMPLER" 2>/dev/null || true
 fi
 # What to send back: the run's report, without paths (scripts/bench/frames.py report).
 if command -v python3 >/dev/null 2>&1; then
