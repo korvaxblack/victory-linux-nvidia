@@ -111,8 +111,35 @@ const MEMO_SLOTS: usize = 64;
 
 /// The memo of a new copy of `len` bytes ([`range_memo`]).
 fn memo_for(len: u64) -> Box<[(usize, usize, u64)]> {
-    let slots = if range_memo() && len > 4096 { MEMO_SLOTS } else { 0 };
+    let slots = if memo_made() && len > 4096 { MEMO_SLOTS } else { 0 };
     vec![(0, 0, 0); slots].into_boxed_slice()
+}
+
+/// Whether a copy made now gets a memo: with [`range_memo`] on, or while
+/// `VICTORY_AB` turns it on and off (diagnostics builds, `crate::ab`), so
+/// that a copy made in a phase with it off has its memo in the phases with
+/// it on, and the turns measure the switch and not when copies were made.
+/// What the memo records and what is read from it still go by
+/// [`range_memo`] at each call: with it off, a copy with a memo copies as
+/// one without ([`memo_tests`]). An entry left from before a phase with it
+/// off says what it said when it was written, as the two slots' older
+/// entries do: the range was taken whole after that asking.
+fn memo_made() -> bool {
+    #[cfg(all(feature = "diagnostics", not(test)))]
+    if crate::ab::bit("VICTORY_RANGE_MEMO").is_some() {
+        return true;
+    }
+    #[cfg(test)]
+    if MEMO_MADE_IN_TEST.get() {
+        return true;
+    }
+    range_memo()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`memo_made`] as under `VICTORY_AB`, for this thread's copies.
+    static MEMO_MADE_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The memo's slot of `[from, to)` among `slots` (a power of two, or 0).
@@ -3597,7 +3624,7 @@ thread_local! {
 
 #[cfg(test)]
 mod memo_tests {
-    use super::{Copied, RANGE_MEMO_IN_TEST, memo_for, memo_slot};
+    use super::{Copied, MEMO_MADE_IN_TEST, RANGE_MEMO_IN_TEST, memo_for, memo_slot};
 
     /// With `VICTORY_RANGE_MEMO=1` a range taken whole is still known as
     /// taken after two others took the last and the longest slot; without
@@ -3620,6 +3647,73 @@ mod memo_tests {
             // Another range only: not known.
             assert_eq!(copied.ranged_parts(100, 250), (0, 0));
         }
+        RANGE_MEMO_IN_TEST.set(false);
+    }
+
+    /// Under `VICTORY_AB` (the switch turned on and off while the title runs)
+    /// a copy made with the switch off has its memo all the same. With the
+    /// switch off it records nothing in it and reads nothing from it: the
+    /// copy answers exactly as one with no memo, call for call, over a
+    /// seeded run of takings and lookups. With it on, the memo works, and
+    /// what it recorded before a phase with it off is found again after.
+    #[test]
+    fn a_memo_made_for_the_turns_is_unused_while_the_switch_is_off() {
+        MEMO_MADE_IN_TEST.set(true);
+        RANGE_MEMO_IN_TEST.set(false);
+        let mut turned = Copied { pages: vec![0; 4], ranges: Default::default(), memo: memo_for(1 << 20) };
+        assert_eq!(turned.memo.len(), 64, "made for the turns although the switch is off");
+        MEMO_MADE_IN_TEST.set(false);
+        let mut plain = Copied { pages: vec![0; 4], ranges: Default::default(), memo: memo_for(1 << 20) };
+        assert!(plain.memo.is_empty(), "as before without the turns");
+        // Seeded takings and lookups, the switch off throughout: the same answers.
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for now in 1..4000u64 {
+            let from = next(64) as usize * 64;
+            let to = from + 1 + next(512) as usize;
+            if next(2) == 0 {
+                turned.took_whole(from, to, now);
+                plain.took_whole(from, to, now);
+            }
+            let at = next(64) as usize * 64;
+            let end = at + 1 + next(512) as usize;
+            assert_eq!(turned.ranged_parts(at, end), plain.ranged_parts(at, end), "step {now}");
+            assert_eq!(turned.ranges, plain.ranges);
+        }
+        assert!(turned.memo.iter().all(|e| *e == (0, 0, 0)), "nothing recorded with the switch off");
+        // A phase with it on records and reads; a phase off reads nothing; on again finds what was recorded.
+        RANGE_MEMO_IN_TEST.set(true);
+        turned.took_whole(100, 200, 9000);
+        turned.took_whole(1000, 5000, 9001);
+        turned.took_whole(300, 400, 9002);
+        assert_eq!(turned.ranged_parts(100, 200).1, 9000);
+        RANGE_MEMO_IN_TEST.set(false);
+        assert_eq!(turned.ranged_parts(100, 200).1, 0);
+        turned.took_whole(600, 700, 9003);
+        RANGE_MEMO_IN_TEST.set(true);
+        assert_eq!(turned.ranged_parts(100, 200).1, 9000);
+        assert_eq!(turned.ranged_parts(600, 700).1, 0, "taken while off: not in the memo");
+        RANGE_MEMO_IN_TEST.set(false);
+        // Negative control: a memo that also recorded while off (the slot written then, as a broken `took_whole`
+        // would) answers differently once the switch is on: the check above is what keeps that out.
+        let memo = || vec![(0, 0, 0); 64].into_boxed_slice();
+        let mut right = Copied { pages: vec![0; 4], ranges: Default::default(), memo: memo() };
+        let mut leaky = Copied { pages: vec![0; 4], ranges: Default::default(), memo: memo() };
+        for (from, to, now) in [(100, 200, 5), (1000, 5000, 6), (300, 400, 7)] {
+            right.took_whole(from, to, now);
+            leaky.took_whole(from, to, now);
+            if now == 5 {
+                leaky.memo[memo_slot(100, 200, 64)] = (100, 200, 5);
+            }
+        }
+        RANGE_MEMO_IN_TEST.set(true);
+        assert_eq!(right.ranged_parts(100, 200), (0, 0));
+        assert_ne!(leaky.ranged_parts(100, 200), right.ranged_parts(100, 200));
         RANGE_MEMO_IN_TEST.set(false);
     }
 }
