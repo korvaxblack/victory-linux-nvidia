@@ -179,6 +179,13 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Which title slots show the grey stand-in ([`neutral`]), why, and
+    /// since when, for the frame log's count of them (`crate::standin`):
+    /// set where a slot is given it ([`HostHeap::keep_standin`]), its
+    /// reason told again by the pass ([`HostHeap::texture_slots_told`]),
+    /// cleared by [`HostHeap::keep`] when the slot shows something else, read
+    /// by [`HostHeap::texture_slot_read`]. None of a sampler heap.
+    standin: crate::standin::Slots,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -2870,6 +2877,10 @@ impl HostHeap {
             away: Mutex::default(),
             cast_serials: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            standin: crate::standin::Slots::new(
+                if sampler { 0 } else { count as usize },
+                &crate::standin::COUNTS,
+            ),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3181,8 +3192,14 @@ impl HostHeap {
                     textures.note_served(index, write, frame);
                     textures.recheck(index, write, due, at, print, looks, uploaded);
                 }
-                Told::Later(at, most) => textures.later(index, write, at, most),
-                Told::Held(due) => textures.hold(index, write, due),
+                Told::Later(at, most) => {
+                    self.standin_told(&textures, index, write, crate::standin::Why::Away);
+                    textures.later(index, write, at, most);
+                }
+                Told::Held(due) => {
+                    self.standin_told(&textures, index, write, crate::standin::Why::Room);
+                    textures.hold(index, write, due);
+                }
             }
         }
     }
@@ -3256,12 +3273,32 @@ impl HostHeap {
     /// 4, ... frames, at most `most`.
     pub(crate) fn texture_slot_later(&self, index: u32, write: u64, frame: u64, most: u64) {
         let mut textures = self.queue(super::queue_site::TELL);
+        self.standin_told(&textures, index, write, crate::standin::Why::Away);
         textures.later(index, write, frame, most);
     }
 
     /// See [`TextureQueue::hold`].
     pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
-        self.queue(super::queue_site::TELL).hold(index, write, due);
+        let mut textures = self.queue(super::queue_site::TELL);
+        self.standin_told(&textures, index, write, crate::standin::Why::Room);
+        textures.hold(index, write, due);
+    }
+
+    /// The pass found title slot `index`, handed out with `write`, held
+    /// back by `why` (its memory not there, or no room): for the frame log's
+    /// count of the stand-in (`crate::standin`), why it shows it now, if it
+    /// does and `textures` holds that write still (as `later` and `hold`
+    /// ask). A load of the slot's word, and only then the queue's.
+    fn standin_told(
+        &self,
+        textures: &TextureQueue,
+        index: u32,
+        write: u64,
+        why: crate::standin::Why,
+    ) {
+        if self.standin.shows(index) && textures.same_pos(index, write).is_some() {
+            self.standin.told(index, why, crate::host::coarse_ms);
+        }
     }
 
     /// See [`TextureQueue::room`].
@@ -3623,7 +3660,7 @@ impl HostHeap {
                 }
             }
         }
-        self.unmake(index);
+        self.unmake(index, crate::standin::Why::Away);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
@@ -3689,7 +3726,7 @@ impl HostHeap {
                 self.put(index);
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
-                self.keep(index, kept);
+                self.keep_standin(index, kept, crate::standin::Why::Upload);
             }
             stale
         };
@@ -4024,7 +4061,7 @@ impl HostHeap {
         }
         // (A wait of `texture_slot_gone` begun for this slot is over.)
         self.texture_slot_here(index);
-        self.unmake(index);
+        self.unmake(index, crate::standin::Why::Room);
         true
     }
 
@@ -4039,7 +4076,9 @@ impl HostHeap {
 
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held. Under its lock ([`Made`]).
-    fn unmake(&self, index: u32) {
+    /// `why`: what the frame log counts a stand-in given here as
+    /// (`crate::standin`).
+    fn unmake(&self, index: u32, why: crate::standin::Why) {
         self.quick_is(index, 0);
         self.note_cast_serial(index, None);
         let Some(key) = self.made.get(index) else {
@@ -4059,7 +4098,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.keep(index, kept);
+        self.keep_standin(index, kept, why);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -4072,7 +4111,7 @@ impl HostHeap {
             }
             let _made = self.made.lock(slot);
             if self.made.get(slot) == Some(key) {
-                self.unmake(slot);
+                self.unmake(slot, crate::standin::Why::Stale);
             }
         }
     }
@@ -4084,6 +4123,24 @@ impl HostHeap {
     /// pass would have, for a shader that picks it by index all the same.
     pub(crate) fn texture_slot_tabled(&self, index: u32, read: bool) {
         self.tabled_in(index, read, crate::frame::current());
+    }
+
+    /// [`HostHeap::texture_slot_tabled`] (`read`) of title slot `index` as a
+    /// draw reads it through a table made of the title's slots (the slot
+    /// itself, made by [`HostHeap::mirror`] just before): its first read in
+    /// the frame (by the stamp that tells it) is counted if it shows the
+    /// grey stand-in, for the frame log (`crate::standin`). What is done
+    /// otherwise is `texture_slot_tabled`'s alone.
+    pub(crate) fn texture_slot_read(&self, index: u32) {
+        let frame = crate::frame::current();
+        if let Some(stamp) = self.tabled.get(index as usize) {
+            // (As `tabled_in_as` tells the first read of a frame.)
+            let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+            if stamp.load(std::sync::atomic::Ordering::Relaxed) != now | TABLED_READ {
+                self.standin.read(index, crate::host::coarse_ms);
+            }
+        }
+        self.tabled_in(index, true, frame);
     }
 
     /// [`HostHeap::texture_slot_tabled`] in frame `frame`.
@@ -4619,10 +4676,25 @@ impl HostHeap {
             }
             std::mem::replace(&mut *slot, resource)
         };
+        // Not the stand-in any more, if it was ([`HostHeap::keep_standin`]
+        // gives it after this).
+        self.standin.cleared(index, crate::host::coarse_ms);
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = old {
             crate::host::retire_resource(old);
+        }
+    }
+
+    /// [`HostHeap::keep`] of what [`neutral_for`] made slot `index`: the
+    /// grey stand-in, noted with `why` for the frame log's count of it
+    /// (`crate::standin`), or a null view. What the slot shows is
+    /// [`HostHeap::keep`]'s alone.
+    fn keep_standin(&self, index: u32, standin: Option<ID3D12Resource>, why: crate::standin::Why) {
+        let grey = standin.is_some();
+        self.keep(index, standin);
+        if grey {
+            self.standin.given(index, why, crate::host::coarse_ms());
         }
     }
 
@@ -4641,6 +4713,8 @@ impl HostHeap {
             }
             std::mem::replace(&mut *slot, resource.cloned())
         };
+        // (As [`HostHeap::keep`].)
+        self.standin.cleared(index, crate::host::coarse_ms);
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = old {
@@ -5084,7 +5158,7 @@ impl HostHeap {
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
                     self.clear_twin(index);
-                    self.keep(index, kept);
+                    self.keep_standin(index, kept, crate::standin::Why::Lists);
                 }
                 let late = Some(crate::frame::current());
                 let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late };
@@ -5119,7 +5193,13 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten().or(stand_in));
+            // (The stand-in only where nothing was made: as it waits, or as
+            // the host made no view of it.)
+            let why = if later { crate::standin::Why::Waits } else { crate::standin::Why::Refused };
+            match stand_in {
+                Some(stand_in) => self.keep_standin(index, Some(stand_in), why),
+                None => self.keep(index, kept.flatten()),
+            }
             self.note_cast_serial(index, cast_serial);
             // (Not quick while it may read its source in place: the source
             // can change with no write of the slot, below.)
@@ -5150,7 +5230,12 @@ impl HostHeap {
             let made = kept.is_some();
             self.put(index);
             self.twin_made(index, made && twinned(&view));
-            self.keep(index, kept.flatten().or(stand_in));
+            match stand_in {
+                Some(stand_in) => {
+                    self.keep_standin(index, Some(stand_in), crate::standin::Why::Refused)
+                }
+                None => self.keep(index, kept.flatten()),
+            }
             // (One not made is asked again while it would read its own copy.)
             let noted = if made {
                 cast_serial.or(Some(now))
@@ -7188,6 +7273,86 @@ mod tests {
         assert_eq!(view(5, u32::MAX, 5.5), (2, u32::MAX, 2.5));
         // (Two levels the copy has not.)
         assert_eq!(view(1, 4, 0.0), (0, 2, 0.0));
+    }
+
+    /// The frame log's count of the grey stand-in (`crate::standin`) follows
+    /// what title slots show: given with its reason by `keep_standin` (a
+    /// null view is none), its reason told again by the pass, gone when the
+    /// slot shows something else; a draw's read is counted once a frame.
+    /// (A D3D12 device: Windows CI.)
+    #[test]
+    fn the_stand_in_is_counted_as_slots_show_it() {
+        use crate::standin::Why;
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let view = View::Shader(0, Some([98, 4, 5768, 0, 0, 1, 0, 1, 0, 0]));
+        let grey = neutral_for(&view, heap.at(2));
+        assert!(grey.is_some());
+        heap.keep_standin(2, grey.clone(), Why::Waits);
+        let (why, since) = heap.standin.of(2).unwrap();
+        assert_eq!(why, Why::Waits);
+        // Given again (the same stand-in: `keep` has nothing to change): the
+        // new reason, from when it began.
+        heap.keep_standin(2, grey.clone(), Why::Upload);
+        assert_eq!(heap.standin.of(2), Some((Why::Upload, since)));
+        // Told by the pass of the write the queue holds; not of another.
+        heap.texture_slot_sampled_again(2);
+        let write = heap.queue(crate::descriptor::queue_site::OTHER).entry(2).unwrap().write;
+        heap.texture_slot_held(2, write + 1, 0);
+        assert_eq!(heap.standin.of(2).map(|s| s.0), Some(Why::Upload));
+        heap.texture_slot_held(2, write, 0);
+        assert_eq!(heap.standin.of(2).map(|s| s.0), Some(Why::Room));
+        heap.texture_slots_told(&mut vec![(2, write, 0, Told::Later(1, 4))]);
+        assert_eq!(heap.standin.of(2).map(|s| s.0), Some(Why::Away));
+        // Not of a slot that does not show it, nor a null view.
+        heap.texture_slot_sampled_again(3);
+        let write = heap.queue(crate::descriptor::queue_site::OTHER).entry(3).unwrap().write;
+        heap.texture_slot_held(3, write, 0);
+        heap.keep_standin(3, None, Why::Waits);
+        assert_eq!(heap.standin.of(3), None);
+        // Read: the first read of the frame alone. (No other test reads a
+        // slot that shows the stand-in, or takes the counts; one may move
+        // the frame on between the reads, `crate::frame::test_advance`.)
+        let _ = crate::standin::COUNTS.take();
+        let frame = crate::frame::current();
+        heap.texture_slot_read(2);
+        heap.texture_slot_read(2);
+        heap.texture_slot_read(3);
+        let taken = crate::standin::COUNTS.take();
+        let reads = if crate::frame::current() == frame { 1 } else { taken.reads[1].clamp(1, 2) };
+        assert_eq!(taken.reads, [0, reads, 0, 0, 0, 0, 0]);
+        // Shown something else: no stand-in.
+        heap.keep(2, None);
+        assert_eq!(heap.standin.of(2), None);
+        assert_eq!(heap.kept_in(2), None);
+    }
+
+    /// `texture_slot_read` does what `texture_slot_tabled` does of a read:
+    /// the same stamps, and the same slots left in the queue, over a seeded
+    /// run of writes and reads. (A D3D12 device: Windows CI.)
+    #[test]
+    fn a_counted_read_is_a_tabled_read() {
+        let (Some(a), Some(b)) = (HostHeap::new(false, 64), HostHeap::new(false, 64)) else {
+            return; // no host GPU
+        };
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for step in 0..4_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let index = (x % 64) as u32;
+            if x >> 60 < 6 {
+                a.texture_slot_sampled_again(index);
+                b.texture_slot_sampled_again(index);
+            } else {
+                a.texture_slot_read(index);
+                b.texture_slot_tabled(index, true);
+            }
+            assert_eq!(a.tabled_stamp(index), b.tabled_stamp(index), "step {step}");
+            assert_eq!(a.queued(index), b.queued(index), "step {step}");
+        }
+        assert_eq!(a.texture_slots_due(u64::MAX, 64).0, b.texture_slots_due(u64::MAX, 64).0);
     }
 
     /// 2D textures and arrays have a neutral stand-in, others a null view.
