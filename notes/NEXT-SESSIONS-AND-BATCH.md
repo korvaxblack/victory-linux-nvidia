@@ -1,3 +1,51 @@
+# Session I's batch (built 2026-12-02 while session H runs; from `FORK-SWEEP-2026-12-02.md`)
+
+Every item is tested against a copy of the code before it. The fixes are on, each with an `=0` that restores the old
+code exactly. The other changes are off, each with a run that turns it on.
+
+| Switch | Default | What | Source | Run |
+|---|---|---|---|---|
+| `VICTORY_NOTICE_REVISIT` | on | after the list of memory notices under texture views overflows (32,768), the next pass makes every placed slot due once | klbf 2d4546c | `noticerev0` |
+| `VICTORY_NOTICE_PER_HEAP` | on | the notices in a numbered ring, each view heap with its own cursor (ours let the first heap take them all) | vinividivici 7af243f | `noticeheap0` |
+| `VICTORY_TEXTURE_LOOK_MS` | 4000 | a slot whose memory is away is looked at again about every 4 s by the frame clock, not only every pass or 256 frames (9.5 s at 27 fps, 32 s in the opening cutscene) | VIctory-RDNA d5662ea | `texlook0` |
+| `VICTORY_TEXTURE_RETRY` | on | a texture refused for card memory (`E_OUTOFMEMORY`) is tried again after 500 ms; held back while anything failed for memory in the last 500 ms or while `VICTORY_ROOM_REAL` sees the budget | ruff-lab 92c5eb2 | `texretry0` |
+| `VICTORY_STANDIN_OPAQUE` | off | the 1x1 grey stand-in made opaque (its alpha 0.5 flips alpha-tested foliage in and out) | SlaktarnVI dd0bd32, alpha part | `opaquegrey` |
+| `VICTORY_INDIRECT_WIDE_NV` | off | NVIDIA cards run indirect dispatches wider than 65,535 groups, as AMD cards do; capped at the device's `Max1DDispatchSize` where it answers (log `device_says`) | VIctory-NVIDIA-8GB df405de | `widenv` |
+| `VICTORY_PLANE_LOCKLESS` | off | plane uploads read without the runtime's mapping lock first, kept only when no mapping change overlapped (foxhound's version kept mixed reads in over 100 of 200 test cases) | foxhound `PLANE_PIN` | `planes` |
+| `VICTORY_SMALL_COPY` | off | copies under 1 KiB by SSE2 moves inside the fault range; same bytes and same faults as `rep movsb`, also where the destination begins inside the source | upstream 36c23d49 | `smallcopy` |
+| `VICTORY_FAULT_NO_QUERY` | off | a fault waiting while another thread opens its block trusts a bit that opening set, and asks Windows nothing | foxhound 5126fa3a | `noquery` |
+| `VICTORY_PAGE_ASK` | off | a fault asks about its one page (`QueryWorkingSetEx`) before the region; Wine 9.0 answers it correctly | VIctory-Neo 976ad1b | `pageask` |
+
+**Not taken:**
+- foxhound's `PLANE_SAME` (planes not uploaded again while unchanged). Its model differed from the old code in 48 of 2,000 runs, during video playback. With that mended it still shows a plane a frame late whenever the title writes it after the frame's first use, or lists go out of order: not the same results.
+- VIctory-RDNA's texture-lateness meter (timestamps in the texture queue): later.
+
+**Counters (the processor plan's first step; no switch, nothing changes but what is counted):**
+- New framelog columns, at the end: the line's thread busy (and by queue kind), taking lists out, standing for lists
+  being translated; the title's waits for room and at presents; the list threads' calls and time; the preludes
+  inside the steps; the walks over every step of a submission's lists.
+- `play.sh` with `FRAMES=1` reads each thread's processor time from `/proc` every 5 s (`RUN.threads.csv`): the
+  release build and wineserver included, at no cost inside the process.
+- The report gains three lines: the submitting thread's split, the line of submissions, and processor by thread.
+- What they decide: whether `victory-submit` is the frame's limit (busy near the frame time), whether it waits for
+  the list threads, how big the tail of a submission is (`heaps` + `card copies` + `send`), how big the walks are;
+  on six cores, who takes the cores.
+
+**Runs.** Session H's winners are play.sh defaults (#69). A switch wins only if it beats both the base before it
+and the base2 after it, with the picture fine (the owner's rule, amended 2026-12-02).
+- **Part 1, the picture (7 runs):**
+  - base, `noticeheap0`, `texlook0`, `texretry0`, `opaquegrey`, `widenv`, base2.
+  - The new exe goes into session H's exe folder, so the preload makes only what twin bias and host float change
+    (its marks are kept by the exe's path).
+  - `noticerev0` is left out: no notices were dropped on the RTX 5090 PC in session H, so it cannot differ there.
+- **Part 2, speed, judged inside one run (`VICTORY_AB`, diag build):**
+  - `smallcopy`, `noquery`, `pageask`, `rangememo` and `constonce` already change at run time (`asked_for!`).
+  - `planes` is to be made so, and each switch checked for a change between submissions.
+  - Then `thin3` and `library0` (start-time switches), bracketed by base and base2.
+  - Then the per-draw card timing, for the card-side ranking.
+
+---
+
 # What session G decided, and the next batch (updated 2026-12-01, after session G)
 
 ## Session G's answers (`notes/PLAYTEST-2026-11-30-5090.md`)

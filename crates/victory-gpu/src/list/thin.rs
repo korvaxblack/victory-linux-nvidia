@@ -499,10 +499,11 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         .collect()
 }
 
-/// For the frame-rate line.
-pub(crate) fn line(frames: f64) {
+/// For the frame-rate line; and for `VICTORY_FRAMELOG`: calls translated
+/// per frame, and the ms that took, all threads (zeros without them).
+pub(crate) fn line(frames: f64) -> (f64, f64) {
     if !wanted() || !on() {
-        return;
+        return (0.0, 0.0);
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
@@ -517,6 +518,7 @@ pub(crate) fn line(frames: f64) {
         s[5] / 1000.0,
         in_order()
     );
+    (s[0], s[1] / 1000.0)
 }
 
 #[inline]

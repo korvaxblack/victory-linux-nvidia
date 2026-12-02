@@ -268,6 +268,10 @@ impl<W: Work> Lane<W> {
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
+                // About to stand: whether lists before it are still being
+                // translated ([`WAIT_LISTS`]). Only counted; what it waits
+                // for is as before.
+                let stands = (state.asked == state.served).then(|| (Instant::now(), stands_for_lists(&state.items)));
                 while state.asked == state.served {
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -281,6 +285,9 @@ impl<W: Work> Lane<W> {
                             break;
                         }
                     }
+                }
+                if let Some((began, true)) = stands {
+                    STATS[WAIT_LISTS].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
                 }
                 (state.asked, state.next)
             };
@@ -625,6 +632,12 @@ impl Work for Job {
 
     fn go(self, forced: bool) {
         let began = Instant::now();
+        // The kind of queue the work is for, for its share of [`BUSY`].
+        let kind = match &self {
+            Job::Run(queue, ..) | Job::Joined(queue, ..) => super::kind_of(*queue),
+            Job::Present(..) => Some(DIRECT_LISTS),
+            _ => None,
+        };
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
             Job::Joined(..) => "the line: submissions joined",
@@ -696,7 +709,33 @@ impl Work for Job {
         }
         // (The mark was this submission's alone.)
         crate::heap_marks::set_mark(0);
-        STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let took = began.elapsed().as_micros() as u64;
+        STATS[BUSY].fetch_add(took, Relaxed);
+        if let Some(at) = kind.and_then(busy_by_kind) {
+            STATS[at].fetch_add(took, Relaxed);
+        }
+    }
+}
+
+/// Whether the line, about to stand with nothing free to run, holds a
+/// submission whose lists are still being translated: what the list
+/// threads keep it waiting for ([`WAIT_LISTS`]).
+fn stands_for_lists<W: Work>(items: &VecDeque<Entry<W>>) -> bool {
+    items.iter().any(|e| e.what.folded() && e.what.ask().is_some_and(|ask| !W::met(&ask)))
+}
+
+/// The list types of Direct3D's queues: drawing, compute, copy.
+const DIRECT_LISTS: u32 = 0;
+const COMPUTE_LISTS: u32 = 2;
+const COPY_LISTS: u32 = 3;
+
+/// Where a queue's list type counts its share of [`BUSY`].
+fn busy_by_kind(kind: u32) -> Option<usize> {
+    match kind {
+        DIRECT_LISTS => Some(BUSY_DIRECT),
+        COMPUTE_LISTS => Some(BUSY_COMPUTE),
+        COPY_LISTS => Some(BUSY_COPY),
+        _ => None,
     }
 }
 
@@ -711,8 +750,10 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// threads of the title waited, in microseconds, for room in the line, at a
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present; parts joined; what our thread spent taking the
-/// lists of submissions whose translation was done out of the line.
-static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// lists of submissions whose translation was done out of the line; what
+/// our thread stood waiting for lists still being translated; and what it
+/// worked by the kind of queue the work was for.
+static STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -728,6 +769,14 @@ const JOINED: usize = 10;
 /// Microseconds of [`Lane::unfold`] (the lists detached, new host lists
 /// given to the title's lists), under the line's lock and not in [`BUSY`].
 const UNFOLDING: usize = 11;
+/// Microseconds [`Lane::serve`] stood, nothing free to run, while lists
+/// before it were still being translated ([`stands_for_lists`]).
+const WAIT_LISTS: usize = 12;
+/// Of [`BUSY`]: the work for drawing queues (presents with them), compute
+/// queues and copy queues ([`busy_by_kind`]).
+const BUSY_DIRECT: usize = 13;
+const BUSY_COMPUTE: usize = 14;
+const BUSY_COPY: usize = 15;
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -947,8 +996,11 @@ pub(super) fn present(
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 
-/// For the frame-rate line.
-pub(super) fn line(frames: f64) {
+/// For the frame-rate line; and for `VICTORY_FRAMELOG`: per frame, ms the
+/// thread worked, took lists out of the line, stood for lists being
+/// translated; the title's threads waited for room and at presents; and
+/// what the thread worked by kind of queue.
+pub(super) fn line(frames: f64) -> ([f64; 5], [f64; 3]) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let ms = |i: usize| s[i] / 1000.0 / frames;
     tracing::info!(
@@ -970,6 +1022,22 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
+    tracing::info!(
+        "that thread stood {:.1} ms a frame with nothing free to run while lists before it were being translated; it worked \
+         {:.1} ms for drawing queues (presents with them), {:.1} for compute, {:.1} for copy",
+        ms(WAIT_LISTS),
+        ms(BUSY_DIRECT),
+        ms(BUSY_COMPUTE),
+        ms(BUSY_COPY)
+    );
+    framelog_parts(&s, frames)
+}
+
+/// [`line`]'s numbers for `VICTORY_FRAMELOG`, of the counts `s` (in
+/// [`STATS`]'s order, microseconds) over `frames`: ms a frame.
+fn framelog_parts(s: &[f64], frames: f64) -> ([f64; 5], [f64; 3]) {
+    let ms = |i: usize| s[i] / 1000.0 / frames;
+    ([ms(BUSY), ms(UNFOLDING), ms(WAIT_LISTS), ms(ROOM), ms(AT_PRESENT)], [ms(BUSY_DIRECT), ms(BUSY_COMPUTE), ms(BUSY_COPY)])
 }
 
 #[cfg(test)]
@@ -1260,5 +1328,138 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    /// A job of the counters' tests: a submission whose lists are being
+    /// translated until its flag is set (it unfolds into one that runs), a
+    /// wait for a flag that is not lists, and a submission.
+    enum F {
+        Lists(Arc<std::sync::atomic::AtomicBool>, Log),
+        Wait(Arc<std::sync::atomic::AtomicBool>),
+        Run(Log),
+    }
+
+    impl Work for F {
+        type Ask = Arc<std::sync::atomic::AtomicBool>;
+        fn ask(&self) -> Option<Self::Ask> {
+            match self {
+                F::Lists(flag, _) | F::Wait(flag) => Some(flag.clone()),
+                F::Run(_) => None,
+            }
+        }
+        fn met(ask: &Self::Ask) -> bool {
+            ask.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn shows(&self) -> bool {
+            false
+        }
+        fn runs(&self) -> bool {
+            matches!(self, F::Lists(..) | F::Run(_))
+        }
+        fn folded(&self) -> bool {
+            matches!(self, F::Lists(..))
+        }
+        fn unfold(self) -> Vec<F> {
+            match self {
+                F::Lists(_, log) => vec![F::Run(log)],
+                other => vec![other],
+            }
+        }
+        fn go(self, _forced: bool) {
+            if let F::Run(log) = self {
+                log.lock().unwrap().push("ran".into());
+            }
+        }
+    }
+
+    fn flag(set: bool) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::new(std::sync::atomic::AtomicBool::new(set))
+    }
+
+    fn entry(number: u64, what: F) -> Entry<F> {
+        Entry { number, queue: 1, what, mark: 0 }
+    }
+
+    /// It stands for lists only while one of the submissions it holds is
+    /// folded with lists not yet translated: not for a wait of another
+    /// kind, a submission that runs, or lists that are done.
+    #[test]
+    fn it_stands_for_lists_only_while_lists_are_being_translated() {
+        let log: Log = Default::default();
+        let mut items: VecDeque<Entry<F>> = VecDeque::new();
+        assert!(!stands_for_lists(&items), "an empty line");
+        items.push_back(entry(1, F::Wait(flag(false))));
+        items.push_back(entry(2, F::Run(log.clone())));
+        assert!(!stands_for_lists(&items), "a wait that is not lists, and a submission");
+        items.push_back(entry(3, F::Lists(flag(true), log.clone())));
+        assert!(!stands_for_lists(&items), "lists that are done");
+        let translating = flag(false);
+        items.push_back(entry(4, F::Lists(translating.clone(), log)));
+        assert!(stands_for_lists(&items), "lists being translated, behind others");
+        translating.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!stands_for_lists(&items), "the same lists once they are done");
+    }
+
+    /// The thread's stand is counted in [`WAIT_LISTS`] while it waits for
+    /// lists, and only then: 50 ms at a wait of another kind add nothing,
+    /// 50 ms at lists being translated add most of 50 ms. What it does
+    /// is as before: the submission runs once its lists are done.
+    #[test]
+    fn the_line_counts_the_time_it_stands_for_lists() {
+        let lane: &'static Lane<F> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| lane.serve());
+        let log: Log = Default::default();
+        let at = |s: &AtomicU64| s.load(Relaxed);
+        // (Only this test's jobs fold: no other test adds to it.)
+        let before = at(&STATS[WAIT_LISTS]);
+        let met = flag(false);
+        lane.push(1, [F::Wait(met.clone()), F::Run(log.clone())]);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(at(&STATS[WAIT_LISTS]), before, "a wait that is not lists is not counted");
+        met.store(true, std::sync::atomic::Ordering::SeqCst);
+        lane.wake();
+        while log.lock().unwrap().is_empty() {
+            std::thread::yield_now();
+        }
+        let done = flag(false);
+        lane.push(2, [F::Lists(done.clone(), log.clone())]);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(log.lock().unwrap().len(), 1, "not run before its lists are done");
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        lane.wake();
+        while log.lock().unwrap().len() < 2 {
+            std::thread::yield_now();
+        }
+        let stood = at(&STATS[WAIT_LISTS]) - before;
+        assert!((25_000..2_000_000).contains(&stood), "stood {stood} us of the 50 ms for lists");
+    }
+
+    /// Each list type counts its share of the thread's work in a place of
+    /// its own, inside [`STATS`] and apart from every other count; other
+    /// types count none.
+    #[test]
+    fn each_queue_kind_counts_in_a_place_of_its_own() {
+        let places = [DIRECT_LISTS, COMPUTE_LISTS, COPY_LISTS].map(|k| busy_by_kind(k).unwrap());
+        assert_eq!(places, [BUSY_DIRECT, BUSY_COMPUTE, BUSY_COPY]);
+        let others = [RUNS, PRESENTS, DEPTH, DEEPEST, ROOM, AT_PRESENT, DRAINING, DRAINS, BUSY, FORCED, JOINED, UNFOLDING, WAIT_LISTS];
+        let mut all: Vec<usize> = others.iter().chain(places.iter()).copied().collect();
+        assert!(all.iter().all(|&i| i < STATS.len()));
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), STATS.len(), "every count in a place of its own, and every place a count");
+        // Bundles and the video types are not queues of the title's here.
+        assert!([1, 4, 5, 6, u32::MAX].iter().all(|&k| busy_by_kind(k).is_none()));
+    }
+
+    /// The frame log's numbers are the counts' microseconds as ms a frame,
+    /// each from its own count.
+    #[test]
+    fn the_framelog_parts_are_their_counts_per_frame() {
+        let s: Vec<f64> = (0..STATS.len()).map(|i| 1000.0 * (i as f64 + 1.0)).collect();
+        let (line, kinds) = framelog_parts(&s, 2.0);
+        let per = |i: usize| (i as f64 + 1.0) / 2.0;
+        assert_eq!(line, [per(BUSY), per(UNFOLDING), per(WAIT_LISTS), per(ROOM), per(AT_PRESENT)]);
+        assert_eq!(kinds, [per(BUSY_DIRECT), per(BUSY_COMPUTE), per(BUSY_COPY)]);
     }
 }

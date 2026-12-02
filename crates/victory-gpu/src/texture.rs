@@ -1870,6 +1870,13 @@ fn record_upload(
     }
 }
 
+/// Fills a list's upload buffer (`bytes` at `dst`) with the CPU-written
+/// plane at `at` (`len` bytes of title memory), rows `pitch` bytes apart,
+/// when the list is submitted (`HostList::plane_upload`'s step): once for
+/// each list that uses the plane. With [`plane_lockless`] it is first read
+/// without the runtime's mapping lock ([`plane_unlocked`]); otherwise, and
+/// wherever that read is not kept, with the lock, as before
+/// ([`fill_plane_locked`]).
 fn fill_plane(
     layout: &victory_formats::texture::Layout,
     at: usize,
@@ -1878,15 +1885,115 @@ fn fill_plane(
     bytes: usize,
     pitch: usize,
 ) {
-    let _pin = crate::watch::title_memory_reading();
     // SAFETY: the list owns this full upload allocation until its GPU work completes.
     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
+    let (changes, read) = (crate::watch::changes, crate::host::read_into);
+    if plane_lockless() && plane_unlocked(layout, at, len, out, pitch, changes, read) {
+        return;
+    }
+    fill_plane_locked(layout, at, len, out, pitch);
+}
+
+/// Whether a CPU-written plane ([`Staging::movie_plane`]) is read into its
+/// list's upload buffer without the runtime's mapping lock first
+/// (`VICTORY_PLANE_LOCKLESS=1`; off by default: with the lock, as before).
+///
+/// Ported from readmet3xt-lab/foxhound v0.8 (5126fa3a, readmet3xt-lab,
+/// GPL-3.0-or-later; `VICTORY_PLANE_PIN`, on there), fork review 2026-12-02.
+/// There the thread that submits waited for the lock here behind the
+/// title's remapping of its memory (85 to 375 times a frame while a scene
+/// streams in): 19 waits and 4.9 ms a frame (RTX 4070 SUPER, Windows), gone
+/// with the read without it.
+///
+/// Why such a read, where it is kept, is the read with the lock: it cannot
+/// fault, as `crate::host::read_into` reads through a safe copy or the
+/// kernel, which fail on a page that is away, and the plane is detiled
+/// from our own buffer, never from title memory in place. And the lock
+/// only keeps what title memory shows from changing during the read: every
+/// such change is made between the two steps of `crate::watch::changes`
+/// (odd while one is under way: `crate::watch::title_memory_remapping`). A
+/// read begun at an even count that ends at the same count overlapped no
+/// change, and is what a read holding the lock then would have read. Any
+/// other read is thrown away and made again with the lock. (foxhound keeps
+/// every read that found all its pages; one that a change overlapped can
+/// hold some pages from before it and some from after.)
+fn plane_lockless() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PLANE_LOCKLESS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_LOCKLESS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`plane_lockless`], for its thread only.
+    static TEST_PLANE_LOCKLESS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the plane's rows lie in title memory as the upload buffer has
+/// them, so that one read of `bytes` fills it.
+fn plane_straight(
+    layout: &victory_formats::texture::Layout,
+    len: usize,
+    bytes: usize,
+    pitch: usize,
+) -> bool {
     let mip = &layout.mips[0];
-    if mip.offset == 0
+    mip.offset == 0
         && mip.pitch as usize * layout.desc.element_bytes as usize == pitch
         && bytes <= len
-        && crate::host::read_into(at as *const _, out)
-    {
+}
+
+/// [`fill_plane`]'s read without the runtime's mapping lock
+/// ([`plane_lockless`]): whether `out` now holds what the read with the
+/// lock would have put there. Not if a change of what title memory shows
+/// was under way when it began or began before it ended (`changes`:
+/// `crate::watch::changes`), if a page was not there (`read`:
+/// `crate::host::read_into`), or if the plane could not be detiled: then
+/// the caller reads it with the lock.
+fn plane_unlocked(
+    layout: &victory_formats::texture::Layout,
+    at: usize,
+    len: usize,
+    out: &mut [u8],
+    pitch: usize,
+    changes: impl Fn() -> u64,
+    read: impl Fn(*const u8, &mut [u8]) -> bool,
+) -> bool {
+    // (A diagnostics mode that leaves copies out or makes them plainly,
+    // `crate::copystat::mode`: as before.)
+    #[cfg(feature = "diagnostics")]
+    if crate::copystat::mode() != 0 {
+        return false;
+    }
+    let since = changes();
+    if !since.is_multiple_of(2) {
+        return false;
+    }
+    let bytes = out.len();
+    let whole = if plane_straight(layout, len, bytes, pitch) {
+        read(at as *const u8, out)
+    } else {
+        with_read(len, |buffer| {
+            read(at as *const u8, buffer) && layout.detile(buffer, 0, 0, out, pitch, bytes).is_ok()
+        })
+    };
+    whole && changes() == since
+}
+
+/// [`fill_plane`] with the runtime's mapping lock held, as it always was.
+fn fill_plane_locked(
+    layout: &victory_formats::texture::Layout,
+    at: usize,
+    len: usize,
+    out: &mut [u8],
+    pitch: usize,
+) {
+    let _pin = crate::watch::title_memory_reading();
+    let bytes = out.len();
+    if plane_straight(layout, len, bytes, pitch) && crate::host::read_into(at as *const _, out) {
         return;
     }
     with_read(len, |read| {
@@ -5332,5 +5439,394 @@ mod per_frame_review {
             }
             assert!(released > 500);
         }
+    }
+}
+
+/// Tests of `VICTORY_PLANE_LOCKLESS` (fork review 2026-12-02): the plane's
+/// upload read without the runtime's mapping lock first, against the code
+/// it replaced, kept here as it was.
+#[cfg(test)]
+mod plane_lockless_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree,
+    };
+
+    /// [`fill_plane`] before `VICTORY_PLANE_LOCKLESS`, as it was.
+    fn old_fill_plane(
+        layout: &victory_formats::texture::Layout,
+        at: usize,
+        len: usize,
+        dst: usize,
+        bytes: usize,
+        pitch: usize,
+    ) {
+        let _pin = crate::watch::title_memory_reading();
+        // SAFETY: the list owns this full upload allocation until its GPU work completes.
+        let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
+        let mip = &layout.mips[0];
+        if mip.offset == 0
+            && mip.pitch as usize * layout.desc.element_bytes as usize == pitch
+            && bytes <= len
+            && crate::host::read_into(at as *const _, out)
+        {
+            return;
+        }
+        with_read(len, |read| {
+            crate::host::copy_mapped(read.as_mut_ptr(), at as *const u8, len, false);
+            if let Err(error) = layout.detile(read, 0, 0, out, pitch, bytes) {
+                out.fill(0);
+                once!("could not copy the linear plane into the list's upload buffer: {error:?}");
+            }
+        });
+    }
+
+    /// foxhound's read without the lock (5126fa3a, `fill_plane`): kept
+    /// whenever every page was there. The negative control.
+    fn foxhound_unlocked(
+        layout: &victory_formats::texture::Layout,
+        at: usize,
+        len: usize,
+        out: &mut [u8],
+        pitch: usize,
+        read: impl Fn(*const u8, &mut [u8]) -> bool,
+    ) -> bool {
+        let bytes = out.len();
+        if plane_straight(layout, len, bytes, pitch) {
+            read(at as *const u8, out)
+        } else {
+            with_read(len, |buffer| {
+                read(at as *const u8, buffer)
+                    && layout.detile(buffer, 0, 0, out, pitch, bytes).is_ok()
+            })
+        }
+    }
+
+    /// A seeded xorshift.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    const PAGE: usize = 4096;
+
+    /// Title memory for a test: `pages` pages reserved, those `there` says
+    /// committed and filled from `rng`; given back when dropped.
+    struct Memory {
+        at: *mut u8,
+        pages: usize,
+        there: Vec<bool>,
+    }
+
+    impl Memory {
+        fn new(pages: usize, there: impl Fn(usize) -> bool, rng: &mut Rng) -> Memory {
+            // SAFETY: a reservation of ours; only committed pages are written.
+            unsafe {
+                let at = VirtualAlloc(std::ptr::null(), pages * PAGE, MEM_RESERVE, PAGE_NOACCESS)
+                    .cast::<u8>();
+                assert!(!at.is_null());
+                let there: Vec<bool> = (0..pages).map(there).collect();
+                for (page, _) in there.iter().enumerate().filter(|p| *p.1) {
+                    let to = at.add(page * PAGE);
+                    assert!(!VirtualAlloc(to.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+                    for i in 0..PAGE {
+                        to.add(i).write(rng.next() as u8);
+                    }
+                }
+                Memory { at, pages, there }
+            }
+        }
+
+        /// Writes new bytes into the committed pages from `from` on.
+        fn change(&self, from: usize, rng: &mut Rng) {
+            for page in (from / PAGE)..self.pages {
+                if self.there[page] {
+                    // SAFETY: a committed page of ours.
+                    unsafe {
+                        let to = self.at.add(page * PAGE);
+                        for i in 0..PAGE {
+                            to.add(i).write(rng.next() as u8);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for Memory {
+        fn drop(&mut self) {
+            // SAFETY: our reservation, released whole.
+            unsafe { assert_ne!(VirtualFree(self.at.cast(), 0, MEM_RELEASE), 0) };
+        }
+    }
+
+    /// A plane as `upload_from` hands it to [`fill_plane`]: its layout, the
+    /// title memory's bytes, the upload buffer's bytes and row pitch.
+    struct Plane {
+        layout: victory_formats::texture::Layout,
+        len: usize,
+        bytes: usize,
+        pitch: usize,
+    }
+
+    impl Plane {
+        /// [`old_fill_plane`] of the plane at `at` into `out`.
+        fn old(&self, at: usize, out: &mut [u8]) {
+            let dst = out.as_mut_ptr() as usize;
+            old_fill_plane(&self.layout, at, self.len, dst, self.bytes, self.pitch);
+        }
+
+        /// [`fill_plane`] of the plane at `at` into `out`.
+        fn now(&self, at: usize, out: &mut [u8]) {
+            let dst = out.as_mut_ptr() as usize;
+            fill_plane(&self.layout, at, self.len, dst, self.bytes, self.pitch);
+        }
+    }
+
+    /// A single-level linear R8 plane of seeded size, read straight or
+    /// detiled (a wider row in the upload buffer), with title memory that
+    /// may hold less than the rows (detiled, then refused: zeros), and an
+    /// upload buffer that may be too small to detile into (zeros).
+    fn plane(rng: &mut Rng) -> Plane {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 1 + rng.below(1300) as u32,
+            height: 1 + rng.below(40) as u32,
+            depth: 1,
+            mips: 1,
+            element_bytes: 1,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        };
+        let layout = Layout::new(&desc).expect("a linear R8 plane");
+        let mip = &layout.mips[0];
+        let pitch = match rng.below(6) {
+            0 => mip.pitch as usize + 256,
+            1 if mip.pitch > 256 => mip.pitch as usize - 256,
+            _ => mip.pitch as usize,
+        };
+        let rows = mip.height as usize;
+        let bytes = pitch * rows - usize::from(rng.below(8) == 0);
+        let len = match rng.below(8) {
+            0 => layout.size as usize - 1,
+            1 | 2 => layout.size as usize + 1 + rng.below(3 * PAGE as u64) as usize,
+            _ => layout.size as usize,
+        };
+        Plane {
+            layout,
+            len,
+            bytes,
+            pitch,
+        }
+    }
+
+    /// Title memory holding a plane `len` bytes long at a seeded offset
+    /// into its first page: all there, a page not there, or nothing there.
+    fn memory_for(len: usize, rng: &mut Rng) -> (Memory, usize) {
+        let offset = rng.below(PAGE as u64) as usize;
+        let pages = (offset + len).div_ceil(PAGE) + 1;
+        let away = rng.below(pages as u64) as usize;
+        let memory = match rng.below(4) {
+            0 => Memory::new(pages, |p| p != away, rng),
+            1 => Memory::new(pages, |_| false, rng),
+            _ => Memory::new(pages, |_| true, rng),
+        };
+        (memory, offset)
+    }
+
+    /// The upload buffer after `fill`, which was given one holding `fill`'s
+    /// seeded leftovers.
+    fn filled(bytes: usize, seed: u64, fill: impl FnOnce(&mut [u8])) -> Vec<u8> {
+        let mut rng = Rng(seed | 1);
+        let mut out: Vec<u8> = (0..bytes).map(|_| rng.next() as u8).collect();
+        fill(&mut out);
+        out
+    }
+
+    /// One after the other, with no change of mapping under way, the
+    /// upload buffer holds what it held before, byte for byte, with the
+    /// switch on and off: planes read straight and detiled, all their
+    /// pages there, one page away, none there, the plane refused (zeros).
+    /// Where every page is there the read without the lock is the one
+    /// kept.
+    #[test]
+    fn a_plane_is_read_as_before_with_and_without_the_lock() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let (mut kept, mut cases) = (0, 0);
+        for case in 0..400 {
+            let p = plane(&mut rng);
+            let (memory, offset) = memory_for(p.len, &mut rng);
+            let at = memory.at as usize + offset;
+            let seed = rng.next();
+            let old = filled(p.bytes, seed, |out| p.old(at, out));
+            for on in [None, Some(false), Some(true)] {
+                TEST_PLANE_LOCKLESS.set(on);
+                let new = filled(p.bytes, seed, |out| p.now(at, out));
+                assert!(new == old, "case {case}, switch {on:?}");
+            }
+            TEST_PLANE_LOCKLESS.set(None);
+            // The read without the lock alone, no change under way: kept
+            // where every page it reads is there and the plane detiles.
+            let mut whole = false;
+            let alone = filled(p.bytes, seed, |out| {
+                whole = plane_unlocked(
+                    &p.layout,
+                    at,
+                    p.len,
+                    out,
+                    p.pitch,
+                    || 6,
+                    crate::host::read_into,
+                );
+            });
+            let straight = plane_straight(&p.layout, p.len, p.bytes, p.pitch);
+            let end = offset + if straight { p.bytes } else { p.len };
+            let there = (offset / PAGE..end.div_ceil(PAGE)).all(|page| memory.there[page]);
+            let detiles = straight || {
+                let (tiled, mut linear) = (vec![0u8; p.len], vec![0u8; p.bytes]);
+                p.layout
+                    .detile(&tiled, 0, 0, &mut linear, p.pitch, p.bytes)
+                    .is_ok()
+            };
+            assert_eq!(whole, there && detiles, "case {case}");
+            if whole {
+                assert!(
+                    alone == old,
+                    "case {case}: kept, so as the read with the lock"
+                );
+                kept += 1;
+            }
+            cases += 1;
+        }
+        assert!(
+            kept > 100 && kept < cases,
+            "{kept} of {cases} kept: both ways tried"
+        );
+    }
+
+    /// A read that a change of mapping was under way at, or that one began
+    /// in, is not kept: the plane is read again with the lock and holds
+    /// what that read finds, as it would have. Here the change comes in
+    /// the middle of the read (new bytes from the plane's middle on). The
+    /// negative control, foxhound's read that keeps every read that found
+    /// all its pages, keeps one made of two halves, which neither a read
+    /// before the change nor one after it holds.
+    #[test]
+    fn a_read_a_change_overlapped_is_not_kept() {
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        let mut torn = 0;
+        for case in 0..200 {
+            let p = plane(&mut rng);
+            let offset = rng.below(PAGE as u64) as usize;
+            let pages = (offset + p.len).div_ceil(PAGE) + 1;
+            let memory = Memory::new(pages, |_| true, &mut rng);
+            let at = memory.at as usize + offset;
+            let seed = rng.next();
+            let before = filled(p.bytes, seed, |out| p.old(at, out));
+            // The change: under way from the first read on (odd), or begun
+            // and done in the middle of it.
+            for odd in [true, false] {
+                let epoch = std::cell::Cell::new(if odd { 7 } else { 8 });
+                let calls = std::cell::Cell::new(0);
+                let changed = std::cell::RefCell::new(Rng(seed ^ 0x5555));
+                let read = |from: *const u8, to: &mut [u8]| {
+                    calls.set(calls.get() + 1);
+                    let half = to.len() / 2;
+                    let first = crate::host::read_into(from, &mut to[..half]);
+                    if epoch.get() % 2 == 0 {
+                        epoch.set(epoch.get() + 1);
+                        memory.change(offset + half, &mut changed.borrow_mut());
+                        epoch.set(epoch.get() + 1);
+                    }
+                    // SAFETY: `half` is inside the read.
+                    let rest = crate::host::read_into(unsafe { from.add(half) }, &mut to[half..]);
+                    first && rest
+                };
+                let new = filled(p.bytes, seed, |out| {
+                    let kept =
+                        plane_unlocked(&p.layout, at, p.len, out, p.pitch, || epoch.get(), read);
+                    assert!(!kept, "case {case}, odd {odd}");
+                    fill_plane_locked(&p.layout, at, p.len, out, p.pitch);
+                });
+                let after = filled(p.bytes, seed, |out| p.old(at, out));
+                assert!(
+                    new == after,
+                    "case {case}, odd {odd}: as the read with the lock after it"
+                );
+                if odd {
+                    // Not begun: nothing read, nothing changed.
+                    assert_eq!(calls.get(), 0, "case {case}");
+                    assert!(after == before, "case {case}");
+                    continue;
+                }
+                assert_eq!(calls.get(), 1, "case {case}");
+                // The control, on the same memory and the same change.
+                epoch.set(8);
+                let start = filled(p.bytes, seed, |out| p.old(at, out));
+                let control = filled(p.bytes, seed, |out| {
+                    if !foxhound_unlocked(&p.layout, at, p.len, out, p.pitch, read) {
+                        fill_plane_locked(&p.layout, at, p.len, out, p.pitch);
+                    }
+                });
+                let end = filled(p.bytes, seed, |out| p.old(at, out));
+                if control != start && control != end {
+                    torn += 1;
+                }
+            }
+        }
+        assert!(
+            torn > 100,
+            "the control kept a torn read in only {torn} of 200 cases"
+        );
+    }
+
+    /// What the read without the lock is checked against, in the runtime
+    /// itself: while a change of what title memory shows is under way
+    /// (`crate::watch::title_memory_remapping`), `crate::watch::changes` is
+    /// odd and stays so, and the read is not even begun; it is even again
+    /// once the change is done.
+    #[test]
+    fn while_a_change_is_under_way_nothing_is_read_without_the_lock() {
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let p = plane(&mut rng);
+        let memory = Memory::new(p.len.div_ceil(PAGE) + 1, |_| true, &mut rng);
+        let at = memory.at as usize;
+        let before = crate::watch::changes();
+        {
+            let _changing = crate::watch::title_memory_remapping();
+            let during = crate::watch::changes();
+            assert_eq!(during % 2, 1);
+            assert!(during > before);
+            let read = std::cell::Cell::new(false);
+            let mut out = vec![0x77u8; p.bytes];
+            let reader = |from: *const u8, to: &mut [u8]| {
+                read.set(true);
+                crate::host::read_into(from, to)
+            };
+            assert!(!plane_unlocked(
+                &p.layout,
+                at,
+                p.len,
+                &mut out,
+                p.pitch,
+                crate::watch::changes,
+                reader
+            ));
+            assert!(!read.get() && out.iter().all(|&b| b == 0x77));
+            assert_eq!(crate::watch::changes(), during);
+        }
+        assert!(crate::watch::changes() >= before + 2);
     }
 }

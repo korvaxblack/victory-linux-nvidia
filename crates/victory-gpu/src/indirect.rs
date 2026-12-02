@@ -273,15 +273,107 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// its last 1,905 tiles, the lowest of the picture. The console runs what it
 /// is asked (its dispatch counts are 32 bits), and so does an AMD card, whose
 /// dispatch packets and group numbers are the same; D3D12 does not look at
-/// indirect counts. Other cards stay at 65,535.
-fn widest(amd: bool) -> u32 {
+/// indirect counts. An NVIDIA card runs them where [`wide_nv`] asks it to;
+/// other cards stay at 65,535.
+fn widest(vendor: Option<u32>, max_1d: Option<u32>) -> u32 {
     let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
-    if amd && on { 1 << 20 } else { 65_535 }
+    widest_for(vendor, on, wide_nv(), max_1d)
 }
 
-/// Whether `device` is an AMD card's.
-pub(crate) fn amd(device: &ID3D12Device) -> bool {
-    vendor(device) == Some(0x1002)
+/// The PCI vendors [`widest`] tells apart.
+const AMD: u32 = 0x1002;
+const NVIDIA: u32 = 0x10DE;
+
+/// [`widest`] of the card's `vendor`, whether `VICTORY_INDIRECT_WIDE` leaves
+/// it `on`, whether [`wide_nv`] asks for NVIDIA cards (`nv`), and the most
+/// groups in x the device says a dispatch runs ([`max_1d_dispatch`]; asked
+/// only then). With `nv` false it is what it always was: 2^20 on an AMD card
+/// that is on, else 65,535. With `nv`, an NVIDIA card that is on runs up to
+/// 2^20, or up to what the device says if that is less (never below 65,535).
+fn widest_for(vendor: Option<u32>, on: bool, nv: bool, max_1d: Option<u32>) -> u32 {
+    match vendor {
+        Some(AMD) if on => 1 << 20,
+        Some(NVIDIA) if on && nv => max_1d.map_or(1 << 20, |most| most.clamp(65_535, 1 << 20)),
+        _ => 65_535,
+    }
+}
+
+/// [`widest`] for `device`'s card. The device is asked for its own limit
+/// ([`max_1d_dispatch`]) only where the answer counts: an NVIDIA card with
+/// [`wide_nv`]; that answer is said once.
+fn widest_on(device: &ID3D12Device) -> u32 {
+    let vendor = vendor(device);
+    let nv = vendor == Some(NVIDIA) && wide_nv();
+    let max_1d = if nv { max_1d_dispatch(device) } else { None };
+    let widest = widest(vendor, max_1d);
+    if nv {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                widest,
+                device_says = ?max_1d,
+                "indirect dispatches on this NVIDIA card run up to this many groups in x (VICTORY_INDIRECT_WIDE_NV=1)"
+            );
+        });
+    }
+    widest
+}
+
+/// Whether an NVIDIA card runs the title's indirect dispatches of more than
+/// 65,535 groups in x as an AMD card does ([`widest`]):
+/// `VICTORY_INDIRECT_WIDE_NV=1`; off by default (each is cut to 65,535, as
+/// before). `VICTORY_INDIRECT_WIDE=0` keeps them cut on every card.
+///
+/// Ported from Gonzamen/VIctory-NVIDIA-8GB df405de (fox-5090, GPL-3.0;
+/// fork review 2026-12-02), where it is on: there an RTX 5090 under Windows
+/// ran every group of 67,440, 115,200 and 2^20, each under its own number
+/// (`card_runs_wide_indirect_dispatches`), and the cut had left the tiles
+/// it dropped with an earlier frame's light. That fork tells the card by
+/// its PCI vendor alone. Under vkd3d-proton the bound that counts is
+/// Vulkan's `maxComputeWorkGroupCount[0]` (vkd3d-proton passes an indirect
+/// dispatch's counts to `vkCmdDispatchIndirect` as they are), 2^31 - 1 on
+/// NVIDIA's driver; D3D12 tells it only through `Max1DDispatchSize`
+/// (OPTIONS22), which vkd3d-proton fills from that very limit and which is
+/// asked here ([`max_1d_dispatch`]): where the device answers, the widest is
+/// no more than it says. As on an AMD card, a record wider than 65,535 whose
+/// whole count is past 2^20 groups then runs empty, where it ran cut to
+/// 65,535 in x. Off by default: it is a change to what the card is asked to
+/// run, and this stack has not run it yet.
+fn wide_nv() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WIDE_NV.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WIDE_NV").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`wide_nv`], for its thread only.
+    static TEST_WIDE_NV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The D3D12 feature `D3D12_FEATURE_D3D12_OPTIONS22`, newer than the
+/// `windows` crate. What it fills (`D3D12_FEATURE_DATA_D3D12_OPTIONS22`) is
+/// four words: two BOOLs, then `Max1DDispatchSize` and
+/// `Max1DDispatchMeshSize`.
+const OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
+
+/// The most groups in x the device says one dispatch runs
+/// (`Max1DDispatchSize`), if it says: a runtime that does not know the
+/// question refuses it.
+fn max_1d_dispatch(device: &ID3D12Device) -> Option<u32> {
+    let mut words = [0u32; 4];
+    // SAFETY: plain data of the size the feature fills.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            OPTIONS22,
+            words.as_mut_ptr().cast(),
+            size_of_val(&words) as u32,
+        )
+    };
+    asked.is_ok().then_some(words[2]).filter(|&most| most != 0)
 }
 
 /// The PCI vendor of `device`'s adapter, as DXGI reports it (under Proton, NVIDIA's only where
@@ -309,7 +401,17 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    make_with(device, source, widest_on(device))
+}
+
+/// The text the clamp is compiled from: `source` after what it is told.
+fn clamp_text(source: &str, widest: u32, rest: u32) -> String {
+    format!("#define WIDEST {widest}u\n#define REST {rest}\n{source}")
+}
+
+/// [`make_from`] with `widest` given.
+fn make_with(device: &ID3D12Device, source: &str, widest: u32) -> windows::core::Result<Clamp> {
+    let source = &clamp_text(source, widest, rest());
     // The system's compiler, else DXC (`crate::hlsl`): Wine's builtin
     // d3dcompiler_47 refuses this shader's raw buffer loads, and without it
     // every indirect draw and dispatch is dropped (kc/nvidia).
@@ -3019,9 +3121,387 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         sig.unwrap()
     }
 
-    /// An AMD card runs every group of an indirect dispatch of more than
-    /// 65,535, each under its own number: the title's tile lists
-    /// ([`widest`]), clamped one by one and in a batch. Others are not asked.
+    /// [`widest`] before `VICTORY_INDIRECT_WIDE_NV`, as it was.
+    fn old_widest(amd: bool) -> u32 {
+        let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
+        if amd && on { 1 << 20 } else { 65_535 }
+    }
+
+    /// The text [`make_from`] compiled before `VICTORY_INDIRECT_WIDE_NV`, as
+    /// it was (`amd`: whether the device was an AMD card's).
+    fn old_make_from_text(amd: bool, source: &str) -> String {
+        format!(
+            "#define WIDEST {}u\n#define REST {}\n{source}",
+            old_widest(amd),
+            rest()
+        )
+    }
+
+    /// What the clamps do with a dispatch record (`SOURCE`'s kind 2, and
+    /// `batch::SOURCE`'s) whose cost fits the budget, compiled with
+    /// `widest`.
+    fn dispatch_model([x, y, z]: [u32; 3], widest: u32) -> [u32; 3] {
+        const GROUPS: u32 = 1 << 20;
+        let x = x.min(if x <= widest { widest } else { 65_535 });
+        let (y, z) = (y.min(65_535), z.min(65_535));
+        if (y != 0 && x > GROUPS / y) || (z != 0 && x * y > GROUPS / z) {
+            [0, 0, 0]
+        } else {
+            [x, y, z]
+        }
+    }
+
+    /// A seeded xorshift.
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Vendors to ask about: none, AMD, NVIDIA, Intel, Microsoft's software
+    /// adapter, and others.
+    const VENDORS: [Option<u32>; 7] = [
+        None,
+        Some(AMD),
+        Some(NVIDIA),
+        Some(0x8086),
+        Some(0x1414),
+        Some(0),
+        Some(u32::MAX),
+    ];
+
+    /// Answers a device may give to [`max_1d_dispatch`].
+    fn max_1d_answers(state: &mut u64) -> Vec<Option<u32>> {
+        let mut answers = vec![
+            None,
+            Some(1),
+            Some(65_534),
+            Some(65_535),
+            Some(65_536),
+            Some(100_000),
+            Some((1 << 20) - 1),
+            Some(1 << 20),
+            Some((1 << 20) + 1),
+            Some(i32::MAX as u32),
+            Some(u32::MAX),
+        ];
+        answers.extend((0..40).map(|_| Some(xorshift(state) as u32 >> (xorshift(state) % 32))));
+        answers
+    }
+
+    /// Without `VICTORY_INDIRECT_WIDE_NV` every card's widest is what it
+    /// was, whatever the card, `VICTORY_INDIRECT_WIDE` and the device's own
+    /// answer; so the clamps are compiled from the very text they were, and
+    /// every record is clamped as before.
+    #[test]
+    fn without_wide_nv_every_clamp_is_compiled_as_before() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let answers = max_1d_answers(&mut state);
+        for vendor in VENDORS {
+            for on in [false, true] {
+                for &max_1d in &answers {
+                    let old = if vendor == Some(0x1002) && on {
+                        1 << 20
+                    } else {
+                        65_535
+                    };
+                    assert_eq!(
+                        widest_for(vendor, on, false, max_1d),
+                        old,
+                        "{vendor:?} {on} {max_1d:?}"
+                    );
+                }
+            }
+        }
+        // As the process has it (CI sets neither switch), through the
+        // switch's own reading and with the switch told off.
+        for choice in [None, Some(false)] {
+            TEST_WIDE_NV.set(choice);
+            if choice.is_none() && wide_nv() {
+                continue;
+            }
+            for vendor in VENDORS {
+                for &max_1d in &answers {
+                    let amd = vendor == Some(0x1002);
+                    assert_eq!(widest(vendor, max_1d), old_widest(amd));
+                    for source in [SOURCE, batch::SOURCE] {
+                        assert_eq!(
+                            clamp_text(source, widest(vendor, max_1d), rest()),
+                            old_make_from_text(amd, source)
+                        );
+                    }
+                }
+            }
+        }
+        TEST_WIDE_NV.set(None);
+    }
+
+    /// With `VICTORY_INDIRECT_WIDE_NV=1` an NVIDIA card's widest is 2^20,
+    /// or what the device says if less (never below 65,535); every other
+    /// card's, and an NVIDIA card's with `VICTORY_INDIRECT_WIDE=0`, is as
+    /// before. The title's tile list of 67,440 ran 65,535 groups before
+    /// on an NVIDIA card and runs whole now. A record changes only where
+    /// its x was cut to 65,535 before and is not now: it runs as asked in
+    /// x, or, its whole count past 2^20 groups, runs empty (as on an AMD
+    /// card).
+    #[test]
+    fn wide_nv_widens_nvidia_cards_alone() {
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        let answers = max_1d_answers(&mut state);
+        for vendor in VENDORS {
+            for on in [false, true] {
+                for &max_1d in &answers {
+                    let old = widest_for(vendor, on, false, max_1d);
+                    let new = widest_for(vendor, on, true, max_1d);
+                    if vendor == Some(NVIDIA) && on {
+                        assert_eq!(
+                            new,
+                            max_1d.map_or(1 << 20, |m| m.clamp(65_535, 1 << 20)),
+                            "{max_1d:?}"
+                        );
+                        assert!((65_535..=1 << 20).contains(&new));
+                    } else {
+                        assert_eq!(new, old, "{vendor:?} {on} {max_1d:?}");
+                    }
+                }
+            }
+        }
+        let (before, now) = (
+            widest_for(Some(NVIDIA), true, false, None),
+            widest_for(Some(NVIDIA), true, true, None),
+        );
+        assert_eq!((before, now), (65_535, 1 << 20));
+        assert_eq!(
+            dispatch_model([67_440, 1, 1], before),
+            [65_535, 1, 1],
+            "the last 1,905 tiles were lost"
+        );
+        assert_eq!(dispatch_model([67_440, 1, 1], now), [67_440, 1, 1]);
+        assert_eq!(dispatch_model([115_200, 1, 1], now), [115_200, 1, 1]);
+        assert_eq!(
+            dispatch_model([(1 << 20) + 1, 1, 1], now),
+            [65_535, 1, 1],
+            "past 2^20 still cut"
+        );
+        // Which records change: those whose x was cut to 65,535 and now
+        // fits, nothing else.
+        let edges = [
+            0,
+            1,
+            2,
+            15,
+            16,
+            17,
+            65_534,
+            65_535,
+            65_536,
+            67_440,
+            99_999,
+            100_000,
+            100_001,
+            115_200,
+            (1 << 20) - 1,
+            1 << 20,
+            (1 << 20) + 1,
+            1 << 24,
+            u32::MAX,
+        ];
+        let mut records: Vec<[u32; 3]> = Vec::new();
+        for x in edges {
+            for y in [0, 1, 2, 15, 16, 17, 65_535, 65_536, u32::MAX] {
+                for z in [0, 1, 2, 65_535, u32::MAX] {
+                    records.push([x, y, z]);
+                }
+            }
+        }
+        for _ in 0..5000 {
+            let r = |s: &mut u64| match xorshift(s) % 4 {
+                0 => xorshift(s) as u32,
+                1 => xorshift(s) as u32 % (1 << 21),
+                2 => xorshift(s) as u32 % 64,
+                _ => 65_535 + (xorshift(s) as u32 % 3) - 1,
+            };
+            records.push([r(&mut state), r(&mut state), r(&mut state)]);
+        }
+        for &max_1d in &answers {
+            let now = widest_for(Some(NVIDIA), true, true, max_1d);
+            for &g in &records {
+                let (old, new) = (dispatch_model(g, before), dispatch_model(g, now));
+                if g[0] <= 65_535 || g[0] > now {
+                    assert_eq!(old, new, "{g:?} up to {now}");
+                    continue;
+                }
+                // Cut to 65,535 in x before, not now: the record runs as
+                // asked in x, or, its whole count past 2^20 groups, runs
+                // empty (as on an AMD card).
+                let (x, y, z) = (
+                    u64::from(g[0]),
+                    u64::from(g[1].min(65_535)),
+                    u64::from(g[2].min(65_535)),
+                );
+                let past = (y != 0 && x * y > 1 << 20) || (z != 0 && x * y * z > 1 << 20);
+                if past {
+                    assert_eq!(new, [0, 0, 0], "{g:?} up to {now}");
+                } else {
+                    assert_eq!(
+                        (old, new),
+                        ([65_535, y as u32, z as u32], [g[0], y as u32, z as u32]),
+                        "{g:?} up to {now}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// On the software adapter (in CI): the clamp of one execution and the
+    /// batched clamp, compiled with each widest [`widest_for`] gives
+    /// (65,535 as before; 2^20; a device's answer between), bound dispatch
+    /// records exactly as [`dispatch_model`] says. What runs on a card is
+    /// for [`card_runs_wide_indirect_dispatches`]; this is the compiled
+    /// clamps' arithmetic for the widths the switch picks.
+    #[test]
+    fn warp_dispatch_records_clamp_as_the_model_says() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut records: Vec<[u32; 3]> = Vec::new();
+        for x in [
+            0,
+            1,
+            65_535,
+            65_536,
+            67_440,
+            99_999,
+            100_000,
+            100_001,
+            115_200,
+            (1 << 20) - 1,
+            1 << 20,
+            (1 << 20) + 1,
+            u32::MAX,
+        ] {
+            for (y, z) in [
+                (0, 1),
+                (1, 1),
+                (1, 0),
+                (2, 1),
+                (15, 1),
+                (16, 1),
+                (17, 1),
+                (1, 16),
+                (1, 17),
+                (65_535, 1),
+                (65_536, 1),
+                (u32::MAX, u32::MAX),
+            ] {
+                records.push([x, y, z]);
+            }
+        }
+        for _ in 0..100 {
+            let x = 65_000 + xorshift(&mut state) as u32 % (1 << 20);
+            let y = 1 + xorshift(&mut state) as u32 % 3;
+            records.push([x, y, 1]);
+        }
+        let n = records.len();
+        let (src, src_ptr, src_gpu) = warp.shared_buffer(12 * n as u64);
+        for (i, r) in records.iter().enumerate() {
+            for (w, word) in r.iter().enumerate() {
+                // SAFETY: `n` records of 12 bytes.
+                unsafe { src_ptr.cast::<u32>().add(3 * i + w).write_volatile(*word) };
+            }
+        }
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256 * n as u64);
+        let table_bytes = batch::TABLE.next_multiple_of(256);
+        let (_tables, tables_ptr, tables_gpu) = warp.shared_buffer(table_bytes * n as u64);
+        let (back, back_ptr, _) = warp.shared_buffer(12 * n as u64);
+        let dst = warp.default_uav(64 << 10);
+        for widest in [65_535u32, 100_000, 1 << 20] {
+            let one =
+                make_with(&warp.device, SOURCE, widest).expect("the clamp must compile on WARP");
+            let batched = make_with(&warp.device, batch::SOURCE, widest)
+                .expect("the batched clamp must compile on WARP");
+            for in_batch in [false, true] {
+                // SAFETY: mapped buffers, which nothing reads yet.
+                unsafe {
+                    std::ptr::write_bytes(budget_ptr, 0, 256 * n);
+                    std::ptr::write_bytes(back_ptr, 0xEE, 12 * n);
+                }
+                let mut tables = Vec::new();
+                for i in 0..n {
+                    let budget = budget_gpu + 256 * i as u64;
+                    let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
+                    if in_batch {
+                        let at = table_bytes * i as u64;
+                        batch::record(
+                            &batched,
+                            &warp.list,
+                            to,
+                            budget,
+                            [src_gpu; 4],
+                            tables_gpu + at,
+                        );
+                        // SAFETY: this pass's own table in the mapping; the
+                        // list has not run.
+                        let mut table = unsafe {
+                            batch::Table::new(tables_ptr.add(at as usize), 0, [1, 0, 0, 0])
+                        };
+                        assert_eq!(table.place(1, 12 * i as u64, 2), Some(0));
+                        tables.push(table);
+                    } else {
+                        assert!(record_clamp_as(
+                            &one,
+                            &warp.list,
+                            to,
+                            budget,
+                            (&src, 12 * i as u64),
+                            None,
+                            (2, 12, 1),
+                            false
+                        ));
+                    }
+                    // SAFETY: an open list; the record is readable as arguments.
+                    unsafe {
+                        warp.list.ResourceBarrier(&[transition(
+                            &dst,
+                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                        warp.list
+                            .CopyBufferRegion(&back, 12 * i as u64, &dst, 0, 12);
+                        warp.list.ResourceBarrier(&[transition(
+                            &dst,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        )]);
+                    }
+                }
+                warp.submit_and_wait();
+                drop(tables);
+                for (i, &g) in records.iter().enumerate() {
+                    // SAFETY: the list has run; mapped words.
+                    let got: [u32; 3] = std::array::from_fn(|w| unsafe {
+                        back_ptr.cast::<u32>().add(3 * i + w).read_volatile()
+                    });
+                    assert_eq!(
+                        got,
+                        dispatch_model(g, widest),
+                        "{g:?} with widest {widest}, batched {in_batch}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An AMD card, and an NVIDIA card with [`wide_nv`] (switched on here),
+    /// runs every group of an indirect dispatch of more than 65,535, each
+    /// under its own number: the title's tile lists ([`widest`]), clamped
+    /// one by one and in a batch. Others are not asked. On the first
+    /// hardware adapter, so skipped where there is none (CI); under Wine
+    /// the card is driven through vkd3d-proton. (After
+    /// Gonzamen/VIctory-NVIDIA-8GB df405de, fox-5090, GPL-3.0, where it
+    /// passed on an RTX 5090 under Windows.)
     #[test]
     fn card_runs_wide_indirect_dispatches() {
         const CS: &str = r#"
@@ -3037,17 +3517,20 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     seen.InterlockedAdd(16 + group.x * 4, 1, was);
 }
 "#;
+        // (Before the harness: its clamp is compiled with it.)
+        TEST_WIDE_NV.set(Some(true));
         let Some(mut gpu) = WarpHarness::on(false) else {
             return;
         };
-        if !amd(&gpu.device) || widest(true) == 65_535 {
+        let widest = widest_on(&gpu.device);
+        if widest == 65_535 {
             return;
         }
         let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");
         let pass = make_from(&gpu.device, batch::SOURCE).expect("the batched clamp must compile");
         let sig = gpu.signature(2, 12);
         for asked in [67_440u32, 115_200, 1 << 20, (1 << 20) + 1] {
-            let runs = if asked > 1 << 20 { 65_535 } else { asked };
+            let runs = if asked > widest { 65_535 } else { asked };
             for batched in [false, true] {
                 let (src, src_ptr, src_gpu) = gpu.shared_buffer(1024);
                 let (_budget, budget_ptr, budget_gpu) = gpu.shared_buffer(256);

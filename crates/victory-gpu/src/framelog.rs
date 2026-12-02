@@ -209,6 +209,33 @@ pub(crate) struct Counted {
     pub(crate) refresh_asked: u64,
 }
 
+/// The line of submissions and the thread that serves it
+/// (`crate::queue::behind_line`), per frame: what tells whether that one
+/// thread is the frame's limit, or waits for the list threads or the title
+/// (the counters of the processor plan's first step, 2026-12-02). Zeros
+/// without the line (`VICTORY_ASYNC_SUBMIT`, or the list threads).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Line {
+    /// The thread worked on what the line held, ms; and, not in that,
+    /// took translated lists out of it under its lock.
+    pub(crate) busy_ms: f64,
+    pub(crate) unfold_ms: f64,
+    /// It stood, nothing free to run, while lists before it were still
+    /// being translated, ms.
+    pub(crate) wait_lists_ms: f64,
+    /// Threads of the title waited for room in the line, and at presents
+    /// for the present before to be sent, ms.
+    pub(crate) title_room_ms: f64,
+    pub(crate) title_present_ms: f64,
+    /// The list threads (`crate::list::thin`): calls translated, and the
+    /// ms that took, all threads.
+    pub(crate) thin_calls: f64,
+    pub(crate) thin_ms: f64,
+    /// Of `busy_ms`, by the kind of queue the work was for: drawing (the
+    /// presents with it), compute, copy, ms.
+    pub(crate) busy_by_kind: [f64; 3],
+}
+
 /// What the frame meter measured over one window. Times are ms and sizes
 /// MB per frame unless the name says otherwise.
 #[derive(Clone, Debug, Default)]
@@ -255,12 +282,20 @@ pub(crate) struct Window {
     pub(crate) vram_terms: [u64; 4],
     /// Counted beside the kernel calls on memory, over the window.
     pub(crate) counted: Counted,
+    /// The line of submissions and its thread.
+    pub(crate) line: Line,
+    /// Of the submitting thread's lists' steps (`steps_ms`): the lists'
+    /// preludes made (their barriers and uploads). And the time it walked
+    /// every step of a submission's lists to learn what depends on the
+    /// lists alone, inside other columns (`crate::host::walked`).
+    pub(crate) prelude_ms: f64,
+    pub(crate) walks_ms: f64,
 }
 
 /// The columns of `VICTORY_FRAMELOG`, in order. `at_s` is the end of the
 /// window, in seconds since the log's first window began. New ones are
 /// added at the end only ([`RELEASED`] in the tests).
-pub(crate) const COLUMNS: [&str; 79] = [
+pub(crate) const COLUMNS: [&str; 91] = [
     "at_s",
     "frames",
     "fps",
@@ -344,6 +379,19 @@ pub(crate) const COLUMNS: [&str; 79] = [
     "guards_wait_ms",
     // What the refreshes were asked to bring up to date (`copy_mb`: what they copied).
     "refresh_asked_mb",
+    // The line of submissions ([`Line`]), then two parts inside the submitting thread's columns.
+    "line_busy_ms",
+    "line_unfold_ms",
+    "line_wait_lists_ms",
+    "title_room_ms",
+    "title_present_ms",
+    "thin_calls",
+    "thin_ms",
+    "prelude_ms",
+    "walks_ms",
+    "line_busy_direct_ms",
+    "line_busy_compute_ms",
+    "line_busy_copy_ms",
 ];
 
 impl Window {
@@ -443,6 +491,19 @@ impl Window {
             c.locks[3].1 / frames,
             // As `copy_mb`: millions of bytes.
             c.refresh_asked as f64 / 1e6 / frames,
+            // Per frame already (`crate::queue::behind_line`, the frame line's split).
+            self.line.busy_ms,
+            self.line.unfold_ms,
+            self.line.wait_lists_ms,
+            self.line.title_room_ms,
+            self.line.title_present_ms,
+            self.line.thin_calls,
+            self.line.thin_ms,
+            self.prelude_ms,
+            self.walks_ms,
+            self.line.busy_by_kind[0],
+            self.line.busy_by_kind[1],
+            self.line.busy_by_kind[2],
         ]
     }
 
@@ -657,6 +718,46 @@ mod tests {
         assert_eq!(get("refresh_asked_mb"), "3935");
     }
 
+    /// The columns of the processor plan's counters: as they are given, per
+    /// frame already, each in its own place; the columns before them as
+    /// they were.
+    #[test]
+    fn the_line_and_the_finer_parts_are_written_in_their_columns() {
+        let w = Window {
+            frames: 30,
+            secs: 1.0,
+            line: Line {
+                busy_ms: 31.5,
+                unfold_ms: 0.25,
+                wait_lists_ms: 2.0,
+                title_room_ms: 0.5,
+                title_present_ms: 12.0,
+                thin_calls: 52_000.0,
+                thin_ms: 180.0,
+                busy_by_kind: [27.0, 4.5, 0.0],
+            },
+            prelude_ms: 1.75,
+            walks_ms: 0.5,
+            ..Window::default()
+        };
+        let mut line = String::new();
+        w.line(3.0, &mut line);
+        let header = windows_header();
+        let by_name: std::collections::BTreeMap<&str, &str> = header.split(',').zip(line.split(',')).collect();
+        let get = |name: &str| by_name[name];
+        assert_eq!((get("line_busy_ms"), get("line_unfold_ms"), get("line_wait_lists_ms")), ("31.500", "0.250", "2"));
+        assert_eq!((get("title_room_ms"), get("title_present_ms")), ("0.500", "12"));
+        assert_eq!((get("thin_calls"), get("thin_ms")), ("52000", "180"));
+        assert_eq!((get("prelude_ms"), get("walks_ms")), ("1.750", "0.500"));
+        assert_eq!((get("line_busy_direct_ms"), get("line_busy_compute_ms"), get("line_busy_copy_ms")), ("27", "4.500", "0"));
+        // Nothing of them leaks into a column before them.
+        let before = Window { frames: 30, secs: 1.0, ..Window::default() };
+        let mut plain = String::new();
+        before.line(3.0, &mut plain);
+        let n = COLUMNS.iter().position(|c| *c == "line_busy_ms").unwrap();
+        assert_eq!(line.split(',').take(n).collect::<Vec<_>>(), plain.split(',').take(n).collect::<Vec<_>>());
+    }
+
     /// The header as builds before these columns wrote it: a reader of
     /// such a file's columns, by place or by name, reads a newer file too.
     const RELEASED: &str = "at_s,frames,fps,frame_ms,median_ms,p95_ms,p99_ms,longest_ms,over_50ms,over_100ms,preparing_ms,\
@@ -676,7 +777,8 @@ mod tests {
             new,
             ",sync_wake_n,sync_wake_ms,sync_reset_n,sync_reset_ms,sync_wait_n,heap_alloc_n,heap_free_n,ranges_wait_n,\
              ranges_wait_ms,journal_read_wait_n,journal_read_wait_ms,journal_note_wait_n,journal_note_wait_ms,guards_wait_n,\
-             guards_wait_ms,refresh_asked_mb"
+             guards_wait_ms,refresh_asked_mb,line_busy_ms,line_unfold_ms,line_wait_lists_ms,title_room_ms,title_present_ms,\
+             thin_calls,thin_ms,prelude_ms,walks_ms,line_busy_direct_ms,line_busy_compute_ms,line_busy_copy_ms"
         );
         // The values of a window keep their places too: a window with only the old numbers set.
         let w = Window { frames: 10, secs: 1.0, vram_terms: [1, 2, 3, 4], ..Window::default() };
