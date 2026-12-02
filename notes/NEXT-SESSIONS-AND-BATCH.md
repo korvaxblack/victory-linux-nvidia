@@ -31,10 +31,18 @@ code exactly. The other changes are off, each with a run that turns it on.
   the list threads, how big the tail of a submission is (`heaps` + `card copies` + `send`), how big the walks are;
   on six cores, who takes the cores.
 
-**Runs (with session H's winners folded in first):**
-- the fixes' undo runs in one part, with the base's picture checked for grey stand-ins;
-- `opaquegrey`, `widenv` and `planes` with the picture;
-- `smallcopy`, `noquery`, `pageask` and `planes` for preparing, faults and copy.
+**Runs.** Session H's winners are play.sh defaults (#69). A switch wins only if it beats both the base before it
+and the base2 after it, with the picture fine (the owner's rule, amended 2026-12-02).
+- **Part 1, the picture (7 runs):**
+  - base, `noticeheap0`, `texlook0`, `texretry0`, `opaquegrey`, `widenv`, base2.
+  - The new exe goes into session H's exe folder, so the preload makes only what twin bias and host float change
+    (its marks are kept by the exe's path).
+  - `noticerev0` is left out: no notices were dropped on the RTX 5090 PC in session H, so it cannot differ there.
+- **Part 2, speed, judged inside one run (`VICTORY_AB`, diag build):**
+  - `smallcopy`, `noquery`, `pageask`, `rangememo` and `constonce` already change at run time (`asked_for!`).
+  - `planes` is to be made so, and each switch checked for a change between submissions.
+  - Then `thin3` and `library0` (start-time switches), bracketed by base and base2.
+  - Then the per-draw card timing, for the card-side ranking.
 
 ---
 
