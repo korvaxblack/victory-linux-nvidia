@@ -4481,6 +4481,37 @@ pub(crate) mod test_books {
     }
 }
 
+/// The tests of this file that map, unmap, allocate or free memory, or
+/// tell the guards anything of an address, take this alone
+/// ([`memory_alone`]); those that only look at what is kept for the whole
+/// process take it shared ([`memory_shared`]); those of their own
+/// structures, nothing. Test hygiene only: no title path takes it.
+///
+/// What the guards keep is the process's, by address, and the tests ran
+/// side by side. One test's view could come where another's had just been
+/// unmapped while that one still had the address in a change of mapping not
+/// yet done ([`Guards::changing`], which `guard` leaves open and tells as
+/// written); a look at the known holes ([`look_at_holes`]) takes in every
+/// test's. A view's first guard then left a block open, or told one written
+/// that nobody wrote: on Windows CI from 2026-11-30 to 12-01, in nine runs,
+/// a different test nearly every time.
+///
+/// The threads a test starts run under its hold. A test that runs others
+/// (`faults_that_take_no_lock_tell_the_same`) takes nothing itself: each of
+/// them takes it, and it cannot be taken twice.
+#[cfg(test)]
+static MEMORY_TESTS: RwLock<()> = RwLock::new(());
+
+#[cfg(test)]
+fn memory_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
+    MEMORY_TESTS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+fn memory_shared() -> std::sync::RwLockReadGuard<'static, ()> {
+    MEMORY_TESTS.read().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod parts_tests {
     use super::*;
@@ -4707,6 +4738,7 @@ mod journal_model_tests {
             let j = journal();
             pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
         }
+        let _memory = memory_alone();
         let base = Written::NEAR - 64;
         let first = ASKED.load(std::sync::atomic::Ordering::Relaxed);
         for k in 0..16 {
@@ -4918,6 +4950,7 @@ mod guard_trim_tests {
 
     #[test]
     fn a_write_the_guards_do_not_see_opens_as_before() {
+        let _memory = memory_alone();
         let (old, new) = (View::new(true), View::new(true));
         let calls =
             [(BLOCK + 10, 20, true), (2 * BLOCK + 100, 50, true), (BLOCK - 1, 2, true), (0, SIZE, true), (5, 1, false), (0, 0, true)];
@@ -4949,6 +4982,7 @@ mod guard_trim_tests {
     /// kept for the guarding.
     #[test]
     fn a_range_whose_first_block_is_a_hole_is_guarded_as_before() {
+        let _memory = memory_alone();
         let (old, new) = (View::new(false), View::new(false));
         for view in [&old, &new] {
             view.commit(BLOCK, 2 * BLOCK);
@@ -5110,12 +5144,14 @@ mod lock_trim_tests {
 
     #[test]
     fn nothing_to_clear_or_end_leaves_the_journal_as_before() {
+        let _memory = memory_shared();
         each_state(|j, old| if old { old_ask_ahead_done(j) } else { ask_ahead_done_in(j) }, "ask_ahead_done");
         each_state(|j, old| if old { old_ask_once_end(j) } else { ask_once_end_in(j) }, "ask_once_end");
     }
 
     #[test]
     fn our_writes_are_noted_as_before() {
+        let _memory = memory_shared();
         let writes = [(0, 0), (10 * PAGE + 5, 100), (10 * PAGE, 3 * PAGE), (11 * PAGE, 0), (0x40 * PAGE, 9), (usize::MAX - 10, 100)];
         for (at, len) in writes {
             each_state(|j, old| if old { old_wrote(j, at, len) } else { wrote_in(j, at, len) }, &format!("wrote {at:#x} {len}"));
@@ -5126,6 +5162,7 @@ mod lock_trim_tests {
     /// and the new; without one the same is asked and noted.
     #[test]
     fn asking_ahead_asks_and_notes_as_before() {
+        let _memory = memory_alone();
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
         assert_ne!(p, 0);
@@ -5174,6 +5211,7 @@ mod tests {
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
+        let _memory = memory_alone();
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(
@@ -5218,6 +5256,7 @@ mod tests {
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
         };
+        let _memory = memory_alone();
         // SAFETY: a pagefile section of two blocks, mapped read-write.
         let view = unsafe {
             let section = CreateFileMappingW(
@@ -5330,6 +5369,7 @@ mod tests {
     fn a_refresh_leaves_open_what_the_kernel_is_writing() {
         use std::io::{Read, Seek, Write};
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        let _memory = memory_alone();
         // SAFETY: a pagefile section of two blocks, mapped read-write.
         let view = unsafe {
             let section = CreateFileMappingW(
@@ -5379,6 +5419,7 @@ mod tests {
     /// the runtime has begun to change; after that it is again.
     #[test]
     fn what_is_left_alone_is_no_known_hole() {
+        let _memory = memory_alone();
         let p = placeholder(3);
         let known = |block: usize| published(p + block * BLOCK, p + (block + 1) * BLOCK);
         let ask = || writes(p, p + 3 * BLOCK, true).expect("as a view");
@@ -5420,6 +5461,7 @@ mod tests {
     #[test]
     fn nothing_is_guarded_between_our_forgetting_it_and_its_unmapping() {
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        let _memory = memory_alone();
         // SAFETY: a pagefile section of a block, mapped read-write.
         let view = unsafe {
             let section =
@@ -5453,6 +5495,7 @@ mod tests {
             PAGE_EXECUTE_READWRITE, UnmapViewOfFile2,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let _memory = memory_alone();
         let p = placeholder(3);
         // SAFETY: a section's block in place of the first placeholder.
         let view = unsafe {
@@ -5511,6 +5554,7 @@ mod tests {
     /// its length or the allocation.
     #[test]
     fn freed_memory_leaves_no_notes() {
+        let _memory = memory_alone();
         let p = placeholder(3);
         let noted = |block: usize| {
             let g = guards();
@@ -5542,6 +5586,7 @@ mod tests {
     /// copied.
     #[test]
     fn the_rest_of_the_one_asking_has_a_number_of_its_own() {
+        let _memory = memory_alone();
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
@@ -5567,6 +5612,7 @@ mod tests {
     /// here is what the askings noted, which stays.)
     #[test]
     fn an_asking_begun_first_is_made_and_more_is_asked_for() {
+        let _memory = memory_alone();
         let fresh = || {
             // SAFETY: a fresh write-watched allocation, freed at the end.
             let p = unsafe {
@@ -5605,6 +5651,7 @@ mod tests {
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
         };
+        let _memory = memory_alone();
         // SAFETY: a pagefile section of two blocks, mapped read-write; the
         // view holds it.
         let view = unsafe {
@@ -5658,6 +5705,7 @@ mod tests {
                 unsafe { UnmapViewOfFile(self.0) };
             }
         }
+        let _memory = memory_alone();
         // SAFETY: a new reserved pagefile section. The view holds its own
         // reference after we close the handle, including on assertion failure.
         let view = unsafe {
@@ -5718,6 +5766,7 @@ mod tests {
                 unsafe { UnmapViewOfFile(self.0) };
             }
         }
+        let _memory = memory_alone();
         // SAFETY: a new committed pagefile section; the view keeps it after the handle closes.
         let view = unsafe {
             let section =
@@ -5748,6 +5797,7 @@ mod tests {
     /// (upstream 897b0f92).
     #[test]
     fn a_refused_range_is_not_asked_again_until_memory_is_given_over_it() {
+        let _memory = memory_alone();
         // SAFETY: a fresh allocation, not write-watched; freed at the end.
         let p = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(p, 0);
@@ -5788,6 +5838,7 @@ mod tests {
             VirtualAlloc2,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let _memory = memory_alone();
         // SAFETY: a fresh placeholder of three blocks and a pagefile
         // section of three; the middle block is mapped first.
         let (p, section) = unsafe {
@@ -5879,6 +5930,7 @@ mod tests {
             VirtualAlloc2,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let _memory = memory_alone();
         // SAFETY: a fresh placeholder of three blocks and a pagefile
         // section of two; block 0 shows the section's first block, as the
         // runtime maps physical pages.
@@ -6006,6 +6058,7 @@ mod tests {
     /// guarded view's next check reports the pages written.
     #[test]
     fn a_write_through_another_view_is_reported_at_the_guarded_one() {
+        let _memory = memory_alone();
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
@@ -6025,6 +6078,7 @@ mod tests {
     /// guarded view checks its pages again (and guards the new view).
     #[test]
     fn a_view_mapped_beside_a_guarded_one_makes_it_check_again() {
+        let _memory = memory_alone();
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
@@ -6052,6 +6106,7 @@ mod tests {
             MapViewOfFile, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile, VirtualAlloc2,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let _memory = memory_alone();
         const SIZE: usize = 2 * BLOCK;
         books();
         // SAFETY: a fresh placeholder of two blocks, and a pagefile section
@@ -6142,6 +6197,7 @@ mod tests {
     /// (`writing`): the other views' next checks report the pages written.
     #[test]
     fn a_write_told_at_one_view_is_reported_at_the_others() {
+        let _memory = memory_alone();
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
@@ -6164,6 +6220,7 @@ mod tests {
     /// keep the bytes from before the write.
     #[test]
     fn a_write_is_reported_at_every_checked_view() {
+        let _memory = memory_alone();
         const SIZE: usize = 2 * BLOCK;
         let (section, one, two) = two_views(SIZE);
         let pages = |view: usize, block: usize| (view + block * BLOCK) / PAGE;
@@ -6188,6 +6245,7 @@ mod tests {
     /// read-only, are told as written, and take writes of their own.
     #[test]
     fn a_write_opens_the_view_it_goes_through() {
+        let _memory = memory_alone();
         let (section, one, two) = two_views(BLOCK);
         let page = |view: usize| view / PAGE;
         for view in [one, two] {
@@ -6219,6 +6277,7 @@ mod tests {
     /// as written at each asking, at every view of it, until it has rested.
     #[test]
     fn a_block_just_written_rests() {
+        let _memory = memory_alone();
         let (section, one, two) = two_views(BLOCK);
         let page = one / PAGE;
         let rests = |rests: bool| REST_IN_TEST.set(std::time::Duration::from_secs(if rests { 3600 } else { 0 }));
@@ -6246,6 +6305,7 @@ mod tests {
     /// every view, and guarded again when that is over.
     #[test]
     fn a_block_written_again_and_again_rests_longer() {
+        let _memory = memory_alone();
         const KEEP: std::time::Duration = std::time::Duration::from_millis(300);
         let (section, one, two) = two_views(BLOCK);
         let page = |view: usize| view / PAGE;
@@ -6284,6 +6344,7 @@ mod tests {
     /// block stays read-only; until it has had its share.
     #[test]
     fn what_the_title_puts_in_beside_a_guard_is_told() {
+        let _memory = memory_alone();
         let (section, one, two) = two_views(BLOCK);
         crate::title_memory_section(section, BLOCK as u64, true);
         let page = |view: usize| view / PAGE;
@@ -6333,6 +6394,7 @@ mod tests {
     #[test]
     fn stores_and_copies_of_the_title_leave_the_guard() {
         use std::sync::atomic::{AtomicU32, Ordering};
+        let _memory = memory_alone();
         unsafe extern "system-unwind" fn real(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
             // SAFETY: by the caller.
             unsafe { std::ptr::copy(from, to, n) };
@@ -6403,6 +6465,9 @@ mod tests {
     /// written since; where they are not known, all of it.
     #[test]
     fn memory_its_owner_tells_of_is_answered_without_the_kernel() {
+        // (Alone: `gpu_only_ranges_are_whole_and_end_when_freed` makes the
+        // same address GPU-only, which `writes` answers for with nothing.)
+        let _memory = memory_alone();
         // No memory is there: nothing may ask the kernel or read it.
         let start = 0x7e00_0000_0000usize;
         let len = 4 * PAGE;
@@ -6437,6 +6502,7 @@ mod tests {
 
     #[test]
     fn what_is_taken_again_is_what_was_written() {
+        let _memory = memory_alone();
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
@@ -6520,6 +6586,7 @@ mod tests {
     /// the write through one takes the bits of all.
     #[test]
     fn bits_go_at_every_view() {
+        let _memory = memory_alone();
         const SIZE: usize = 2 * BLOCK;
         let (section, one, two) = two_views(SIZE);
         let ask = |at: usize| writes(at, at + SIZE, true).expect("a view");
@@ -6541,6 +6608,7 @@ mod tests {
     /// is told as written at every asking, and the first is not guarded.
     #[test]
     fn what_the_kernel_writes_through_is_not_guarded_for_another_view() {
+        let _memory = memory_alone();
         let (section, one, two) = two_views(BLOCK);
         let page = one / PAGE;
         assert_eq!(guard(one, one + BLOCK), Some(vec![page]));
@@ -6566,6 +6634,7 @@ mod tests {
     /// wrote while a submission's one asking stands.
     #[test]
     fn what_is_put_in_beside_the_guards_is_told_at_every_view() {
+        let _memory = memory_alone();
         let (section, one, two) = two_views(BLOCK);
         writes(two, two + BLOCK, true).expect("a view");
         let (before, _) = writes(two, two + BLOCK, true).expect("a view");
@@ -6581,6 +6650,7 @@ mod tests {
     /// count as written wherever else they are shown.
     #[test]
     fn a_view_being_split_leaves_its_pages_unguarded_elsewhere() {
+        let _memory = memory_alone();
         const SIZE: usize = 3 * BLOCK;
         let (section, one, two) = two_views(SIZE);
         let pages: Vec<usize> = (0..3).map(|k| one / PAGE + k).collect();
@@ -6608,6 +6678,7 @@ mod tests {
     /// itself: the others stay writable, and nothing looks through them all.
     #[test]
     fn a_page_of_many_views_is_guarded_one_view_at_a_time() {
+        let _memory = memory_alone();
         let (section, one, two) = two_views(BLOCK);
         let filler = one + (1 << 45);
         for n in 0..MANY_VIEWS {
@@ -6627,6 +6698,7 @@ mod tests {
     /// to overflow. Up there no test has guarded blocks.
     #[test]
     fn ranges_past_the_address_space_end_do_not_overflow() {
+        let _memory = memory_alone();
         let top = usize::MAX - 16;
         writing(top, PAGE);
         title_memory_remapped(top, usize::MAX);
@@ -6642,6 +6714,7 @@ mod tests {
     /// 2 and 0.)
     #[test]
     fn faults_that_take_no_lock_tell_the_same() {
+        // (No hold of `MEMORY_TESTS`: each test below takes it.)
         UNLOCKED_IN_TEST.set(true);
         a_write_through_another_view_is_reported_at_the_guarded_one();
         a_write_is_reported_at_every_checked_view();
@@ -6661,6 +6734,7 @@ mod tests {
     /// before that.
     #[test]
     fn a_fault_that_takes_no_lock_is_settled_by_the_next_holder() {
+        let _memory = memory_alone();
         let (section, one, two) = two_views(BLOCK);
         let block = |view: usize| view / BLOCK;
         for view in [one, two, one, two] {
@@ -6696,6 +6770,7 @@ mod tests {
     /// told as written keeps its guard notes too.
     #[test]
     fn a_late_fault_leaves_the_guard_taken_since() {
+        let _memory = memory_alone();
         let (section, one, two) = two_views(BLOCK);
         let block = |view: usize| view / BLOCK;
         assert_eq!(guard(one, one + BLOCK), Some(vec![block(one)]));
@@ -6764,6 +6839,7 @@ mod tests {
     #[test]
     fn an_unsettled_block_is_told_and_left_alone() {
         use std::sync::atomic::Ordering::SeqCst;
+        let _memory = memory_alone();
         let (section, one, two) = two_views(BLOCK);
         let block = |view: usize| view / BLOCK;
         assert_eq!(guard(one, one + BLOCK), Some(vec![block(one)]));
@@ -6808,6 +6884,7 @@ mod tests {
     /// tells them.
     #[test]
     fn faults_at_once_on_one_block_all_go_on() {
+        let _memory = memory_alone();
         const THREADS: usize = 8;
         const ROUNDS: usize = 100;
         let (section, one, two) = two_views(2 * BLOCK);
@@ -6858,6 +6935,7 @@ mod gpu_only_tests {
     /// ends it. (Addresses far from any other test's.)
     #[test]
     fn gpu_only_ranges_are_whole_and_end_when_freed() {
+        let _memory = super::memory_alone();
         let at = 0x7e00_0000_0000usize;
         let len = 16 * BLOCK;
         for block in at / BLOCK..(at + len) / BLOCK {
@@ -6883,6 +6961,7 @@ mod gpu_only_tests {
     fn check_mode_counts_writes_into_the_pool() {
         use super::{ANY_GPU_ONLY_CHECK, CHECK_FIRST, CHECK_WRITES, GPU_ONLY_CHECK, gpu_only_check_write, gpu_only_checked};
         use std::sync::atomic::Ordering::SeqCst;
+        let _memory = super::memory_alone();
         let at = 0x7c00_0000_0000usize;
         for block in at / BLOCK..at / BLOCK + 4 {
             GPU_ONLY_CHECK.set(block);
@@ -6959,6 +7038,7 @@ mod view_space_tests {
     /// four looks that ask (and as before once it is not).
     #[test]
     fn private_memory_in_view_space_is_view_memory() {
+        let _memory = super::memory_alone();
         let r = Reservation::new(2);
         r.show(0);
         let (shown, tail) = (r.0, r.0 + BLOCK);
@@ -6986,6 +7066,7 @@ mod view_space_tests {
     /// foreign memory copied whole at every asking.
     #[test]
     fn a_block_shown_in_view_space_is_no_foreign_memory() {
+        let _memory = super::memory_alone();
         let r = Reservation::new(3);
         title_view_space(r.0, r.1, true);
         let (p, end) = (r.0, r.0 + r.1);
@@ -7023,6 +7104,7 @@ mod mapping_tests {
     /// a read in place waits for a change of mapping.
     #[test]
     fn reads_in_place_and_remappings_wait_for_each_other() {
+        let _memory = super::memory_shared();
         // A reader holds; the change does not begin until it lets go.
         let changed = Arc::new(AtomicBool::new(false));
         let reading = title_memory_reading();
@@ -7072,6 +7154,7 @@ mod many_askers_tests {
     /// its own asking or by one that took the kernel's answer before it).
     #[test]
     fn no_write_is_lost_between_askers() {
+        let _memory = super::memory_alone();
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         const PAGES: usize = 48;
         const THREADS: usize = 8;
@@ -7115,12 +7198,14 @@ mod many_askers_tests {
     /// again between.
     #[test]
     fn no_write_to_views_is_lost_between_askers() {
+        let _memory = super::memory_alone();
         writes_to_views_are_not_lost::<1>(0, 0);
     }
 
     /// The same with blocks that rest after a write ([`super::rest`]).
     #[test]
     fn no_write_to_resting_views_is_lost_between_askers() {
+        let _memory = super::memory_alone();
         writes_to_views_are_not_lost::<1>(50, 0);
         writes_to_views_are_not_lost::<3>(50, 0);
     }
@@ -7132,6 +7217,7 @@ mod many_askers_tests {
     /// for one address only, `VICTORY_VIEW_GUARD=0`.)
     #[test]
     fn no_write_through_another_view_is_lost_between_askers() {
+        let _memory = super::memory_alone();
         writes_to_views_are_not_lost::<3>(0, 0);
     }
 
@@ -7140,6 +7226,7 @@ mod many_askers_tests {
     /// view and of three, resting and not.
     #[test]
     fn no_write_is_lost_when_faults_take_no_lock() {
+        let _memory = super::memory_alone();
         const ALL: u32 = u32::MAX;
         const HALF: u32 = 0x5555_5555;
         writes_to_views_are_not_lost::<1>(0, ALL);
@@ -7156,6 +7243,7 @@ mod many_askers_tests {
     /// few rounds; foxhound 8ecf5ab5.)
     #[test]
     fn no_write_to_views_is_lost_with_batched_guards() {
+        let _memory = super::memory_alone();
         writes_to_views_are_not_lost_with::<1>(0, 0, true);
         writes_to_views_are_not_lost_with::<3>(0, 0, true);
         writes_to_views_are_not_lost_with::<1>(50, 0, true);
@@ -7346,6 +7434,7 @@ mod many_askers_tests {
     #[test]
     fn no_write_through_another_view_is_lost_with_the_kernels_tracking() {
         use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering::SeqCst};
+        let _memory = super::memory_alone();
         const PAGES: usize = 12;
         const VIEWS: usize = 3;
         const THREADS: usize = 8;
@@ -7459,6 +7548,7 @@ mod many_askers_tests {
     #[test]
     fn holes_are_known_until_the_runtime_tells() {
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let _memory = super::memory_alone();
         const BLOCKS: usize = 8;
         // SAFETY (all): a placeholder and a section of our own, which stay.
         let (at, section) = unsafe {
@@ -7545,6 +7635,7 @@ mod many_askers_tests {
     fn no_mapping_is_lost_between_askers() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let _memory = super::memory_alone();
         const BLOCKS: usize = 12;
         // SAFETY (all): a placeholder and a section of our own, which stay.
         let (at, section) = unsafe {
@@ -7633,6 +7724,7 @@ mod many_askers_tests {
     /// The two tests around, with write faults that take no lock.
     #[test]
     fn bits_and_holes_with_faults_that_take_no_lock() {
+        // (No hold of `MEMORY_TESTS`: each test below takes it.)
         super::UNLOCKED_IN_TEST.set(true);
         bits_go_with_the_guard();
         holes_are_known_until_the_runtime_tells();
@@ -7643,6 +7735,7 @@ mod many_askers_tests {
     /// or forgets it.
     #[test]
     fn bits_go_with_the_guard() {
+        let _memory = super::memory_alone();
         // SAFETY: a view of a section of our own, which stays.
         let at = unsafe {
             let section =
@@ -7730,6 +7823,7 @@ mod ask_holds {
     /// other page; several are taken all at once.
     #[test]
     fn an_asking_waits_only_for_the_pages_it_asks_about() {
+        let _memory = super::memory_shared();
         // Far above any page the other tests' memory has.
         const AT: usize = usize::MAX / 2;
         let held = Askings::hold(vec![(AT, AT + 4), (AT + 10, AT + 12)]);
