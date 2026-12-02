@@ -1009,6 +1009,48 @@ pub(crate) fn page_written(at: usize, len: usize) {
 /// texture pass last took the ranges ([`remapped`]).
 static REMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+/// Ranges [`REMAPPED`] keeps until a pass takes them.
+const REMAPPED_MOST: usize = 1 << 15;
+
+/// Ranges of [`REMAPPED`] were dropped since a texture pass last took them
+/// (with [`notice_revisit`]): the next pass looks at every placed texture
+/// once ([`HostHeap::texture_slots_remapped`]).
+static OVERFLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Since the start: texture passes that looked at every placed texture
+/// because ranges had been dropped ([`notice_revisit`]).
+pub(crate) static REVISITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`notice_revisit`], for its thread only.
+    static TEST_NOTICE_REVISIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether ranges [`remapped`] dropped make the next texture pass look at
+/// every placed texture once (`VICTORY_NOTICE_REVISIT`, on unless `0`).
+///
+/// The list of ranges mapped, unmapped or written under texture views is
+/// cleared once it holds [`REMAPPED_MOST`] (no pass took it: no shader that
+/// picks textures by index was bound for a while, a loading screen). Before,
+/// the dropped ranges were only counted: a placed texture streamed in there
+/// meanwhile was not looked at again until its own schedule, and showed the
+/// grey stand-in or stale bytes meanwhile. Now the pass that takes the list
+/// next makes every placed slot due once, as if each had been noted.
+/// `VICTORY_NOTICE_REVISIT=0`: dropped ranges are only counted, as before.
+///
+/// Ported from PastiiJay/klbf-lab 2d4546c (`OVERFLOWED` in
+/// `descriptor/host.rs`; GPL-3.0); KomanderDG88/VIniVIdiVIci 7af243f carries
+/// the same idea. Fork review 2026-12-02.
+fn notice_revisit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NOTICE_REVISIT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NOTICE_REVISIT").is_none_or(|v| v != "0"))
+}
+
 /// The lowest start and the highest end of any span of [`Spans`] so far
 /// (the start is `u64::MAX` until there is one): what the runtime does to
 /// memory outside is none of the texture pass's business.
@@ -1046,28 +1088,86 @@ fn stale_rule() -> Rule {
 /// locks held: this locks one mutex of its own and calls nothing.
 pub(crate) fn remapped(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    /// Ranges kept until a pass takes them.
-    const MOST: usize = 1 << 15;
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
     }
     let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
     STALE[1].fetch_add(1, Relaxed);
+    let dropped = keep_remapped(&mut ranges, start, end, REMAPPED_MOST, &OVERFLOWED, notice_revisit());
+    if dropped != 0 {
+        STALE[2].fetch_add(dropped, Relaxed);
+    }
+}
+
+/// [`remapped`]'s part under the lock: keeps `[start, end)` in `ranges`,
+/// which holds at most `most`. Returns how many ranges it dropped to make
+/// room (0 mostly); with `revisit` ([`notice_revisit`]) a drop also sets
+/// `overflowed`, which the next pass takes ([`take_remapped`]).
+fn keep_remapped(
+    ranges: &mut Vec<(u64, u64)>,
+    start: u64,
+    end: u64,
+    most: usize,
+    overflowed: &std::sync::atomic::AtomicBool,
+    revisit: bool,
+) -> u64 {
     // Pages are mapped one after the other.
     if let Some(last) = ranges.last_mut()
         && last.1 == start
     {
         last.1 = end;
-        return;
+        return 0;
     }
-    if ranges.len() >= MOST {
+    let mut dropped = 0;
+    if ranges.len() >= most {
         // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
-        STALE[2].fetch_add(ranges.len() as u64, Relaxed);
+        // the ranges go. With `revisit` the next pass looks at every placed
+        // slot; else they are looked at when they are due, as before.
+        dropped = ranges.len() as u64;
+        if revisit {
+            overflowed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         ranges.clear();
     }
     ranges.push((start, end));
+    dropped
+}
+
+/// What a texture pass takes of [`remapped`]'s notes: the ranges kept, and
+/// whether ranges were dropped since a pass last took them (only with
+/// `revisit`). The flag is taken with the ranges: it is set again only by
+/// another drop, after [`REMAPPED_MOST`] more ranges no pass took, so the
+/// revisit is one pass, not one a pass. (Both under the list's lock, which
+/// [`remapped`] sets the flag under.)
+fn take_remapped(
+    ranges: &Mutex<Vec<(u64, u64)>>,
+    overflowed: &std::sync::atomic::AtomicBool,
+    revisit: bool,
+) -> (Vec<(u64, u64)>, bool) {
+    let mut kept = ranges.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = std::mem::take(&mut *kept);
+    let all = revisit && overflowed.swap(false, std::sync::atomic::Ordering::Relaxed);
+    (taken, all)
+}
+
+/// The slots of `placed` a pass makes due for `ranges` (joined here): those
+/// whose texture lies there, or with `all` every placed slot. Sorted, each
+/// once.
+fn remapped_slots<S: std::hash::BuildHasher>(
+    placed: &SpansWith<S>,
+    ranges: &mut Vec<(u64, u64)>,
+    all: bool,
+) -> Vec<u32> {
+    join(ranges);
+    let mut slots: Vec<u32> = if all {
+        placed.by_slot.keys().copied().collect()
+    } else {
+        ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
+    };
+    slots.sort_unstable();
+    slots.dedup();
+    slots
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -2990,23 +3090,32 @@ impl HostHeap {
     /// went makes the slot null ([`HostHeap::texture_slot_gone`]), and a
     /// texture streamed into the place of another of the same description
     /// is uploaded although no descriptor says so. Slots tables read are
-    /// left to their draws. Returns how many slots it made due.
+    /// left to their draws. After ranges were dropped ([`OVERFLOWED`],
+    /// `VICTORY_NOTICE_REVISIT`) it makes every placed slot due, once.
+    /// Returns how many slots it made due.
     /// shortcut: the ranges are kept in one place for all heaps; the heap
     /// whose pass runs first takes them (a title has one view heap).
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
-        let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
-        if ranges.is_empty() {
+        let (mut ranges, all) = take_remapped(&REMAPPED, &OVERFLOWED, notice_revisit());
+        if ranges.is_empty() && !all {
             return 0;
         }
-        join(&mut ranges);
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
+            remapped_slots(&placed, &mut ranges, all)
         };
-        slots.sort_unstable();
-        slots.dedup();
+        if all {
+            let n = REVISITS.fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    times = n,
+                    slots = slots.len(),
+                    "ranges under texture views were dropped: every placed texture is looked at once (VICTORY_NOTICE_REVISIT=0: not)"
+                );
+            }
+        }
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
         if slots.is_empty() {
             return 0;
@@ -7780,6 +7889,7 @@ mod tests {
     /// again from the next frame; a stale slot leaves the queue.
     #[test]
     fn remapped_memory_makes_its_texture_slots_due() {
+        let _one = super::notice_tests::REMAPPED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
@@ -9560,5 +9670,237 @@ mod audit_regressions {
             !order.iter().any(|&(i, _)| i == 0),
             "shared bulk mirror left slot 0 queued: {order:?}"
         );
+    }
+}
+
+/// `VICTORY_NOTICE_REVISIT` (fork review 2026-12-02): ranges dropped from
+/// the notes of memory mapped, unmapped or written under texture views make
+/// the next texture pass look at every placed texture, once.
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// [`remapped`] at 718d9145, past its filter, with its list, its two
+    /// counters (`STALE[1]`, `STALE[2]`) and its cap passed in: the code
+    /// under the lock as it was.
+    fn old_remapped(ranges: &mut Vec<(u64, u64)>, counts: &mut [u64; 2], start: u64, end: u64, most: usize) {
+        counts[0] += 1;
+        // Pages are mapped one after the other.
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            return;
+        }
+        if ranges.len() >= most {
+            counts[1] += ranges.len() as u64;
+            ranges.clear();
+        }
+        ranges.push((start, end));
+    }
+
+    /// [`remapped`] now, the same way: the counting it does around
+    /// [`keep_remapped`].
+    fn new_remapped(
+        ranges: &mut Vec<(u64, u64)>,
+        counts: &mut [u64; 2],
+        start: u64,
+        end: u64,
+        most: usize,
+        overflowed: &AtomicBool,
+        revisit: bool,
+    ) {
+        counts[0] += 1;
+        let dropped = keep_remapped(ranges, start, end, most, overflowed, revisit);
+        if dropped != 0 {
+            counts[1] += dropped;
+        }
+    }
+
+    /// The part of [`HostHeap::texture_slots_remapped`] at 718d9145 that
+    /// picks the slots: `None` where it returned 0 at once.
+    fn old_texture_slots_remapped(list: &Mutex<Vec<(u64, u64)>>, placed: &Spans) -> Option<Vec<u32>> {
+        let mut ranges = std::mem::take(&mut *list.lock().unwrap_or_else(|e| e.into_inner()));
+        if ranges.is_empty() {
+            return None;
+        }
+        join(&mut ranges);
+        let mut slots: Vec<u32> = ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        Some(slots)
+    }
+
+    /// The same part now, and whether it looked at every placed slot.
+    fn new_texture_slots_remapped(
+        list: &Mutex<Vec<(u64, u64)>>,
+        overflowed: &AtomicBool,
+        revisit: bool,
+        placed: &Spans,
+    ) -> Option<(Vec<u32>, bool)> {
+        let (mut ranges, all) = take_remapped(list, overflowed, revisit);
+        if ranges.is_empty() && !all {
+            return None;
+        }
+        Some((remapped_slots(placed, &mut ranges, all), all))
+    }
+
+    /// Where [`placed`]'s textures start (a view at address 0 describes no
+    /// memory).
+    const BASE: u64 = 1 << 20;
+
+    /// Placed textures of 64 KiB at every 256 KiB from [`BASE`], in slots
+    /// 0..64 (memory between them holds none).
+    fn placed() -> Spans {
+        let mut spans = Spans { rule: Rule::Never, ..Default::default() };
+        for slot in 0..64u32 {
+            let start = BASE + (u64::from(slot) << 18);
+            assert!(spans.note(slot, start, start + 0x1_0000, true).is_empty());
+        }
+        spans
+    }
+
+    /// A notice: often right after the last (pages mapped one after the
+    /// other), else anywhere in the 16 MiB of [`placed`], sometimes over a
+    /// texture.
+    fn notice(seed: &mut u64, last_end: u64) -> (u64, u64) {
+        let r = xorshift(seed);
+        let start = if r.is_multiple_of(4) { last_end } else { BASE + (r >> 8) % (16 << 20) };
+        (start, start + 0x1000 * (1 + (r >> 40) % 4))
+    }
+
+    /// The fix: a texture whose notice was dropped. Before, the next pass
+    /// took only what came after the drop and never looked at slot 3; now
+    /// it looks at every placed slot.
+    #[test]
+    fn a_dropped_notice_makes_its_texture_due_at_the_next_pass() {
+        let spans = placed();
+        let at = BASE + (3 << 18);
+        let elsewhere = |k: u64| (BASE + k * 0x4_0000 + 0x2_0000, BASE + k * 0x4_0000 + 0x2_1000);
+        let (old, new) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+        let overflowed = AtomicBool::new(false);
+        let (mut old_counts, mut new_counts) = ([0; 2], [0; 2]);
+        old_remapped(&mut old.lock().unwrap(), &mut old_counts, at, at + 0x1000, REMAPPED_MOST);
+        new_remapped(&mut new.lock().unwrap(), &mut new_counts, at, at + 0x1000, REMAPPED_MOST, &overflowed, true);
+        // Ranges that touch no texture (between them, not one after the
+        // other), until the list is cleared once.
+        for k in 0..REMAPPED_MOST as u64 {
+            let (start, end) = elsewhere(k % 64);
+            old_remapped(&mut old.lock().unwrap(), &mut old_counts, start, end, REMAPPED_MOST);
+            new_remapped(&mut new.lock().unwrap(), &mut new_counts, start, end, REMAPPED_MOST, &overflowed, true);
+        }
+        assert_eq!(old_counts, [1 + REMAPPED_MOST as u64, REMAPPED_MOST as u64]);
+        assert_eq!(new_counts, old_counts);
+        let old_slots = old_texture_slots_remapped(&old, &spans).unwrap();
+        let (new_slots, all) = new_texture_slots_remapped(&new, &overflowed, true, &spans).unwrap();
+        assert!(old_slots.is_empty(), "before, the texture under the dropped notice is not looked at: {old_slots:?}");
+        assert!(all && new_slots.contains(&3));
+        assert_eq!(new_slots, (0..64).collect::<Vec<u32>>());
+        // One pass: the next takes nothing.
+        assert_eq!(new_texture_slots_remapped(&new, &overflowed, true, &spans), None);
+    }
+
+    /// `VICTORY_NOTICE_REVISIT=0` is the code before; and on, the list and
+    /// its counters are as before, a pass looks at every placed slot only
+    /// when ranges were dropped since the last, and at the same slots as
+    /// before otherwise (model test: seeded notices and passes, the old and
+    /// the new code compared after every step).
+    #[test]
+    fn notices_and_passes_as_before_but_for_one_revisit_after_a_drop() {
+        let spans = placed();
+        let everything: Vec<u32> = (0..64).collect();
+        for (revisit, most) in [8, 64, 512, REMAPPED_MOST].into_iter().flat_map(|most| [(false, most), (true, most)]) {
+            let mut seed = 0x9e37_79b9_7f4a_7c15 ^ most as u64 ^ u64::from(revisit);
+            let (old, new) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+            let overflowed = AtomicBool::new(false);
+            let (mut old_counts, mut new_counts) = ([0; 2], [0; 2]);
+            let (mut last_end, mut dropped_since_pass) = (0, false);
+            let (mut passes, mut revisits, mut drops) = (0, 0, 0);
+            for step in 0..6_000 {
+                let r = xorshift(&mut seed);
+                // Bursts of notices with no pass, as while no shader that
+                // picks textures by index is bound.
+                if r.is_multiple_of(97) || (r.is_multiple_of(5) && step % 1_000 > 300) {
+                    passes += 1;
+                    let old_slots = old_texture_slots_remapped(&old, &spans);
+                    let new_slots = new_texture_slots_remapped(&new, &overflowed, revisit, &spans);
+                    match (&old_slots, &new_slots) {
+                        (_, Some((slots, true))) => {
+                            assert!(revisit && dropped_since_pass, "a revisit with no drop since the last pass");
+                            assert_eq!(slots, &everything);
+                            revisits += 1;
+                        }
+                        (old_slots, new_slots) => {
+                            assert!(!(revisit && dropped_since_pass), "a drop not followed by a revisit");
+                            assert_eq!(old_slots, &new_slots.as_ref().map(|(s, _)| s.clone()), "step {step}");
+                        }
+                    }
+                    dropped_since_pass = false;
+                } else {
+                    let rounds = if r.is_multiple_of(211) { most as u64 + (r >> 50) % 64 } else { 1 };
+                    for _ in 0..rounds {
+                        let (start, end) = notice(&mut seed, last_end);
+                        let before = old_counts[1];
+                        old_remapped(&mut old.lock().unwrap(), &mut old_counts, start, end, most);
+                        new_remapped(&mut new.lock().unwrap(), &mut new_counts, start, end, most, &overflowed, revisit);
+                        if old_counts[1] != before {
+                            drops += 1;
+                            dropped_since_pass = true;
+                        }
+                        last_end = end;
+                    }
+                }
+                assert_eq!(*old.lock().unwrap(), *new.lock().unwrap(), "step {step}");
+                assert_eq!(old_counts, new_counts, "step {step}");
+                assert_eq!(overflowed.load(Relaxed), revisit && dropped_since_pass, "step {step}");
+            }
+            assert!(passes > 100, "{passes} passes");
+            assert!(most > 512 || drops > if most > 64 { 0 } else { 3 }, "most {most}: {drops} drops");
+            assert!(revisits <= drops);
+            assert_eq!(revisits > 0, revisit && drops > 0, "most {most}: {revisits} revisits");
+        }
+    }
+
+    /// The tests that take [`REMAPPED`] and [`OVERFLOWED`], one at a time.
+    pub(super) static REMAPPED_TESTS: Mutex<()> = Mutex::new(());
+
+    /// On a heap (a host device: Windows CI): with ranges dropped the next
+    /// pass makes every placed slot due, once; `=0` leaves them.
+    #[test]
+    fn dropped_ranges_make_every_placed_slot_due_once() {
+        let _one = REMAPPED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let slots = |at: u64| -> Vec<u32> { heap.texture_slots_due(at, 8).0.into_iter().map(|d| d.0).collect() };
+        // 64x64 BC7, one mip, at an address no test and no title uses.
+        let at = 0x7fec_0000_0000u64;
+        let mut desc = [0u32; 16];
+        (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+        let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+        assert!(heap.note_buffer(3, Some(&view), false).is_empty());
+        let (queued, write) = heap.texture_slots_due(u64::MAX, 8).0[0];
+        assert_eq!(queued, 3);
+        heap.texture_slot_done(3, write, None);
+        REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        OVERFLOWED.store(true, Relaxed);
+        TEST_NOTICE_REVISIT.set(Some(false));
+        assert_eq!(heap.texture_slots_remapped(50), 0);
+        assert_eq!(slots(u64::MAX), []);
+        TEST_NOTICE_REVISIT.set(None);
+        assert_eq!(heap.texture_slots_remapped(50), 1);
+        assert_eq!(slots(50), []);
+        assert_eq!(slots(51), [3]);
+        assert_eq!(heap.texture_slots_remapped(52), 0);
     }
 }
