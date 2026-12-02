@@ -232,6 +232,10 @@ for var in VICTORY_FRAMETIME VICTORY_FRAMELOG; do
 done
 
 export WINEPREFIX="$PREFIX/pfx"
+# No core file when the title's process crashes: it holds 20 GB and more, and writing
+# that out froze a PC for minutes (SlaktarnVI's Linux launcher, run-7900.sh:22; fork
+# review 2026-12-02). The crash itself is still logged.
+ulimit -c 0 2>/dev/null || true
 GAME_WIN="$(winpath "$GAME_EXE")"
 CMD=("$WINE" "$VICTORY_EXE" run "$GAME_WIN" --console "$CONSOLE" --execute)
 # PRELOAD=1: `victory preload` over the title folder (translate, warm the driver cache, fill the library) instead of a run.

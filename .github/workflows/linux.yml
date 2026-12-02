@@ -63,6 +63,14 @@ jobs:
           # owner chose for this project's Linux builds.
           XWIN_ACCEPT_LICENSE: "1"
         run: scripts/linux/build-xwin.sh --diag
+      # The same tree without the diagnostics (no per-call clock, no allocation
+      # counting, no GetThreadTimes per submission, a wineserver round trip under
+      # Wine), with mimalloc, which play.sh asks for: to play, and to measure what
+      # the diagnostics cost (SlaktarnVI: 17.0 against 23.5 fps under Wine).
+      - name: Build victory.exe (release, mimalloc) from Linux
+        env:
+          XWIN_ACCEPT_LICENSE: "1"
+        run: scripts/linux/build-xwin.sh --mimalloc
       - name: Native tests
         run: |
           cargo test --locked -p victory-core -p victory-formats -p victory-pipeline -p victory-game -p victory-shader -p xtask
@@ -112,5 +120,13 @@ jobs:
           path: |
             target/x86_64-pc-windows-msvc/diag/victory.exe
             target/x86_64-pc-windows-msvc/diag/victory.pdb
+          retention-days: 14
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: victory-release-${{ github.sha }}
+          path: |
+            target/x86_64-pc-windows-msvc/release/victory.exe
+            target/x86_64-pc-windows-msvc/release/victory.pdb
           retention-days: 14
           if-no-files-found: error

@@ -574,6 +574,18 @@ class Playtest(unittest.TestCase):
         # TuxBox review 2026-12-01: a DirectStorage write makes the texture slots under it due only when asked
         # (bit 2 of VICTORY_PAGE_WRITES; "1" is bits 1 and 2): one run for the stale and stand-in textures.
         self.assertEqual(runs["pageslots"], ["VICTORY_PAGE_WRITES=1"])
+        # The fork review of 2026-12-02: two runs with no code, read by the layer, neither by default.
+        self.assertEqual(runs["libsamplers"], ["VICTORY_LIBRARY_STATIC_SAMPLERS=1"])
+        self.assertEqual(runs["thin3"], ["VICTORY_THIN_THREADS=3"])
+        for name, path, read in (("libsamplers", ("pipeline", "library.rs"), '"VICTORY_LIBRARY_STATIC_SAMPLERS"'),
+                                 ("thin3", ("list", "thin.rs"), '"VICTORY_THIN_THREADS"')):
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+            with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", *path)) as f:
+                self.assertIn(read, f.read(), name)
+        # No core file of the title's 20 GB process when it crashes.
+        with open(os.path.join(here, "..", "linux", "play.sh")) as f:
+            self.assertIn("\nulimit -c 0 2>/dev/null || true\n", f.read())
         self.assertNotIn("pageslots", defaults_listed)
         self.assertNotIn("pageslots", second_listed)
         with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "watch.rs")) as f:

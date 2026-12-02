@@ -46,6 +46,9 @@
 #   cap30     the title's 30 fps cap again: play.sh sets no cap since session H
 #   aliascast0, aliasdirect0, heapsys: play.sh's defaults of session G
 #             turned off one at a time: what each buys on this PC
+#   libsamplers pipelines with static samplers kept in the library: the first
+#             minute, and graded light (the fork review of 2026-12-02)
+#   thin3     three list threads, for a six-core processor
 #   pageslots DirectStorage writes make the texture slots under them due again:
 #             stand-in assets and textures that stay stale (the picture)
 #   alias1    short-lived targets sharing pages, the layer's default on a card of
@@ -130,6 +133,8 @@ digestaes|VICTORY_DIGEST_AES=1|no|guarded textures hashed with AES rounds, not f
 rangememo|VICTORY_RANGE_MEMO=1|no|ranges already compared are not read again (upstream 8ab3c034, 7ada6b27; about 60 MB a frame there): copy and preparing in the report
 constonce|VICTORY_CONSTANTS_ONCE=1|no|constant buffers of the same bytes filled once in a list, every table that shows them pointed at that fill (mandy 357c71023; 71 percent of the fills repeated bytes there, frame -0.39 ms on an RTX 3080): preparing and fps against base, and the picture (wrong constants would show as wrong colours, positions or lighting)
 library0|VICTORY_LIBRARY=0|no|no host pipeline library: pipelines come from vkd3d-proton and the driver disk cache only (Vice-Tay d9d53e70: under Wine on NVIDIA the library pipelines were compiled again at every launch): the first minute fps and stalls; run it twice in a row
+libsamplers|VICTORY_LIBRARY_STATIC_SAMPLERS=1|no|pipelines with static samplers loaded from and kept in the pipeline library, not made again every start (about 1,200 compiled per start, tapin): the first minute and the opening cutscene; the picture where light is graded (posterized light in steps with green and magenta fringes was what NVIDIA on Windows did before the samplers were made in one order)
+thin3|VICTORY_THIN_THREADS=3|no|three list threads, not eight (for a six-core processor: VIctory-Neo had frames over 50 ms about halved on a six-core stand-in, fps about the same): frames over 50 ms and fps
 cardall|VICTORY_CARD_ALL=1|no|every title buffer given a copy on the card, not only those of 64 KiB and up (in upstream 11-30 benchmark set; session G: 1.1 percent more fps, within the noise, left off for the card memory a 16 GB card lacks): fps, card memory
 pageslots|VICTORY_PAGE_WRITES=1|no|a DirectStorage write also makes the placed textures picked by index under it due again, not only the guarded blocks (watch.rs page_writes, bits 1 and 2; by default a texture slot is checked again only 4, 12, 40, 120 and 400 frames after its upload): grey stand-in assets, missing walls, a cutscene outfit that comes and goes; the report texture queue lines, since bit 2 once flooded the queue
 waterlight0|VICTORY_WATER_LIGHT=0|no|the water two tiled light programs left out (upstream default on 32-lane cards since 11-29): fps at the boat, and how much darker the water looks
