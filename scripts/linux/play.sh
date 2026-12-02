@@ -173,7 +173,7 @@ default WINEFSYNC "1"
 default WINEESYNC "1"
 default WINENTSYNC "1"
 default VICTORY_WINDOWS_BAR_MB "6144"
-default VICTORY_ALIAS_TARGETS "0"
+default VICTORY_ALIAS_TARGETS "1"  # korvax: 16 GB card, shared pages (confirmation 025)
 MAX_MAPS="$(cat "${MAX_MAP_COUNT_FILE:-/proc/sys/vm/max_map_count}" 2>/dev/null || true)"
 case "$MAX_MAPS" in ''|*[!0-9]*) MAX_MAPS=0 ;; esac
 NOTE=""
@@ -201,6 +201,9 @@ GAME_WIN="$(winpath "$GAME_EXE")"
 CMD=("$WINE" "$VICTORY_EXE" run "$GAME_WIN" --console "$CONSOLE" --execute)
 # PRELOAD=1: `victory preload` over the title folder (translate, warm the driver cache, fill the library) instead of a run.
 [ "${PRELOAD:-0}" = 1 ] && CMD=("$WINE" "$VICTORY_EXE" preload "$(winpath "$(dirname "$GAME_EXE")")")
+# PRELOAD=shaders / PRELOAD=warm: the two steps alone (builds without `preload`, e.g. foxhound).
+[ "${PRELOAD:-0}" = shaders ] && CMD=("$WINE" "$VICTORY_EXE" shaders "$(winpath "$(dirname "$GAME_EXE")")")
+[ "${PRELOAD:-0}" = warm ] && CMD=("$WINE" "$VICTORY_EXE" warm)
 if [ ${#TITLE_ARGS[@]} -gt 0 ]; then CMD+=(-- "${TITLE_ARGS[@]}"); fi
 NETWORK="none (unshare -rn; NET=1 allows it)"
 [ "${NET:-0}" = 1 ] && NETWORK="allowed (NET=1)"
