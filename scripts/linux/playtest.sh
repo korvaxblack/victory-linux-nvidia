@@ -51,7 +51,8 @@
 #   thin3     three list threads, for a six-core processor
 #   noticerev0, noticeheap0, texlook0, texretry0: the stand-in fixes of session I
 #             (on by default) turned off one at a time
-#   opaquegrey, widenv, planes: session I's switches that are off by default
+#   opaquegrey, widenv, planes, smallcopy, noquery, pageask: session I's switches
+#             that are off by default
 #   pageslots DirectStorage writes make the texture slots under them due again:
 #             stand-in assets and textures that stay stale (the picture)
 #   alias1    short-lived targets sharing pages, the layer's default on a card of
@@ -145,6 +146,9 @@ texretry0|VICTORY_TEXTURE_RETRY=0|no|a texture refused for want of card memory r
 opaquegrey|VICTORY_STANDIN_OPAQUE=1|no|the 1x1 grey stand-in made opaque (its alpha was 0.5, which flips alpha-tested foliage in and out; SlaktarnVI): the distant trees flickering, against a solid grey card until a texture arrives
 widenv|VICTORY_INDIRECT_WIDE_NV=1|no|NVIDIA cards run indirect dispatches wider than 65535 groups, as AMD cards do (the title tile list of 67440 lost its last 1905 tiles, the lowest of the picture; VIctory-NVIDIA-8GB): the light in the bottom part of the picture, no hang, and the log line device_says
 planes|VICTORY_PLANE_LOCKLESS=1|no|single-level planes the processor writes read without the runtime mapping lock first, kept only when no mapping change overlapped the read (foxhound PLANE_PIN, made safe): preparing while scenes stream in
+smallcopy|VICTORY_SMALL_COPY=1|no|copies under 1 KiB by SSE2 moves inside the fault range, not rep movsb (upstream 36c23d49: 64 B at 1.4 to 4.8 GB/s, Ryzen 7 3700X): copy and preparing in the report against base
+noquery|VICTORY_FAULT_NO_QUERY=1|no|a write fault waiting while another thread opens its block asks Windows nothing, trusting a bit the opening set (foxhound: the fault handler 29-30 to 7 ms a frame summed over the title threads): faults and preparing in the report
+pageask|VICTORY_PAGE_ASK=1|no|a fault asks about its one page (QueryWorkingSetEx) before the whole region (VirtualQuery; VIctory-Neo: title threads fault time 17 to 3 ms a frame): faults and preparing in the report, whether GE-Proton answers one page cheaper
 cardall|VICTORY_CARD_ALL=1|no|every title buffer given a copy on the card, not only those of 64 KiB and up (in upstream 11-30 benchmark set; session G: 1.1 percent more fps, within the noise, left off for the card memory a 16 GB card lacks): fps, card memory
 pageslots|VICTORY_PAGE_WRITES=1|no|a DirectStorage write also makes the placed textures picked by index under it due again, not only the guarded blocks (watch.rs page_writes, bits 1 and 2; by default a texture slot is checked again only 4, 12, 40, 120 and 400 frames after its upload): grey stand-in assets, missing walls, a cutscene outfit that comes and goes; the report texture queue lines, since bit 2 once flooded the queue
 waterlight0|VICTORY_WATER_LIGHT=0|no|the water two tiled light programs left out (upstream default on 32-lane cards since 11-29): fps at the boat, and how much darker the water looks

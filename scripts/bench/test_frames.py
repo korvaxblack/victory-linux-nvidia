@@ -646,7 +646,8 @@ class Playtest(unittest.TestCase):
         session_i = {"noticerev0": ["VICTORY_NOTICE_REVISIT=0"], "noticeheap0": ["VICTORY_NOTICE_PER_HEAP=0"],
                      "texlook0": ["VICTORY_TEXTURE_LOOK_MS=0"], "texretry0": ["VICTORY_TEXTURE_RETRY=0"],
                      "opaquegrey": ["VICTORY_STANDIN_OPAQUE=1"], "widenv": ["VICTORY_INDIRECT_WIDE_NV=1"],
-                     "planes": ["VICTORY_PLANE_LOCKLESS=1"]}
+                     "planes": ["VICTORY_PLANE_LOCKLESS=1"], "smallcopy": ["VICTORY_SMALL_COPY=1"],
+                     "noquery": ["VICTORY_FAULT_NO_QUERY=1"], "pageask": ["VICTORY_PAGE_ASK=1"]}
         for name, switches in session_i.items():
             self.assertEqual(runs[name], switches, name)
             self.assertNotIn(name, defaults_listed)
