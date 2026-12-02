@@ -1,3 +1,32 @@
+# Session I's batch (built 2026-12-02 while session H runs; from `FORK-SWEEP-2026-12-02.md`)
+
+Every item is tested against a copy of the code before it. The fixes are on, each with an `=0` that restores the old
+code exactly. The other changes are off, each with a run that turns it on.
+
+| Switch | Default | What | Source | Run |
+|---|---|---|---|---|
+| `VICTORY_NOTICE_REVISIT` | on | after the list of memory notices under texture views overflows (32,768), the next pass makes every placed slot due once | klbf 2d4546c | `noticerev0` |
+| `VICTORY_NOTICE_PER_HEAP` | on | the notices in a numbered ring, each view heap with its own cursor (ours let the first heap take them all) | vinividivici 7af243f | `noticeheap0` |
+| `VICTORY_TEXTURE_LOOK_MS` | 4000 | a slot whose memory is away is looked at again about every 4 s by the frame clock, not only every pass or 256 frames (9.5 s at 27 fps, 32 s in the opening cutscene) | VIctory-RDNA d5662ea | `texlook0` |
+| `VICTORY_TEXTURE_RETRY` | on | a texture refused for card memory (`E_OUTOFMEMORY`) is tried again after 500 ms; held back while anything failed for memory in the last 500 ms or while `VICTORY_ROOM_REAL` sees the budget | ruff-lab 92c5eb2 | `texretry0` |
+| `VICTORY_STANDIN_OPAQUE` | off | the 1x1 grey stand-in made opaque (its alpha 0.5 flips alpha-tested foliage in and out) | SlaktarnVI dd0bd32, alpha part | `opaquegrey` |
+| `VICTORY_INDIRECT_WIDE_NV` | off | NVIDIA cards run indirect dispatches wider than 65,535 groups, as AMD cards do; capped at the device's `Max1DDispatchSize` where it answers (log `device_says`) | VIctory-NVIDIA-8GB df405de | `widenv` |
+| `VICTORY_PLANE_LOCKLESS` | off | plane uploads read without the runtime's mapping lock first, kept only when no mapping change overlapped (foxhound's version kept mixed reads in over 100 of 200 test cases) | foxhound `PLANE_PIN` | `planes` |
+| `VICTORY_SMALL_COPY` | off | copies under 1 KiB by SSE2 moves inside the fault range; same bytes and same faults as `rep movsb`, also where the destination begins inside the source | upstream 36c23d49 | `smallcopy` |
+| `VICTORY_FAULT_NO_QUERY` | off | a fault waiting while another thread opens its block trusts a bit that opening set, and asks Windows nothing | foxhound 5126fa3a | `noquery` |
+| `VICTORY_PAGE_ASK` | off | a fault asks about its one page (`QueryWorkingSetEx`) before the region; Wine 9.0 answers it correctly | VIctory-Neo 976ad1b | `pageask` |
+
+**Not taken:**
+- foxhound's `PLANE_SAME` (planes not uploaded again while unchanged). Its model differed from the old code in 48 of 2,000 runs, during video playback. With that mended it still shows a plane a frame late whenever the title writes it after the frame's first use, or lists go out of order: not the same results.
+- VIctory-RDNA's texture-lateness meter (timestamps in the texture queue): later.
+
+**Runs (with session H's winners folded in first):**
+- the fixes' undo runs in one part, with the base's picture checked for grey stand-ins;
+- `opaquegrey`, `widenv` and `planes` with the picture;
+- `smallcopy`, `noquery`, `pageask` and `planes` for preparing, faults and copy.
+
+---
+
 # What session G decided, and the next batch (updated 2026-12-01, after session G)
 
 ## Session G's answers (`notes/PLAYTEST-2026-11-30-5090.md`)
