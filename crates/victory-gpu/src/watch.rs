@@ -2047,6 +2047,25 @@ static OPENING: Bits = Bits::new();
 /// which takes their clean notes.
 static TOLD: Bits = Bits::new();
 
+/// Of the blocks in [`OPENING`], those the opening fault has made writable
+/// itself: its change of protection ([`open_unlocked`]) found our read-only
+/// one there and made the block read-write. Set after that change, cleared
+/// by [`settle`] before `OPENING`'s bit is.
+///
+/// While the bit is set the block is committed read-write memory: what a
+/// fault waiting for the opening relies on to ask Windows nothing
+/// ([`no_query`]). Why: the change that set it found `PAGE_READONLY` there,
+/// so a guard that made the block so had done it; until the fault is
+/// settled nothing of ours makes the block read-only again ([`guard_locked`]
+/// leaves an unsettled block alone, [`protect_alias`] refuses one being
+/// opened); and settling clears this bit first. What can break it is a
+/// change behind our back: the title's own protection or unmapping of the
+/// page, or a guard's protection over a block that was read-only already
+/// for some reason not ours. Then the write sent back faults again, and
+/// that fault asks as before ([`SENT_BACK`]). Tests check it at every write
+/// sent back so (`told_unasked`).
+static OPEN_DONE: Bits = Bits::new();
+
 /// The blocks in `Guards::aliased`, for a fault that takes no lock: one that
 /// finds its block's bit here tells the other views of its page as written,
 /// as [`open`] does; one that does not, opens its block alone. The bit is
@@ -2100,6 +2119,147 @@ fn unlocked() -> bool {
 thread_local! {
     /// [`unlocked`], for this thread's faults.
     static UNLOCKED_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a write fault on a block another thread is opening waits for that
+/// one by its bit alone ([`OPEN_DONE`]) and asks Windows nothing
+/// (`VICTORY_FAULT_NO_QUERY=1`; off by default: it asks whether the address
+/// is writable, `VirtualQuery`, after every 64 spins, as before).
+///
+/// Each question waits for the address space behind the opening fault's own
+/// change of protection. foxhound timed them in a cutscene at 0.3 to 0.4 ms
+/// a call, 35 to 46 calls a frame on the title's threads; answered by the
+/// bit, the handler's time fell from 29-30 to 7 ms a frame, summed over the
+/// title's threads (RTX 4070 SUPER, Windows). Ported from foxhound
+/// (readmet3xt-lab/foxhound 5126fa3a by readmet3xt-lab, GPL-3.0, where it is
+/// on and `VICTORY_FAULT_ASK=1` asks as before); fork review 2026-12-02.
+/// Unlike foxhound's, the bit is set only when the opening's change found
+/// our read-only protection, and a write sent back unasked that faults again
+/// at once asks as before (foxhound sends it back up to eight times).
+fn no_query() -> bool {
+    #[cfg(test)]
+    if NO_QUERY_IN_TEST.get() {
+        return true;
+    }
+    crate::asked_for!("VICTORY_FAULT_NO_QUERY")
+}
+
+thread_local! {
+    /// The address this thread's last wait sent its write back to without a
+    /// question ([`no_query`]; 0: none). A fault there next asks as before:
+    /// the block was not writable after all (its [`OPEN_DONE`] bit broken by
+    /// a change behind our back), and that is the old wait's to find.
+    static SENT_BACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`no_query`], for this thread's faults.
+    static NO_QUERY_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What a write fault waiting for another thread's opening of its block
+/// looks at ([`wait_opening`]): in the handler the bits, Windows and the
+/// clock ([`Live`]); in tests a model's.
+trait Opening {
+    /// Whether the block is being opened ([`OPENING`]).
+    fn opening(&self) -> bool;
+    /// Whether the opening fault has made it writable ([`OPEN_DONE`]).
+    fn done(&self) -> bool;
+    /// Whether the address is committed read-write memory: Windows asked
+    /// ([`writable`]).
+    fn writable(&self) -> bool;
+    /// Microseconds since the wait began.
+    fn waited(&self) -> u128;
+    /// A pause between looks.
+    fn pause(&self);
+}
+
+/// How a wait for another thread's opening ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wait {
+    /// Windows said the address is writable: the write is made again.
+    Writable,
+    /// The opening's bit said so, nothing asked: the write is made again.
+    Told,
+    /// Not opened within 100 microseconds, or opened and settled: the
+    /// handler goes on the locked way.
+    Over,
+}
+
+/// A write fault on a block another thread is opening waits for that one,
+/// 100 microseconds at most: asking Windows after every pause (`ask`, as
+/// before), or by the opening's bit alone ([`no_query`]).
+fn wait_opening(o: &impl Opening, ask: bool) -> Wait {
+    while o.opening() && o.waited() < 100 {
+        if ask {
+            if o.writable() {
+                return Wait::Writable;
+            }
+        } else if o.done() {
+            return Wait::Told;
+        }
+        o.pause();
+    }
+    Wait::Over
+}
+
+/// [`Opening`] in the handler: the fault at `at` in `block`, its wait begun
+/// at `began`.
+struct Live {
+    block: usize,
+    at: usize,
+    began: std::time::Instant,
+}
+
+impl Opening for Live {
+    fn opening(&self) -> bool {
+        OPENING.any(self.block, self.block + 1)
+    }
+    fn done(&self) -> bool {
+        OPEN_DONE.any(self.block, self.block + 1)
+    }
+    fn writable(&self) -> bool {
+        writable(self.at)
+    }
+    fn waited(&self) -> u128 {
+        self.began.elapsed().as_micros()
+    }
+    fn pause(&self) {
+        for _ in 0..64 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: this thread's writes sent back without a question
+    /// ([`Wait::Told`]), and of those the ones whose address Windows then
+    /// said was not writable while the block's [`OPEN_DONE`] bit stayed set
+    /// throughout: the invariant broken ([`told_unasked`]).
+    static TOLD_UNASKED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Tests: how often [`settle`] has cleared an [`OPEN_DONE`] bit.
+#[cfg(test)]
+static OPEN_DONE_CLEARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tests: the check of [`OPEN_DONE`]'s invariant for a write just sent back
+/// unasked. The count of clears, then the bit, are read before the question
+/// and after it: set both times with no clear between, the bit was set
+/// throughout (a clear and a new opening's set between would have counted),
+/// and then the address must have been writable.
+#[cfg(test)]
+fn told_unasked(block: usize, at: usize) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let clears = OPEN_DONE_CLEARS.load(SeqCst);
+    let before = OPEN_DONE.any(block, block + 1);
+    let writable = writable(at);
+    let after = OPEN_DONE.any(block, block + 1);
+    let wrong = before && after && !writable && OPEN_DONE_CLEARS.load(SeqCst) == clears;
+    let (told, broken) = TOLD_UNASKED.get();
+    TOLD_UNASKED.set((told + 1, broken + u64::from(wrong)));
 }
 
 /// Diagnostics, since the last line: write faults opened under the lock,
@@ -2157,6 +2317,12 @@ fn open_unlocked(block: usize) -> bool {
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
         done = false;
     }
+    // Our read-only made writable by this change: the bit for those that
+    // wait ([`OPEN_DONE`]; not for a block found writable already, which a
+    // guard begun since may yet make read-only).
+    if done && old == PAGE_READONLY {
+        OPEN_DONE.set(block);
+    }
     #[cfg(feature = "diagnostics")]
     let told = others.len();
     // After the protection: who settles it may let the block be guarded again.
@@ -2201,6 +2367,7 @@ fn settle(g: &mut Guards) {
             for &other in &others {
                 TOLD.clear(other);
             }
+            open_done_clear(block);
             OPENING.clear(block);
             continue;
         }
@@ -2232,8 +2399,17 @@ fn settle(g: &mut Guards) {
         for &other in &others {
             TOLD.clear(other);
         }
+        open_done_clear(block);
         OPENING.clear(block);
     }
+}
+
+/// Clears `block`'s [`OPEN_DONE`] bit, before its [`OPENING`] bit is cleared
+/// (in tests counted after, for `told_unasked`).
+fn open_done_clear(block: usize) {
+    OPEN_DONE.clear(block);
+    #[cfg(test)]
+    OPEN_DONE_CLEARS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Whether a block of `[first, last)` is being opened by a fault without the
@@ -4361,17 +4537,21 @@ pub(crate) fn install() {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             // Another thread is opening it so: writable in a few
-            // microseconds, with no lock waited for.
+            // microseconds, with no lock waited for. Asked of Windows, or
+            // ([`no_query`]) told by the opening's bit, unless this very
+            // write was sent back so and faulted again.
             let began = std::time::Instant::now();
-            while OPENING.any(block, block + 1) && began.elapsed().as_micros() < 100 {
-                if writable(at) {
-                    #[cfg(feature = "diagnostics")]
-                    crate::faultbook::note(crate::faultbook::What::Open, block, began.elapsed().as_nanos() as usize, 0);
-                    return EXCEPTION_CONTINUE_EXECUTION;
+            let ask = !no_query() || SENT_BACK.replace(0) == at;
+            let wait = wait_opening(&Live { block, at, began }, ask);
+            if wait != Wait::Over {
+                if wait == Wait::Told {
+                    SENT_BACK.set(at);
+                    #[cfg(test)]
+                    told_unasked(block, at);
                 }
-                for _ in 0..64 {
-                    std::hint::spin_loop();
-                }
+                #[cfg(feature = "diagnostics")]
+                crate::faultbook::note(crate::faultbook::What::Open, block, began.elapsed().as_nanos() as usize, 0);
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
             #[cfg(feature = "diagnostics")]
             FAULTS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6808,16 +6988,37 @@ mod tests {
     /// tells them.
     #[test]
     fn faults_at_once_on_one_block_all_go_on() {
+        faults_at_once(false);
+    }
+
+    /// The same with the waits for another's opening unasked
+    /// (`VICTORY_FAULT_NO_QUERY=1`): every write is told, and every write
+    /// sent back without a question found its block writable, as Windows
+    /// said right after (`told_unasked`: [`OPEN_DONE`]'s invariant).
+    #[test]
+    fn faults_at_once_unasked_all_go_on() {
+        let (told, broken) = faults_at_once(true);
+        println!("{told} writes sent back unasked");
+        assert!(told > 0, "some faults waited for another's opening");
+        assert_eq!(broken, 0, "of {told} writes sent back unasked");
+    }
+
+    /// [`faults_at_once_on_one_block_all_go_on`], with the waits unasked or
+    /// not: the writes sent back unasked, and of those the ones that found
+    /// the block not writable (all threads').
+    fn faults_at_once(no_query: bool) -> (u64, u64) {
         const THREADS: usize = 8;
         const ROUNDS: usize = 100;
         let (section, one, two) = two_views(2 * BLOCK);
         let barrier = std::sync::Barrier::new(THREADS + 1);
         let mut missed = None;
+        let told = std::sync::Mutex::new((0, 0));
         std::thread::scope(|s| {
             for t in 0..THREADS {
-                let barrier = &barrier;
+                let (barrier, told) = (&barrier, &told);
                 s.spawn(move || {
                     UNLOCKED_IN_TEST.set(t % 4 != 3);
+                    NO_QUERY_IN_TEST.set(no_query);
                     for round in 0..ROUNDS {
                         barrier.wait();
                         let view = if (round + t) % 3 == 0 { two } else { one };
@@ -6825,6 +7026,9 @@ mod tests {
                         unsafe { ((view + round % 2 * BLOCK + t * 8) as *mut u64).write_volatile(round as u64) };
                         barrier.wait();
                     }
+                    let (n, wrong) = TOLD_UNASKED.get();
+                    let mut told = told.lock().unwrap_or_else(|e| e.into_inner());
+                    *told = (told.0 + n, told.1 + wrong);
                 });
             }
             let mut last = [[0u64; 2]; 2];
@@ -6846,6 +7050,496 @@ mod tests {
         });
         assert_eq!(missed, None);
         drop_views(section, &[one, two], 2 * BLOCK);
+        told.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A write sent back without a question to a block that is not writable
+    /// after all (here the opening's bit set by hand over a read-only block,
+    /// as a change behind our back would leave it): the check finds the
+    /// invariant broken, the write faults once more, and that fault asks
+    /// Windows and goes on as before, the locked way, which opens the block.
+    #[test]
+    fn a_write_sent_back_unasked_that_faults_again_asks() {
+        let (section, one, two) = two_views(BLOCK);
+        let block = one / BLOCK;
+        assert_eq!(guard(one, one + BLOCK), Some(vec![block]));
+        assert!(!writable(one));
+        // Another fault is opening it (never queued, so the lock opens it),
+        // and its bit says writable.
+        assert!(!OPENING.swap_on(block));
+        OPEN_DONE.set(block);
+        let before = TOLD_UNASKED.get();
+        let began = std::time::Instant::now();
+        UNLOCKED_IN_TEST.set(true);
+        NO_QUERY_IN_TEST.set(true);
+        // SAFETY: the guarded view, opened by the handler.
+        unsafe { ((one + 24) as *mut u64).write_volatile(7) };
+        NO_QUERY_IN_TEST.set(false);
+        UNLOCKED_IN_TEST.set(false);
+        let after = TOLD_UNASKED.get();
+        assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1), "sent back once, and found wrong");
+        assert!(began.elapsed() >= std::time::Duration::from_micros(100), "the fault after it waited, asking");
+        assert_eq!(SENT_BACK.get(), 0, "the fault after it asked");
+        assert!(writable(one));
+        open_done_clear(block);
+        OPENING.clear(block);
+        // The write is told.
+        let (_, written) = writes(one, one + BLOCK, true).expect("a view");
+        assert!(written.iter().any(|w| w.0 == block));
+        drop_views(section, &[one, two], BLOCK);
+    }
+}
+
+/// `VICTORY_FAULT_NO_QUERY`: the wait of a write fault on a block another
+/// thread is opening, before and now, on a model of that block's story whose
+/// answers stand in for the system's (the protection, the bits, the clock):
+/// the same looks with the switch off, and with it on the same decisions at
+/// the same moments, nothing asked while the block is being opened, and no
+/// write sent back unasked to a block that is not writable. Negative
+/// controls: an opening that sets its bit before its change of protection,
+/// and a wait that never asks again after a write sent back unasked faults.
+#[cfg(test)]
+mod no_query_tests {
+    use super::{Opening, Wait, wait_opening};
+    use std::cell::{Cell, RefCell};
+
+    /// The wait before, as it was in [`super::install`]'s handler, over the
+    /// same looks: whether the write is made again.
+    fn old_wait_opening(o: &impl Opening) -> bool {
+        while o.opening() && o.waited() < 100 {
+            if o.writable() {
+                return true;
+            }
+            o.pause();
+        }
+        false
+    }
+
+    /// Seeded numbers (xorshift).
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 >> 8
+        }
+    }
+
+    /// What the opening fault found where it changed the protection.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Found {
+        /// Our read-only one: the block is made read-write, and its bit set.
+        Ours,
+        /// Read-write already (a late fault): no change and no bit; a
+        /// guard's read-only came after it, before the waiting fault.
+        Late,
+        /// The change failed: read-only still.
+        Failed,
+        /// Some other protection, put back at once: read-write a moment.
+        Other,
+    }
+
+    /// What happens to the block, at a time in microseconds.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Event {
+        /// The opening fault's change of protection.
+        Change(Found),
+        /// The other protection put back (after `Change(Other)`).
+        PutBack,
+        /// The opening fault sets its [`super::OPEN_DONE`] bit.
+        Done,
+        /// It queues itself to be settled.
+        Queued,
+        /// The next holder of the lock settles it, if queued.
+        Settled,
+        /// A refresh guards the block again (once settled): read-only.
+        Guarded,
+        /// The title makes the page read-only itself, behind our back.
+        Foreign,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Block {
+        writable: bool,
+        opening: bool,
+        done: bool,
+        protected: bool,
+        queued: bool,
+        /// Settling gives the guard up (not so of a late fault's).
+        took: bool,
+    }
+
+    /// One look of a wait and its answer.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Look {
+        Opening(bool),
+        Done(bool),
+        Writable(bool),
+        Waited(u128),
+        Pause,
+    }
+
+    /// The block's story and a write's view of it: the events at their
+    /// times, the pauses between looks, the clock, and what was looked at.
+    struct Story {
+        events: Vec<(u64, Event)>,
+        pauses: Vec<u64>,
+        now: Cell<u64>,
+        began: Cell<u64>,
+        pause: Cell<usize>,
+        applied: Cell<usize>,
+        block: RefCell<Block>,
+        trace: RefCell<Vec<Look>>,
+        /// Questions to Windows while the block was being opened.
+        asked_opening: Cell<u32>,
+        /// Writes sent back unasked, and of those to a block not writable.
+        told: Cell<u32>,
+        told_wrong: Cell<u32>,
+        /// Waits that ended on Windows' "writable" while the block's bit was
+        /// not set: in the moment between an opening's change and its bit,
+        /// or of a change put back at once.
+        between: Cell<u32>,
+    }
+
+    impl Story {
+        fn new(events: &[(u64, Event)], pauses: &[u64]) -> Story {
+            let start = Block { writable: false, opening: true, done: false, protected: true, queued: false, took: true };
+            let story = Story {
+                events: events.to_vec(),
+                pauses: pauses.to_vec(),
+                now: Cell::new(0),
+                began: Cell::new(0),
+                pause: Cell::new(0),
+                applied: Cell::new(0),
+                block: RefCell::new(start),
+                trace: RefCell::new(Vec::new()),
+                asked_opening: Cell::new(0),
+                told: Cell::new(0),
+                told_wrong: Cell::new(0),
+                between: Cell::new(0),
+            };
+            story.catch_up();
+            story
+        }
+
+        fn state(&self) -> Block {
+            *self.block.borrow()
+        }
+
+        /// The events up to now, in order.
+        fn catch_up(&self) {
+            while let Some(&(at, event)) = self.events.get(self.applied.get()) {
+                if at > self.now.get() {
+                    break;
+                }
+                let mut b = self.block.borrow_mut();
+                match event {
+                    Event::Change(Found::Ours | Found::Other) => b.writable = true,
+                    Event::Change(Found::Late) => b.took = false,
+                    Event::Change(Found::Failed) => {}
+                    Event::PutBack | Event::Foreign => b.writable = false,
+                    Event::Done => b.done = true,
+                    Event::Queued => b.queued = true,
+                    Event::Settled => Story::settle(&mut b),
+                    Event::Guarded => {
+                        if !b.opening {
+                            b.protected = true;
+                            b.writable = false;
+                        }
+                    }
+                }
+                drop(b);
+                self.applied.set(self.applied.get() + 1);
+            }
+        }
+
+        /// As [`super::settle`]: a queued opening's bit, then `OPENING`, and
+        /// the guard if it took the block.
+        fn settle(b: &mut Block) {
+            if !b.queued {
+                return;
+            }
+            b.queued = false;
+            b.done = false;
+            b.opening = false;
+            if b.took {
+                b.protected = false;
+            }
+        }
+
+        fn tick(&self) {
+            self.now.set(self.now.get() + 1);
+            self.catch_up();
+        }
+
+        /// The handler after a wait that ended so, as it is (unchanged):
+        /// three times a look, then the lock, which settles what is queued
+        /// and opens the block if it is guarded; then one question.
+        /// Whether the write is made again.
+        fn rest(&self, opened: &mut u32) -> bool {
+            for _ in 0..3 {
+                self.tick();
+                let b = self.state();
+                if !b.protected && b.writable {
+                    return true;
+                }
+                let mut b = self.block.borrow_mut();
+                Story::settle(&mut b);
+                if b.protected {
+                    b.protected = false;
+                    b.writable = true;
+                    *opened += 1;
+                    return true;
+                }
+            }
+            self.tick();
+            self.state().writable
+        }
+    }
+
+    impl Opening for Story {
+        fn opening(&self) -> bool {
+            let v = self.state().opening;
+            self.trace.borrow_mut().push(Look::Opening(v));
+            v
+        }
+        fn done(&self) -> bool {
+            let v = self.state().done;
+            self.trace.borrow_mut().push(Look::Done(v));
+            v
+        }
+        fn writable(&self) -> bool {
+            let b = self.state();
+            if b.opening {
+                self.asked_opening.set(self.asked_opening.get() + 1);
+            }
+            self.trace.borrow_mut().push(Look::Writable(b.writable));
+            b.writable
+        }
+        fn waited(&self) -> u128 {
+            let v = u128::from(self.now.get() - self.began.get());
+            self.trace.borrow_mut().push(Look::Waited(v));
+            v
+        }
+        fn pause(&self) {
+            let i = self.pause.get();
+            self.pause.set(i + 1);
+            self.now.set(self.now.get() + self.pauses[i % self.pauses.len()]);
+            self.catch_up();
+            self.trace.borrow_mut().push(Look::Pause);
+        }
+    }
+
+    /// How a write's faults ended.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Fate {
+        /// It went through after `faults` faults, `opened` times opening the
+        /// block itself or under the lock.
+        Through { faults: u32, opened: u32 },
+        /// Passed on (the failing exit, or the next handler).
+        PassedOn { faults: u32 },
+        /// Still faulting after a thousand.
+        Stuck,
+    }
+
+    impl Fate {
+        fn through(self) -> Option<bool> {
+            match self {
+                Fate::Through { .. } => Some(true),
+                Fate::PassedOn { .. } => Some(false),
+                Fate::Stuck => None,
+            }
+        }
+        fn faults(self) -> u32 {
+            match self {
+                Fate::Through { faults, .. } | Fate::PassedOn { faults } => faults,
+                Fate::Stuck => u32::MAX,
+            }
+        }
+    }
+
+    /// How the faults wait.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Way {
+        /// As before ([`old_wait_opening`]).
+        Before,
+        /// [`wait_opening`] with the switch off: asking.
+        Asking,
+        /// With the switch on: unasked, but after a write sent back so
+        /// faulted again (`SENT_BACK`).
+        Unasked,
+        /// A negative control: unasked always.
+        Unbounded,
+    }
+
+    /// A write's faults on the story's block, the first one waiting for
+    /// the opening; the clock moves a microsecond a step besides the
+    /// pauses. Its fate, and each wait's end: (write made again, when).
+    fn run(story: &Story, way: Way) -> (Fate, Vec<(bool, u64)>) {
+        let (mut faults, mut opened, mut sent_back) = (0u32, 0u32, false);
+        let mut waits = Vec::new();
+        loop {
+            faults += 1;
+            if faults > 1000 {
+                return (Fate::Stuck, waits);
+            }
+            let b = story.state();
+            let mut again = false;
+            if b.protected && !b.opening {
+                // This fault opens the block itself, without the lock.
+                let mut b = story.block.borrow_mut();
+                b.protected = false;
+                b.writable = true;
+                opened += 1;
+                again = true;
+            } else if b.protected {
+                story.began.set(story.now.get());
+                let wait = match way {
+                    Way::Before => {
+                        if old_wait_opening(story) {
+                            Wait::Writable
+                        } else {
+                            Wait::Over
+                        }
+                    }
+                    Way::Asking => wait_opening(story, true),
+                    Way::Unasked => wait_opening(story, std::mem::take(&mut sent_back)),
+                    Way::Unbounded => wait_opening(story, false),
+                };
+                let b = story.state();
+                match wait {
+                    Wait::Writable if !b.done => story.between.set(story.between.get() + 1),
+                    Wait::Told => {
+                        story.told.set(story.told.get() + 1);
+                        if !b.writable {
+                            story.told_wrong.set(story.told_wrong.get() + 1);
+                        }
+                        sent_back = true;
+                    }
+                    _ => {}
+                }
+                again = wait != Wait::Over;
+                waits.push((again, story.now.get()));
+            }
+            if !again && !story.rest(&mut opened) {
+                return (Fate::PassedOn { faults }, waits);
+            }
+            // The write, made again.
+            story.tick();
+            if story.state().writable {
+                return (Fate::Through { faults, opened }, waits);
+            }
+        }
+    }
+
+    /// A story: how the opening fault changes the protection and when, when
+    /// it is queued and settled, whether a refresh guards the block again
+    /// after, and (`foreign`) whether the title makes the page read-only
+    /// itself meanwhile. `broken`: the opening sets its bit before its
+    /// change (a negative control).
+    fn draw(random: &mut Random, foreign: bool, broken: bool) -> (Vec<(u64, Event)>, Vec<u64>, Found) {
+        let found = match random.next() % 10 {
+            0 => Found::Late,
+            1 => Found::Failed,
+            2 => Found::Other,
+            _ => Found::Ours,
+        };
+        let change = random.next() % 150;
+        let done = change + random.next() % 4;
+        // (Time, order among events at the same time, event.)
+        let mut events = vec![(change, 0, Event::Change(found))];
+        if found == Found::Other {
+            events.push((change + 1 + random.next() % 3, 1, Event::PutBack));
+        }
+        if found == Found::Ours {
+            events.push((if broken { change.saturating_sub(1 + random.next() % 20) } else { done }, 2, Event::Done));
+        }
+        let queued = done + random.next() % 3;
+        events.push((queued, 3, Event::Queued));
+        if !random.next().is_multiple_of(4) {
+            let settled = queued + random.next() % 300;
+            events.push((settled, 4, Event::Settled));
+            if random.next().is_multiple_of(3) {
+                events.push((settled + random.next() % 40, 5, Event::Guarded));
+            }
+        }
+        if foreign {
+            events.push((change + random.next() % 60, 6, Event::Foreign));
+        }
+        events.sort_by_key(|&(at, order, _)| (at, order));
+        let pauses = (0..64).map(|_| 1 + random.next() % 8).collect();
+        (events.into_iter().map(|(at, _, event)| (at, event)).collect(), pauses, found)
+    }
+
+    #[test]
+    fn a_wait_unasked_decides_as_the_wait_that_asks() {
+        let mut random = Random(0x0DDB_1A5E_5BAD_5EED);
+        let (mut told, mut between, mut other) = (0u32, 0u32, 0u32);
+        for round in 0..30_000u32 {
+            let foreign = round % 5 == 4;
+            let (events, pauses, found) = draw(&mut random, foreign, false);
+            let (before, asking, unasked) =
+                (Story::new(&events, &pauses), Story::new(&events, &pauses), Story::new(&events, &pauses));
+            let (fate, waits) = run(&before, Way::Before);
+            // Off: the same looks in the same order, the same answers, the
+            // same fate.
+            assert_eq!((run(&asking, Way::Asking), &*asking.trace.borrow()), ((fate, waits.clone()), &*before.trace.borrow()));
+            let (fate_now, waits_now) = run(&unasked, Way::Unasked);
+            told += unasked.told.get();
+            let in_between = before.between.get() > 0;
+            between += u32::from(in_between);
+            let what = format!("round {round}: {events:?}, before {fate:?} {waits:?}, now {fate_now:?} {waits_now:?}");
+            if foreign {
+                // A write sent back to a block that is not writable faults
+                // once more, and that fault asks as before.
+                assert!(unasked.told_wrong.get() <= 1, "{what}");
+                assert!(fate_now.faults() <= 3, "{what}");
+                continue;
+            }
+            assert_eq!(unasked.asked_opening.get(), 0, "nothing asked while it is being opened: {what}");
+            assert_eq!(unasked.told_wrong.get(), 0, "sent back unasked, not writable: {what}");
+            if !in_between {
+                // The same decisions at the same moments, and so the same
+                // fate.
+                assert_eq!((fate_now, &waits_now), (fate, &waits), "{what}");
+            } else if found == Found::Other {
+                // The write made again in the moment another protection
+                // was not yet put back, before: now never.
+                other += 1;
+                assert!(fate_now.through().is_some(), "{what}");
+            } else {
+                // The moment between the change and its bit: the decision
+                // a look later, or the handler's next step, which finds it
+                // writable; the write goes through.
+                assert_eq!((fate_now.through(), fate.through()), (Some(true), Some(true)), "{what}");
+            }
+        }
+        println!("{told} writes sent back unasked; {between} waits before ended between a change and its bit, {other} of them of a change put back");
+        assert!(told > 1_000 && between > 0 && other > 0, "{told} {between} {other}");
+    }
+
+    /// The negative controls: an opening that sets its bit before its
+    /// change of protection sends writes back to a block not writable yet
+    /// (which the comparison above would catch); a wait that never asks
+    /// again sends a write back over and over while the title has made the
+    /// page read-only behind our back.
+    #[test]
+    fn broken_waits_are_caught() {
+        let mut random = Random(0x0005_EED0_FB0B);
+        let (mut wrong, mut stuck) = (0u32, 0u32);
+        for round in 0..10_000u32 {
+            let (events, pauses, _) = draw(&mut random, false, true);
+            let story = Story::new(&events, &pauses);
+            run(&story, Way::Unasked);
+            wrong += story.told_wrong.get();
+            let (events, pauses, _) = draw(&mut random, round % 2 == 0, false);
+            let story = Story::new(&events, &pauses);
+            stuck += u32::from(run(&story, Way::Unbounded).0.faults() > 3);
+        }
+        println!("{wrong} writes sent back to a block not writable; {stuck} writes faulting more than three times");
+        assert!(wrong > 0 && stuck > 0);
     }
 }
 
