@@ -1,0 +1,49 @@
+name: Mirror to GitLab
+
+# Every update of main (and a run by hand) pushes main and the tags to the GitLab
+# mirror, so the work stays reachable if this repository is taken down.
+# Secrets (repository settings): GITLAB_TOKEN, a GitLab token with
+# write_repository only (a project access token where the plan has them), and
+# GITLAB_REPO, gitlab.com/<namespace>/<project>.git. Without them it does nothing.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-gitlab
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          # The whole history: GitLab may be any number of merges behind.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Push main and tags to GitLab
+        env:
+          TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          REPO: ${{ secrets.GITLAB_REPO }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          if [ -z "$TOKEN" ] || [ -z "$REPO" ]; then
+            echo "GITLAB_TOKEN or GITLAB_REPO not set: nothing mirrored"
+            exit 0
+          fi
+          # Taken with or without the scheme and surrounding spaces.
+          repo="$(printf '%s' "$REPO" | tr -d '[:space:]')"
+          repo="${repo#https://}"
+          repo="${repo#http://}"
+          url="https://oauth2:${TOKEN}@${repo}"
+          # A plain push: main here only moves forward, so a GitLab main that has
+          # gone its own way fails the job instead of being overwritten.
+          git -c credential.helper= push "$url" HEAD:refs/heads/main
+          git -c credential.helper= push "$url" --tags
+          echo "mirrored $(git rev-parse --short HEAD) to GitLab"
