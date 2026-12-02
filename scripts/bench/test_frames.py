@@ -596,7 +596,8 @@ class Playtest(unittest.TestCase):
                                           "VICTORY_WINDOWS_BAR_MB=0", "VICTORY_ALIAS_TARGETS=1", "WINEFSYNC=0",
                                           "WINEESYNC=0", "WINENTSYNC=0", "VICTORY_ALIAS_CAST=0",
                                           "VICTORY_ALIAS_DIRECT=0", "VICTORY_PAIRED_FOR=", "VICTORY_HEAP=",
-                                          "VICTORY_FRAME_INTERVAL_US=33333"])
+                                          "VICTORY_FRAME_INTERVAL_US=33333", "VICTORY_CONSTANTS_ONCE=0",
+                                          "VICTORY_TWIN_BIAS=0", "VICTORY_HOST_FLOAT=0", "VICTORY_DIGEST_AES=0"])
         linux = frames.linux_defaults(os.path.join(here, "..", "linux", "play.sh"))
         for switch in runs["before"][:4] + runs["before"][8:]:
             key, value = switch.split("=", 1)
@@ -611,7 +612,13 @@ class Playtest(unittest.TestCase):
                      # No frame cap for every test from session H on (the owner's choice), as the Windows
                      # launcher's --fps 1000 sets: cap30 puts the title's 30 back.
                      ("VICTORY_FRAME_INTERVAL_US", "1000", "nocap", "cap30", "33333"))
-        for key, value, gone, undo, off in session_g:
+        # Session H's winners (2026-12-02; the rule as amended that day: a switch wins only if it beats both the
+        # base before it and the base2 after it, the picture fine): the same, each run turned into its undo.
+        session_h = (("VICTORY_CONSTANTS_ONCE", "1", "constonce", "constonce0", "0"),
+                     ("VICTORY_TWIN_BIAS", "1", "twinbias", "twinbias0", "0"),
+                     ("VICTORY_HOST_FLOAT", "1", "hostfloat", "hostfloat0", "0"),
+                     ("VICTORY_DIGEST_AES", "1", "digestaes", "digestaes0", "0"))
+        for key, value, gone, undo, off in session_g + session_h:
             self.assertEqual(linux[key], value, key)
             self.assertNotIn(gone, runs)
             self.assertEqual(runs[undo], [f"{key}={off}"], undo)
@@ -666,11 +673,11 @@ class Playtest(unittest.TestCase):
             "guardbatch": ["VICTORY_GUARD_BATCH=1"], "takeblocks": ["VICTORY_TAKE_BLOCKS=1"],
             "widenested": ["VICTORY_WIDE_NESTED=1"], "hashbackoff": ["VICTORY_TEXTURE_HASH_BACKOFF=1"],
             "rangememo": ["VICTORY_RANGE_MEMO=1"], "library0": ["VICTORY_LIBRARY=0"],
-            "digestaes": ["VICTORY_DIGEST_AES=1"],
+            "digestaes0": ["VICTORY_DIGEST_AES=0"],
             "cardall": ["VICTORY_CARD_ALL=1"], "waterlight0": ["VICTORY_WATER_LIGHT=0"],
-            "hostfloat": ["VICTORY_HOST_FLOAT=1"], "floatshort": ["VICTORY_MINMAX_NONZERO=1", "VICTORY_MED3_CLAMP=1"],
+            "hostfloat0": ["VICTORY_HOST_FLOAT=0"], "floatshort": ["VICTORY_MINMAX_NONZERO=1", "VICTORY_MED3_CLAMP=1"],
             "shadowlit": ["VICTORY_SHADOW_RAYS_LIT=1"], "fenceglobal0": ["VICTORY_UAV_FENCE_GLOBAL=0"],
-            "twinbias": ["VICTORY_TWIN_BIAS=1"], "constonce": ["VICTORY_CONSTANTS_ONCE=1"],
+            "twinbias0": ["VICTORY_TWIN_BIAS=0"], "constonce0": ["VICTORY_CONSTANTS_ONCE=0"],
         }
         for name, switches in batch.items():
             self.assertEqual(runs[name], switches, name)
@@ -705,10 +712,11 @@ class Playtest(unittest.TestCase):
         # The translator's switches among them are in the shader key: each run translates again.
         with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "shader_cache.rs")) as f:
             keyed = re.search(r"const KEYED: \[&str; \d+\] = \[(.*?)\];", f.read(), re.S).group(1)
-        # hostfloat's second start, on the translations its first start made: the one to judge it by.
-        self.assertEqual(runs["hostfloat2"], runs["hostfloat"])
-        self.assertNotIn("hostfloat2", defaults_listed)
-        for name in ("hostfloat", "floatshort", "shadowlit", "fenceglobal0", "twinbias"):
+        # hostfloat0's second start, on the translations its first start made: the one to judge it by.
+        self.assertEqual(runs["hostfloat02"], runs["hostfloat0"])
+        self.assertNotIn("hostfloat02", defaults_listed)
+        self.assertNotIn("hostfloat2", runs)
+        for name in ("hostfloat0", "floatshort", "shadowlit", "fenceglobal0", "twinbias0"):
             for switch in batch[name]:
                 self.assertIn(f'"{switch.split("=", 1)[0]}"', keyed, name)
         # VICTORY_BIG_DIRECT acts in release builds only (bigalloc.rs); the session's build is the diag one.
