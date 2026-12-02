@@ -481,13 +481,16 @@ pub(crate) fn queued() -> u64 {
     behind::queued()
 }
 
-/// For the frame-rate line.
 #[cfg(windows)]
-pub(crate) fn behind_line(frames: f64) {
-    if behind::on() {
-        crate::list::thin::line(frames);
-        behind::line(frames);
+/// For the frame-rate line, and the line's numbers for `VICTORY_FRAMELOG`
+/// (zeros without the line).
+pub(crate) fn behind_line(frames: f64) -> crate::framelog::Line {
+    if !behind::on() {
+        return crate::framelog::Line::default();
     }
+    let (thin_calls, thin_ms) = crate::list::thin::line(frames);
+    let ([busy_ms, unfold_ms, wait_lists_ms, title_room_ms, title_present_ms], busy_by_kind) = behind::line(frames);
+    crate::framelog::Line { busy_ms, unfold_ms, wait_lists_ms, title_room_ms, title_present_ms, thin_calls, thin_ms, busy_by_kind }
 }
 
 /// Whether a queue may pass `wait`: memory holds the value, or, with

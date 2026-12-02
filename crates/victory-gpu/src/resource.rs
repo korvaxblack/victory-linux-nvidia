@@ -1371,8 +1371,10 @@ struct Hosted {
     /// When the host copy was last asked for (`crate::host::moment`),
     /// written under `made`'s lock.
     used: std::sync::atomic::AtomicU64,
-    /// The host refused to make it: not tried again.
-    refused: std::sync::atomic::AtomicBool,
+    /// The host refused to make it: 0 not, `u64::MAX` for good (not tried
+    /// again), else until when (`crate::host::coarse_ms`) it is not tried
+    /// again ([`texture_retry`]; written under `made`'s lock).
+    refused: std::sync::atomic::AtomicU64,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
@@ -1926,8 +1928,106 @@ pub(crate) fn host_waits(this: This) -> bool {
     }
     let r = resource(this);
     r.desc.dimension != BUFFER
-        && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
+        && !refused_now(r.host.refused.load(std::sync::atomic::Ordering::Relaxed), crate::host::coarse_ms)
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+}
+
+/// How long a texture the host refused for want of the card's memory waits
+/// before it is tried again ([`texture_retry`]).
+#[cfg(windows)]
+const RETRY_MS: u64 = 500;
+
+/// Since the start: textures the host refused for want of the card's memory
+/// (to be tried again, [`texture_retry`]); tries again; of them, made;
+/// tries put off because the card's memory in use was at its budget
+/// (`VICTORY_ROOM_REAL`).
+#[cfg(windows)]
+pub(crate) static RETRIES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(windows)]
+thread_local! {
+    /// The last [`host_texture_as`] on this thread was refused for want of
+    /// memory (`E_OUTOFMEMORY`, from making the texture or making it
+    /// resident).
+    static OUT_OF_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(windows, test))]
+thread_local! {
+    /// A test's choice for [`texture_retry`], for its thread only.
+    static TEST_TEXTURE_RETRY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a title texture whose host copy the host refused for want of the
+/// card's memory is tried again [`RETRY_MS`] later (`VICTORY_TEXTURE_RETRY`,
+/// on unless `0`), when something asks for it then.
+///
+/// Its host copy was refused for good after one failure, whatever the
+/// cause: a texture asked for at a moment the card was full (a 16 GB card at
+/// its texture budget, world entry) stayed missing for the run. Now a
+/// refusal for want of memory (`E_OUTOFMEMORY` making it or making it
+/// resident) lasts [`RETRY_MS`]; the next ask after that tries once more,
+/// unless the host refused memory to anything in the last [`RETRY_MS`], or
+/// `VICTORY_ROOM_REAL` (on unless `0`) finds the card's memory in use within
+/// 256 MiB of its budget: either puts the try off another [`RETRY_MS`]
+/// without asking the card ([`retry_put_off`]). Any other failure is for
+/// good, as before. Nothing is queued for a refused texture and nothing asks
+/// again by itself: a texture is tried at most once per [`RETRY_MS`], only
+/// when the title or a pass asks for it, and a failed try puts every other
+/// off for [`RETRY_MS`].
+/// `VICTORY_TEXTURE_RETRY=0`: refused for good, as before.
+///
+/// Ported from LoverCatys/ruff-lab 92c5eb2 (`refused_until`,
+/// `LAST_TEX_OOM` in `resource.rs`; GPL-3.0; there for
+/// Marvisak/VIctory#3276). Fork review 2026-12-02.
+#[cfg(windows)]
+fn texture_retry() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TEXTURE_RETRY.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_RETRY").is_none_or(|v| v != "0"))
+}
+
+/// Whether a refusal stored as `until` ([`Hosted::refused`]) holds at the
+/// time `now` gives (asked only for a refusal with an end).
+#[cfg(windows)]
+fn refused_now(until: u64, now: impl FnOnce() -> u64) -> bool {
+    until != 0 && (until == u64::MAX || now() < until)
+}
+
+/// What a refusal at `now` stores: for want of memory (`out_of_memory`)
+/// with `retry`, [`RETRY_MS`] on; for good otherwise.
+#[cfg(windows)]
+fn refusal(retry: bool, out_of_memory: bool, now: u64) -> u64 {
+    if retry && out_of_memory { now.saturating_add(RETRY_MS).clamp(1, u64::MAX - 1) } else { u64::MAX }
+}
+
+/// Whether [`hosted`] tries to make a texture whose refusal is `refused`
+/// ([`Hosted::refused`]): `Err(None)` if it is refused at the time `now`
+/// gives, `Err(Some(until))` with the refusal to store if a try again is put
+/// off (`put_off`, asked only for a refusal that has ended: [`retry_put_off`]).
+#[cfg(windows)]
+fn may_try(refused: u64, now: impl Fn() -> u64, put_off: impl FnOnce() -> bool) -> Result<(), Option<u64>> {
+    if refused_now(refused, &now) {
+        return Err(None);
+    }
+    if refused != 0 && put_off() {
+        return Err(Some(refusal(true, true, now())));
+    }
+    Ok(())
+}
+
+/// Whether a try again is put off: the host refused memory to anything in
+/// the last [`RETRY_MS`] (`recent`, `crate::residency::upload_refused`, which
+/// also holds the texture pass back meanwhile), or `VICTORY_ROOM_REAL` is on
+/// (`guard_on`) and the card's memory in use (`memory`, asked only then) is
+/// within [`REAL_MARGIN`] of its budget or over it, where [`room`] finds no
+/// room either. (Without the card's numbers it is tried.)
+#[cfg(windows)]
+fn retry_put_off(recent: bool, guard_on: bool, memory: impl FnOnce() -> Option<[u64; 4]>) -> bool {
+    recent || guard_on && memory().is_some_and(|[budget, used, ..]| real_budget_blocks(true, budget, used))
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -1941,8 +2041,28 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
-        if !make || r.host.refused.load(Relaxed) {
+        let refused = r.host.refused.load(Relaxed);
+        if !make {
             return None;
+        }
+        // Refused for want of memory a while ago ([`texture_retry`]): tried
+        // again, unless the card's memory in use is at its budget.
+        let put_off = || {
+            retry_put_off(crate::residency::upload_refused(), crate::toggled!("VICTORY_ROOM_REAL"), || {
+                crate::host::host().and_then(|h| h.video_memory())
+            })
+        };
+        match may_try(refused, crate::host::coarse_ms, put_off) {
+            Ok(()) if refused != 0 => {
+                RETRIES[1].fetch_add(1, Relaxed);
+            }
+            Ok(()) => {}
+            Err(None) => return None,
+            Err(Some(until)) => {
+                RETRIES[3].fetch_add(1, Relaxed);
+                r.host.refused.store(until, Relaxed);
+                return None;
+            }
         }
         let clear = r
             .host
@@ -2010,9 +2130,27 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            let out_of_memory = OUT_OF_MEMORY.get();
+            let until = refusal(texture_retry(), out_of_memory, crate::host::coarse_ms());
+            if until != u64::MAX {
+                let n = RETRIES[0].fetch_add(1, Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(
+                        times = n,
+                        tries_again = RETRIES[1].load(Relaxed),
+                        made_so = RETRIES[2].load(Relaxed),
+                        put_off_at_the_budget = RETRIES[3].load(Relaxed),
+                        "a texture's host copy was refused for want of the card's memory: tried again when asked for in {RETRY_MS} ms or later (VICTORY_TEXTURE_RETRY=0: refused for good)"
+                    );
+                }
+            }
+            r.host.refused.store(until, Relaxed);
             return None;
         };
+        if refused != 0 {
+            RETRIES[2].fetch_add(1, Relaxed);
+            r.host.refused.store(0, Relaxed);
+        }
         r.host.twin_tried.store(false, Relaxed);
         let castable = made_as == MadeAs::CastableR9g9b9e5;
         // (A castable texture starts in the common layout: the common state.)
@@ -3834,6 +3972,7 @@ fn host_texture_as(
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, MadeAs)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
+    OUT_OF_MEMORY.set(false);
     if desc.dimension == BUFFER {
         return None;
     }
@@ -3992,6 +4131,7 @@ fn host_texture_as(
     };
     if let Err(e) = &made {
         crate::residency::allocation_error(e);
+        OUT_OF_MEMORY.set(e.code() == windows::Win32::Foundation::E_OUTOFMEMORY);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
     if !reserved
@@ -3999,6 +4139,7 @@ fn host_texture_as(
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
     {
+        OUT_OF_MEMORY.set(e.code() == windows::Win32::Foundation::E_OUTOFMEMORY);
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;
     }
@@ -4227,7 +4368,7 @@ fn hand_out_resource(
             // then color or depth and stencil: 5 words) or null.
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             used: std::sync::atomic::AtomicU64::new(0),
-            refused: std::sync::atomic::AtomicBool::new(false),
+            refused: std::sync::atomic::AtomicU64::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -7489,5 +7630,233 @@ mod room_real_tests {
         assert!(!real_budget_blocks(false, budget, 11_350 * MIB) && !room_allowed(false, budget, 11_350 * MIB, false));
         assert!(real_budget_blocks(true, u64::MAX, u64::MAX - 1));
         assert!(real_budget_blocks(true, 0, 0));
+    }
+}
+
+/// `VICTORY_TEXTURE_RETRY` (fork review 2026-12-02): a texture refused for
+/// want of the card's memory is tried again after 500 ms. [`hosted`] needs
+/// a device, so the tests run its refusal steps, as it takes them, on a
+/// texture's two fields ([`may_try`], [`refusal`] and [`refused_now`] are
+/// the code itself).
+#[cfg(all(test, windows))]
+mod retry_tests {
+    use super::{REAL_MARGIN, RETRY_MS, may_try, refusal, refused_now, retry_put_off};
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// What making a host copy gives.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Try {
+        Made,
+        OutOfMemory,
+        Other,
+    }
+
+    /// A title texture's host side as [`super::hosted`] sees it at
+    /// 718d9145: made, refused.
+    #[derive(Default)]
+    struct OldTexture {
+        made: bool,
+        refused: bool,
+    }
+
+    /// [`super::hosted`] at 718d9145, its refusal steps: whether it tried
+    /// to make the host copy, and whether there is one after.
+    fn old_hosted(t: &mut OldTexture, make: bool, outcome: Try) -> (bool, bool) {
+        if t.made {
+            return (false, true);
+        }
+        if !make || t.refused {
+            return (false, false);
+        }
+        if outcome != Try::Made {
+            t.refused = true;
+            return (true, false);
+        }
+        t.made = true;
+        (true, true)
+    }
+
+    /// [`super::host_waits`] at 718d9145 (a lazy texture, not a buffer).
+    fn old_host_waits(t: &OldTexture) -> bool {
+        !t.refused && !t.made
+    }
+
+    /// The same texture now: made, its refusal ([`super::Hosted::refused`]).
+    #[derive(Default)]
+    struct Texture {
+        made: bool,
+        refused: u64,
+    }
+
+    /// [`super::hosted`] now, its refusal steps at `now`, with the switch
+    /// `retry` and the answer of [`retry_put_off`] `put_off`.
+    fn hosted(t: &mut Texture, make: bool, now: u64, retry: bool, put_off: impl FnOnce() -> bool, outcome: Try) -> (bool, bool) {
+        if t.made {
+            return (false, true);
+        }
+        let refused = t.refused;
+        if !make {
+            return (false, false);
+        }
+        match may_try(refused, || now, put_off) {
+            Ok(()) => {}
+            Err(None) => return (false, false),
+            Err(Some(until)) => {
+                t.refused = until;
+                return (false, false);
+            }
+        }
+        if outcome != Try::Made {
+            t.refused = refusal(retry, outcome == Try::OutOfMemory, now);
+            return (true, false);
+        }
+        if refused != 0 {
+            t.refused = 0;
+        }
+        t.made = true;
+        (true, true)
+    }
+
+    /// [`super::host_waits`] now.
+    fn host_waits(t: &Texture, now: u64) -> bool {
+        !refused_now(t.refused, || now) && !t.made
+    }
+
+    /// `VICTORY_TEXTURE_RETRY=0`: every ask, try and answer as before
+    /// (seeded textures, asks and outcomes, compared after every step); the
+    /// refusal is 0 or for good, and nothing asks whether to put a try off.
+    #[test]
+    fn without_retry_a_refusal_is_for_good_as_before() {
+        let mut seed = 0x6a09_e667_f3bc_c908;
+        let (mut old, mut new) = (OldTexture::default(), Texture::default());
+        let (mut now, mut tries, mut refusals) = (1_000u64, 0, 0);
+        for step in 0..20_000 {
+            let r = xorshift(&mut seed);
+            now += r % 300;
+            if r.is_multiple_of(7) {
+                // Released; another texture.
+                (old, new) = (OldTexture::default(), Texture::default());
+            }
+            let make = !(r >> 8).is_multiple_of(8);
+            let outcome = match (r >> 16) % 10 {
+                0..=2 => Try::Made,
+                3..=7 => Try::OutOfMemory,
+                _ => Try::Other,
+            };
+            let was = old.refused;
+            let asked = old_hosted(&mut old, make, outcome);
+            assert_eq!(hosted(&mut new, make, now, false, || panic!("asked to put off"), outcome), asked, "step {step}");
+            assert_eq!(new.made, old.made);
+            assert_eq!(new.refused, if old.refused { u64::MAX } else { 0 }, "step {step}");
+            assert_eq!(host_waits(&new, now), old_host_waits(&old), "step {step}");
+            tries += usize::from(asked.0);
+            refusals += usize::from(old.refused && !was);
+        }
+        assert!(tries > 2_000 && refusals > 1_500, "{tries} tries, {refusals} refusals");
+    }
+
+    /// The fix: a texture refused for want of memory at one moment. Before,
+    /// it was never tried again; now an ask 500 ms on tries, and makes it.
+    /// Any other failure is for good either way.
+    #[test]
+    fn a_texture_refused_for_want_of_memory_is_made_when_asked_500_ms_on() {
+        let (mut old, mut new) = (OldTexture::default(), Texture::default());
+        assert_eq!(old_hosted(&mut old, true, Try::OutOfMemory), (true, false));
+        assert_eq!(hosted(&mut new, true, 1_000, true, || false, Try::OutOfMemory), (true, false));
+        assert_eq!(new.refused, 1_000 + RETRY_MS);
+        // Within 500 ms: not tried, not waited for (its slots are made null,
+        // as before).
+        for now in [1_000, 1_250, 1_499] {
+            assert_eq!(hosted(&mut new, true, now, true, || panic!("not yet"), Try::Made), (false, false));
+            assert!(!host_waits(&new, now));
+        }
+        // 500 ms on: tried, and the card has room now.
+        assert!(host_waits(&new, 1_500));
+        assert_eq!(hosted(&mut new, true, 1_600, true, || false, Try::Made), (true, true));
+        assert_eq!(new.refused, 0);
+        for _ in 0..3 {
+            assert_eq!(old_hosted(&mut old, true, Try::Made), (false, false), "before: missing for the run");
+        }
+        // Refused for another cause: for good.
+        let mut other = Texture::default();
+        assert_eq!(hosted(&mut other, true, 1_000, true, || false, Try::Other), (true, false));
+        assert_eq!(other.refused, u64::MAX);
+        assert_eq!(hosted(&mut other, true, 1_000_000, true, || panic!("for good"), Try::Made), (false, false));
+    }
+
+    /// Rate: 64 textures asked for every few milliseconds by three threads
+    /// for 30 s, the card out of memory throughout. Each is tried at most
+    /// once per 500 ms, and after any failed try no other is tried for 500
+    /// ms (`recent`); with the card at its budget (`VICTORY_ROOM_REAL`) none
+    /// is tried again at all. Nothing else is done: no queue, no ask by
+    /// itself.
+    #[test]
+    fn tries_again_are_at_most_one_per_500_ms() {
+        const TEXTURES: usize = 64;
+        const RUN_MS: u64 = 30_000;
+        for (guard, at_budget) in [(false, false), (true, false), (true, true)] {
+            let mut seed = 0xbb67_ae85_84ca_a73b ^ u64::from(guard) ^ u64::from(at_budget) << 1;
+            let mut textures: Vec<Texture> = (0..TEXTURES).map(|_| Texture::default()).collect();
+            let mut last_try = [None::<u64>; TEXTURES];
+            let (mut now, mut tries, mut failed_at) = (1_000u64, 0u64, 0u64);
+            while now < 1_000 + RUN_MS {
+                now += xorshift(&mut seed) % 8;
+                for _thread in 0..3 {
+                    let k = (xorshift(&mut seed) % TEXTURES as u64) as usize;
+                    let recent = now < failed_at + RETRY_MS;
+                    let memory = || Some([16 << 30, if at_budget { (16 << 30) - REAL_MARGIN } else { 8 << 30 }, 0, 0]);
+                    let (tried, made) =
+                        hosted(&mut textures[k], true, now, true, || retry_put_off(recent, guard, memory), Try::OutOfMemory);
+                    assert!(!made);
+                    if tried {
+                        if let Some(before) = last_try[k] {
+                            assert!(now >= before + RETRY_MS, "texture {k} tried at {before} and {now}");
+                        }
+                        last_try[k] = Some(now);
+                        failed_at = now;
+                        tries += 1;
+                    }
+                }
+            }
+            let first = TEXTURES as u64;
+            if at_budget {
+                assert_eq!(tries, first, "at the budget: only the first tries");
+            } else {
+                // First tries, then at most one failed try per 500 ms.
+                assert!(tries <= first + RUN_MS / RETRY_MS + 1, "{tries} tries");
+                assert!(tries > first + RUN_MS / RETRY_MS / 2, "{tries} tries: tried again");
+            }
+        }
+    }
+
+    /// `VICTORY_ROOM_REAL`: a try again is put off with the card's memory in
+    /// use within 256 MiB of its budget or over it, as [`super::room`]
+    /// finds no room then; not with the guard off or without the card's
+    /// numbers; always just after a refusal of memory. The card is asked
+    /// only when it decides.
+    #[test]
+    fn tries_again_wait_for_the_room_guard() {
+        const MIB: u64 = 1 << 20;
+        let budget = 16_384 * MIB;
+        let card = |used: u64| move || Some([budget, used, 0, 0]);
+        assert!(retry_put_off(false, true, card(budget - REAL_MARGIN)));
+        assert!(retry_put_off(false, true, card(budget + MIB)));
+        assert!(!retry_put_off(false, true, card(budget - REAL_MARGIN - 1)));
+        assert!(!retry_put_off(false, true, || None));
+        assert!(!retry_put_off(false, false, || panic!("guard off: the card is not asked")));
+        assert!(retry_put_off(true, true, || panic!("a refusal just now: the card is not asked")));
+        assert!(retry_put_off(true, false, || None));
+        // Put off: the refusal goes on another 500 ms from then, not tried.
+        let mut t = Texture { made: false, refused: 1_500 };
+        assert_eq!(hosted(&mut t, true, 1_700, true, || true, Try::Made), (false, false));
+        assert_eq!(t.refused, 1_700 + RETRY_MS);
+        assert!(!host_waits(&t, 2_199) && host_waits(&t, 2_200));
+        assert_eq!(hosted(&mut t, true, 2_200, true, || false, Try::Made), (true, true));
     }
 }

@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 
@@ -354,11 +355,57 @@ class Report(unittest.TestCase):
         read += [f"{name}_wait_{kind}" for name in frames.LOCK_WAITS for kind in ("n", "ms")]
         read += ["sync_wait_n", "heap_alloc_n", "heap_free_n", "refresh_asked_mb", "copy_mb"]
         read += list(frames.WAIT_COLUMNS) + list(frames.MEMORY_COLUMNS)
+        read += list(frames.SUBMIT_COLUMNS) + list(frames.FINER_COLUMNS) + list(frames.LINE_COLUMNS)
         self.assertEqual([name for name in read if name not in columns], [])
         # What was added last is at the end: an older file's columns keep their places.
         self.assertEqual(columns[62], "vram_textures_mb")
         self.assertEqual(columns[63], "sync_wake_n")
-        self.assertEqual(columns[-1], "refresh_asked_mb")
+        self.assertEqual(columns[78], "refresh_asked_mb")
+        self.assertEqual(columns[79], "line_busy_ms")
+        self.assertEqual(columns[-1], "line_busy_copy_ms")
+
+    def test_the_submitting_thread_and_the_line_are_reported(self):
+        cols = ["at_s", "frames", "frame_ms"] + list(frames.SUBMIT_COLUMNS)
+        new = list(frames.FINER_COLUMNS) + list(frames.LINE_COLUMNS)
+        def text_of(columns, rows):  # noqa: E306
+            lines = [",".join(columns)]
+            for at, n_frames, values in rows:
+                line = {c: 0 for c in columns}
+                line.update(at_s=at, frames=n_frames, frame_ms=37, **values)
+                lines.append(",".join(str(line[c]) for c in columns))
+            return "\n".join(lines) + "\n"
+        split = dict(lock_wait_ms=0.4, plan_ms=1.5, flights_wait_ms=0.2, ask_ms=3.0, ask_finding_ms=1.1, under_flights_ms=0.3,
+                     steps_ms=14.0, refresh_ms=6.0, copies_fills_ms=5.5, snapshots_ms=0.8, card_copies_ms=2.2, heaps_ms=3.1,
+                     send_ms=1.4, after_send_ms=0.6)
+        line = dict(prelude_ms=1.2, walks_ms=0.9, line_busy_ms=34.5, line_busy_direct_ms=30.0, line_busy_compute_ms=4.0,
+                    line_busy_copy_ms=0.5, line_unfold_ms=0.2, line_wait_lists_ms=1.7, title_room_ms=0.0,
+                    title_present_ms=9.5, thin_calls=52000, thin_ms=180.0)
+        noise = {c: 999 for c in frames.SUBMIT_COLUMNS + frames.FINER_COLUMNS + frames.LINE_COLUMNS}
+        # The run's last minute: two windows, both the same, so the means are the values; the first and the
+        # quitting's are left out.
+        rows = [(1, 6, noise), (70, 6, {**split, **line}), (71, 2, {**split, **line}), (72, 1, noise), (73, 1, noise)]
+        write(self.dir.name, "play.framelog.csv", text_of(cols + new, rows))
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertIn("submitting thread ms per frame (last 2 s, ending 2 s before the end): lock 0.4, plan 1.5, flights 0.2, "
+                      "ask 3.0 (finding 1.1), under flights 0.3, steps 14.0 (refreshes 6.0, copies and fills 5.5, preludes 1.2), "
+                      "snapshots 0.8, card copies 2.2, heaps 3.1, send 1.4; after send 0.6; walks over the lists' steps 0.9 "
+                      "(inside these)\n", text)
+        self.assertIn("line of submissions ms per frame (last 2 s, ending 2 s before the end): its thread busy 34.5 (drawing "
+                      "30.0, compute 4.0, copy 0.5), taking lists out 0.2, stood for lists being translated 1.7; the title "
+                      "waited 0.0 for room, 9.5 at presents; list threads 52000 calls in 180.0 (all threads)\n", text)
+        # After the waits line.
+        self.assertLess(text.index("ms per frame ("), text.index("submitting thread ms per frame"))
+        # A build with the split but not these counters: the split alone, and the line said to be missing.
+        write(self.dir.name, "play.framelog.csv", text_of(cols, [(11, 5, split), (12, 1, split), (13, 1, split)]))
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertIn("steps 14.0 (refreshes 6.0, copies and fills 5.5), snapshots", text)
+        self.assertNotIn("walks over", text)
+        self.assertIn("line of submissions: not in this framelog (a build before these columns)\n", text)
+        # A build before the split: neither line.
+        write(self.dir.name, "play.framelog.csv", "at_s,frames,frame_ms\n11,5,90\n12,1,90\n13,1,90\n")
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertNotIn("submitting thread", text)
+        self.assertNotIn("line of submissions", text)
 
     def test_no_framelog_beside_says_so(self):
         text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
@@ -648,6 +695,20 @@ class Playtest(unittest.TestCase):
             for switch in switches:
                 key = switch.split("=", 1)[0]
                 self.assertIn(f'"{key}"', sources, key)
+        # Session I (the fork review of 2026-12-02): the stand-in fixes are on in the code, each with a run that
+        # turns it off; the other switches are off, each with a run that turns it on. Each is read by the layer.
+        session_i = {"noticerev0": ["VICTORY_NOTICE_REVISIT=0"], "noticeheap0": ["VICTORY_NOTICE_PER_HEAP=0"],
+                     "texlook0": ["VICTORY_TEXTURE_LOOK_MS=0"], "texretry0": ["VICTORY_TEXTURE_RETRY=0"],
+                     "opaquegrey": ["VICTORY_STANDIN_OPAQUE=1"], "widenv": ["VICTORY_INDIRECT_WIDE_NV=1"],
+                     "planes": ["VICTORY_PLANE_LOCKLESS=1"], "smallcopy": ["VICTORY_SMALL_COPY=1"],
+                     "noquery": ["VICTORY_FAULT_NO_QUERY=1"], "pageask": ["VICTORY_PAGE_ASK=1"]}
+        for name, switches in session_i.items():
+            self.assertEqual(runs[name], switches, name)
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+            key = switches[0].split("=", 1)[0]
+            self.assertIn(f'"{key}"', sources, name)
+            self.assertNotIn(key, linux, "set in the code, not by play.sh")
         # The translator's switches among them are in the shader key: each run translates again.
         with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "shader_cache.rs")) as f:
             keyed = re.search(r"const KEYED: \[&str; \d+\] = \[(.*?)\];", f.read(), re.S).group(1)
@@ -782,6 +843,12 @@ class Playtest(unittest.TestCase):
 FAKE_TOOL = r"""#!/usr/bin/env bash
 # A Proton tool as the test needs it: says how it was called, and with which of Wine's waits.
 echo "$(basename "$0") $* fsync=${WINEFSYNC:-} esync=${WINEESYNC:-} ntsync=${WINENTSYNC:-}" >> "$CALLS"
+# A title that works: a process named as the exe that keeps one core busy for BUSY_S seconds.
+if [ "$(basename "$0")" = wine ] && [ -n "${BUSY:-}" ]; then
+    "$BUSY" -c "import time
+t = time.time()
+while time.time() - t < ${BUSY_S:-1}: pass"
+fi
 # The run's end, when the test asks for one that ends badly.
 exit "${EXIT:-0}"
 """
@@ -836,6 +903,81 @@ class PlaySh(unittest.TestCase):
             with open(os.path.join(logs, "play-t.report.txt")) as f:
                 report = f.read()
         self.assertIn("victory run report", report)
+
+    def test_the_threads_processor_time_is_read_from_outside_and_reported(self):
+        # FRAMES=1: every thread of the process named as the exe, read from /proc while it runs. Here a
+        # stand-in keeps one core busy for 3.5 s, read every 0.2 s: its time is in the threads file and
+        # in the report's line (the span ends 2 s before its last sample).
+        with tempfile.TemporaryDirectory() as d:
+            busy = os.path.join(d, "busy", "victory.exe")
+            os.makedirs(os.path.dirname(busy))
+            os.symlink(sys.executable, busy)
+            _, logs = self.run_play(d, FRAMES="1", BUSY=busy, BUSY_S="3.5", VL_THREADS_EVERY="0.2")
+            path = os.path.join(logs, "play-t.threads.csv")
+            hz, rows = frames.read_threads(path)
+            with open(os.path.join(logs, "play-t.report.txt")) as f:
+                report = f.read()
+            # The sampler ends with the run: nothing is added after it.
+            size = os.path.getsize(path)
+            time.sleep(0.6)
+            self.assertEqual(os.path.getsize(path), size)
+        title = [r for r in rows if r[1] == "title"]
+        self.assertGreater(hz, 0)
+        self.assertGreater(len({r[0] for r in title}), 5, rows[:5])
+        self.assertTrue(all(r[3] == "victory.exe" for r in title), title[:3])
+        ticks = [r[4] for r in title]
+        self.assertEqual(ticks, sorted(ticks))
+        self.assertGreater(ticks[-1] - ticks[0], hz)  # over a second of one core
+        line = next(x for x in report.splitlines() if x.startswith("processor by thread"))
+        share = float(re.search(r"\): victory\.exe (\d+)", line).group(1))
+        self.assertGreater(share, 30, line)
+
+    def test_the_threads_cpus_clocks_and_temperature_come_from_sys(self):
+        # VL_SYS stands for /sys: two L3s over this machine's CPUs, a clock for each, and k10temp. The rows name
+        # the CPU each thread last ran on; the report says where it ran and how fast and hot the processor was.
+        with tempfile.TemporaryDirectory() as d:
+            sys_dir = os.path.join(d, "sys")
+            cpus = os.cpu_count() or 2
+            half = max(1, cpus // 2)
+            for cpu in range(cpus):
+                base = os.path.join(sys_dir, "devices", "system", "cpu", f"cpu{cpu}")
+                os.makedirs(os.path.join(base, "cache", "index3"))
+                os.makedirs(os.path.join(base, "cpufreq"))
+                group = f"0-{half - 1}" if cpu < half else f"{half}-{cpus - 1}"
+                write(os.path.join(base, "cache", "index3"), "shared_cpu_list", group + "\n")
+                write(os.path.join(base, "cpufreq"), "scaling_cur_freq", "4200000\n")
+            hwmon = os.path.join(sys_dir, "class", "hwmon", "hwmon3")
+            os.makedirs(hwmon)
+            write(hwmon, "name", "k10temp\n")
+            write(hwmon, "temp1_input", "87500\n")
+            busy = os.path.join(d, "busy", "victory.exe")
+            os.makedirs(os.path.dirname(busy))
+            os.symlink(sys.executable, busy)
+            _, logs = self.run_play(d, FRAMES="1", BUSY=busy, BUSY_S="3.5", VL_THREADS_EVERY="0.2", VL_SYS=sys_dir)
+            path = os.path.join(logs, "play-t.threads.csv")
+            groups, clocks, temps = frames.read_machine(path)
+            _, rows = frames.read_threads(path)
+            with open(os.path.join(logs, "play-t.report.txt")) as f:
+                report = f.read()
+        if cpus > 1:
+            self.assertEqual(groups, [set(range(half)), set(range(half, cpus))])
+        self.assertEqual({c[1] for c in clocks}, set(range(cpus)))
+        self.assertTrue(all(c[2] == 4200000 for c in clocks))
+        self.assertTrue(temps and all(x[1:] == ("k10temp", 87500) for x in temps))
+        title = [r for r in rows if r[1] == "title"]
+        self.assertTrue(title and all(r[5] is not None and 0 <= r[5] < cpus for r in title), title[:3])
+        self.assertIn("the processor (last ", report)
+        self.assertIn("clocks mean 4.20 GHz", report)
+        self.assertIn("k10temp mean 88 C, highest 88 C", report)
+        if cpus > 1:
+            self.assertIn("where the busiest threads ran (last ", report)
+
+    def test_without_frames_there_is_no_threads_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, logs = self.run_play(d)
+            self.assertFalse(os.path.exists(os.path.join(logs, "play-t.threads.csv")))
+            with open(os.path.join(logs, "play-t.report.txt")) as f:
+                self.assertIn("processor by thread: no threads file beside the log (FRAMES=1 writes it)", f.read())
 
     def test_preload_runs_victory_preload_over_the_titles_folder(self):
         # PRELOAD=1: `victory preload <the title's folder>` in place of the run, with the run's environment.
@@ -1102,6 +1244,102 @@ class WineTests(unittest.TestCase):
             self.assertNotIn("wine wineboot", calls)
             self.assertTrue(os.path.exists(os.path.join(system32, "libvkd3d-1.dll")))
 
+
+
+class Threads(unittest.TestCase):
+    """play.sh's threads file: each thread's processor time, read from outside, as the report's line."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def file(self, threads, every=5, start=1000, end=1100, hz=100):
+        """A threads file: `threads` of (kind, tid, name, ticks a sample, first sample time)."""
+        lines = [f"# hz {hz}", "at_s,kind,tid,name,ticks"]
+        for t in range(start, end + 1, every):
+            for kind, tid, name, per, since in threads:
+                if t >= since:
+                    lines.append(f"{t}.25,{kind},{tid},{name},{(t - since) // every * per}")
+        write(self.dir.name, "play.log", "")
+        return write(self.dir.name, "play.threads.csv", "\n".join(lines) + "\n")
+
+    def test_shares_by_group_over_the_last_minute(self):
+        threads = [("title", 11, "victory-submit", 475, 1000), ("title", 10, "victory.exe", 250, 1000),
+                   ("title", 99, "victory.exe", 100, 1050), ("wineserver", 500, "wineserver", 100, 1000),
+                   ("wineserver", 501, "wineserver", 50, 1000)]
+        threads += [("title", 20 + i, f"victory-list-{i}", 150, 1000) for i in range(8)]
+        self.file(threads)
+        # The span: 60 s ending 2 s before the title's last sample (1100.25): the samples 1040.25 to 1095.25.
+        seconds, groups = frames.thread_shares(os.path.join(self.dir.name, "play.threads.csv"))
+        self.assertAlmostEqual(seconds, 55.0)
+        got = {name: (n, round(total, 2), round(most, 2)) for name, n, total, most in groups}
+        self.assertEqual(got, {"victory-submit": (1, 95.0, 95.0), "victory-list-*": (8, 240.0, 30.0),
+                               "victory.exe": (2, 66.36, 50.0), "wineserver": (2, 30.0, 20.0)})
+        self.assertEqual([g[0] for g in groups], ["victory-list-*", "victory-submit", "victory.exe", "wineserver"])
+        line, = frames.threads_lines(os.path.join(self.dir.name, "play.log"))
+        self.assertEqual(line, "processor by thread, % of one core (last 55 s, ending 2 s before the title's end): "
+                               "victory-list-* 240 (8 threads, the busiest 30); victory-submit 95; victory.exe 66 (2 threads, "
+                               "the busiest 50); wineserver 30 (2 threads, the busiest 20); all 431 (4.3 cores)")
+
+    def test_a_thread_counts_from_its_first_sample_in_the_span_not_before(self):
+        # Ticks before the span (a load that burned 10,000 s of processor) are not this minute's.
+        lines = ["# hz 100", "at_s,kind,tid,name,ticks", "1000,title,1,victory.exe,1000000"]
+        lines += [f"{t},title,1,victory.exe,{1000000 + (t - 1040) * 50}" for t in range(1040, 1101, 5)]
+        write(self.dir.name, "play.threads.csv", "\n".join(lines) + "\n")
+        seconds, groups = frames.thread_shares(os.path.join(self.dir.name, "play.threads.csv"))
+        self.assertEqual((seconds, [(g[0], g[1], round(g[2], 2)) for g in groups]), (55.0, [("victory.exe", 1, 50.0)]))
+
+    def test_groups_past_the_shown_ones_are_summed(self):
+        self.file([("title", i, f"thread{chr(97 + i)}", 10 * (i + 1), 1000) for i in range(10)])
+        line, = frames.threads_lines(os.path.join(self.dir.name, "play.log"))
+        # The busiest eight by name, then the other two (2 % and 4 % of a core).
+        self.assertIn("threadc 6; 2 other groups 6 (2 threads); all 110 (1.1 cores)", line)
+        self.assertTrue(line.split(": ", 1)[1].startswith("threadj 20; threadi 18;"), line)
+
+    def test_where_the_busiest_threads_ran_and_the_clocks(self):
+        # Two dies; the submitting thread moves from die 1 to die 2 at 1070; the list threads stay on die 1 and
+        # wineserver on die 2. CPU 0 (die 1) at 4.5 GHz, CPU 8 (die 2) at 4.0; the temperature 86 and 90 C in turn.
+        lines = ["# hz 100", "# l3 0-7,16-23", "# l3 8-15,24-31", "at_s,kind,tid,name,ticks,cpu"]
+        for t in range(1000, 1101, 5):
+            k = (t - 1000) // 5
+            lines.append(f"{t}.25,title,11,victory-submit,{k * 475},{3 if t < 1070 else 9}")
+            lines += [f"{t}.25,title,{20 + i},victory-list-{i},{k * 150},20" for i in range(2)]
+            lines.append(f"{t}.25,wineserver,500,wineserver,{k * 100},12")
+            lines += [f"{t}.25,clock,0,,4500000,", f"{t}.25,clock,8,,4000000,"]
+            lines.append(f"{t}.25,temp,k10temp,,{86000 if k % 2 == 0 else 90000},")
+        write(self.dir.name, "play.log", "")
+        write(self.dir.name, "play.threads.csv", "\n".join(lines) + "\n")
+        shares, placed, heat = frames.threads_lines(os.path.join(self.dir.name, "play.log"))
+        self.assertTrue(shares.endswith("victory-submit 95; victory-list-* 60 (2 threads, the busiest 30); wineserver 20; "
+                                        "all 175 (1.8 cores)"), shares)
+        # The span's 11 intervals: 5 ending on die 1 (1045-1065), 6 on die 2 (1070-1095).
+        self.assertEqual(placed, "where the busiest threads ran (last 55 s; die 1 = CPUs 0-7,16-23, die 2 = CPUs 8-15,24-31): "
+                                 "victory-submit die 1 45 %, die 2 55 %; victory-list-* die 1 100 %, die 2 0 %; wineserver "
+                                 "die 1 0 %, die 2 100 %")
+        self.assertEqual(heat, "the processor (last 55 s): clocks mean 4.25 GHz (die 1 4.50, die 2 4.00), lowest 4.00; "
+                               "k10temp mean 88 C, highest 90 C")
+        self.assertEqual(frames.cpu_list("0-7,16-23"), set(range(8)) | set(range(16, 24)))
+        self.assertEqual(frames.cpu_ranges(set(range(8)) | set(range(16, 24)) | {30}), "0-7,16-23,30")
+        # One L3 (one die), and no clocks: no placement line, the shares alone.
+        one_die = [x for x in lines if not x.startswith("# l3 8") and ",clock," not in x and ",temp," not in x]
+        write(self.dir.name, "play.threads.csv", "\n".join(one_die) + "\n")
+        self.assertEqual(len(frames.threads_lines(os.path.join(self.dir.name, "play.log"))), 1)
+
+    def test_what_cannot_be_read_says_so(self):
+        log = write(self.dir.name, "play.log", "")
+        self.assertEqual(frames.threads_lines(log), ["processor by thread: no threads file beside the log (FRAMES=1 writes it)"])
+        self.file([("wineserver", 500, "wineserver", 100, 1000)])
+        self.assertEqual(frames.threads_lines(log),
+                         ["processor by thread: the title's process was never seen (its name is not the exe's?)"])
+        self.file([("title", 1, "victory.exe", 100, 1000)], start=1000, end=1002, every=1)
+        self.assertEqual(frames.threads_lines(log), ["processor by thread: under two samples in the run's last minute"])
+        # A cut-off last line and a malformed one are left out.
+        path = os.path.join(self.dir.name, "play.threads.csv")
+        with open(path, "a") as f:
+            f.write("1003,title,1,victory.exe,x\n1004,title,1,vict")
+        self.assertEqual(len(frames.read_threads(path)[1]), 3)
 
 
 def framelog(dir_, name, rows):
