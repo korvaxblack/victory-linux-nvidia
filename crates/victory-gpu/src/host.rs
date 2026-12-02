@@ -3353,11 +3353,6 @@ struct Line {
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
     landing: Vec<card_steps::Writer>,
-    /// With [`relay`]: items of `line` taken by the thread that lands them,
-    /// and of those, the ones it is done with, since the start
-    /// ([`settle_unlocked`]).
-    taken: u64,
-    done: u64,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -3374,8 +3369,6 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     landing: Vec::new(),
-    taken: 0,
-    done: 0,
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -3979,43 +3972,9 @@ pub(crate) fn settle_now(why: usize) {
     let Some(host) = host() else {
         return;
     };
-    // korvax: with the relay a settle only waits for the thread that lands
-    // flights; `VICTORY_SETTLE_UNLOCKED=1` takes the submission lock just
-    // long enough to see what is in the line (a submission being prepared
-    // finishes and joins it first, as before) and waits without it, so the
-    // submitting thread keeps preparing. What joins the line after that is
-    // not waited for: callers look at their value again (fence waits loop,
-    // `late_met` asks memory, a present settles twice).
-    if relay() && settle_unlocked() {
-        let target = {
-            let waited = std::time::Instant::now();
-            let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
-            LOCK_STATS[0].fetch_add(waited.elapsed().as_micros() as u64, Ordering::Relaxed);
-            let line = line();
-            line.taken + line.line.len() as u64
-        };
-        relay_wait(why, |line| line.done >= target);
-        return;
-    }
-    let waited = std::time::Instant::now();
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
-    let held = std::time::Instant::now();
-    LOCK_STATS[0].fetch_add((held - waited).as_micros() as u64, Ordering::Relaxed);
     host.settle(&mut submitted, why);
-    LOCK_STATS[1].fetch_add(1, Ordering::Relaxed);
-    LOCK_STATS[2].fetch_add(held.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
-
-/// `VICTORY_SETTLE_UNLOCKED=1` (korvax, off by default): see [`settle_now`].
-fn settle_unlocked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_SETTLE_UNLOCKED"))
-}
-
-/// Since the last frame line, microseconds: settles from other threads
-/// waiting for the submission lock; those settles holding it (count, time);
-/// the submitting thread waiting for it.
-static LOCK_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Whether flights that may write pages land before the pages are remapped
 /// ([`land_before_remap`]; `VICTORY_LAND_BEFORE_REMAP=0` leaves it out, as
@@ -4305,7 +4264,6 @@ fn relay_worker() {
                     break Err(fences[0].unwrap_or(0));
                 }
                 line.settling = true;
-                line.taken += n as u64;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
                     .iter()
@@ -5843,8 +5801,6 @@ impl Host {
                 landed: kept,
                 in_hand,
                 landing,
-                taken,
-                done,
                 ..
             } = &mut *line;
             kept.extend(landed);
@@ -5863,7 +5819,6 @@ impl Host {
             }
             join_ranges(written, ranges);
             *settling = false;
-            *done = *taken;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
             *poke = true;
@@ -6368,9 +6323,7 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
-        let waited = std::time::Instant::now();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        LOCK_STATS[3].fetch_add(waited.elapsed().as_micros() as u64, Ordering::Relaxed);
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
         for run in runs {
@@ -8986,16 +8939,6 @@ fn submit_split_line(frames: f64) -> ([f64; 16], f64) {
              made again after flights were waited for, {more:.1} asked for more where it was made before"
         );
     }
-    let [others_wait, settles, settles_held, submit_wait] =
-        [0, 1, 2, 3].map(|i| LOCK_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    tracing::info!(
-        "the submission lock per frame (korvax): the submitting thread waited {:.2} ms for it; settles from other threads \
-         waited {:.2} ms, {settles:.1} of them held it {:.2} ms (VICTORY_SETTLE_UNLOCKED is {})",
-        submit_wait / 1000.0,
-        others_wait / 1000.0,
-        settles_held / 1000.0,
-        if settle_unlocked() { "on" } else { "off" },
-    );
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
         tracing::info!(
