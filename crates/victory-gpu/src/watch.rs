@@ -4612,11 +4612,68 @@ fn writable(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
     };
+    if page_ask()
+        && let Some(protection) = page_protection(at)
+    {
+        return protection == PAGE_READWRITE;
+    }
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+/// Whether [`writable`] asks about the one page (`QueryWorkingSetEx`,
+/// [`page_protection`]) before the region (`VirtualQuery`)
+/// (`VICTORY_PAGE_ASK=1`; off by default: the region alone, as before).
+///
+/// `VirtualQuery` answers for the whole run of pages around the address
+/// that are alike, and walks to the run's end to say how long it is: for a
+/// guarded view of hundreds of megabytes, one long run of read-only pages,
+/// that is long, with the address space held meanwhile. A fault asks it
+/// whenever it looks whether its page is writable. In VIctory-Neo's
+/// timelines (Ryzen 9 9950X3D, RTX 3090 Ti, Windows) the title threads'
+/// fault time fell from 17 to 3 ms a frame with the page asked. Wine
+/// answers the same: a page in memory has its protection in the answer,
+/// one that is not is asked of the region as before (the tests below). Wine
+/// 9.0 still walks the committed run for it (a page of a 256 MB view: 7 us
+/// against `VirtualQuery`'s 0.4-6 us); Proton 10's Wine asks the one page.
+/// Ported from VIctory-Neo (KyleS98/VIctory-Neo) 976ad1b by Kyle
+/// Soderlund, GPL-3.0, where it is on and `VICTORY_PAGE_ASK=0` asks as
+/// before; fork review 2026-12-02.
+fn page_ask() -> bool {
+    #[cfg(test)]
+    if PAGE_ASK_IN_TEST.get() {
+        return true;
+    }
+    crate::asked_for!("VICTORY_PAGE_ASK")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`page_ask`], for this thread's questions.
+    static PAGE_ASK_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The protection of the one page `at` lies in, where the system has that
+/// page in memory (`None`: it has not, or would not say; then
+/// `VirtualQuery` is asked). Such a page is committed, and its protection
+/// is the one `VirtualQuery` gives for it, with the same modifier bits
+/// (`PAGE_GUARD`, `PAGE_NOCACHE`, `PAGE_WRITECOMBINE`), so the two agree
+/// whether it is `PAGE_READWRITE`. The answer walks nothing.
+fn page_protection(at: usize) -> Option<u32> {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain data, the address asked about in it.
+    let mut info: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+    info.VirtualAddress = at as *mut _;
+    // SAFETY: our own process; an array of one record of its size.
+    let asked = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), std::ptr::from_mut(&mut info).cast(), size_of_val(&info) as u32) } != 0;
+    // SAFETY: every form of the answer is these bits.
+    let flags = unsafe { info.VirtualAttributes.Flags };
+    // Bit 0: the page is in memory; bits 4 to 14: its protection then.
+    (asked && flags & 1 != 0).then_some(((flags >> 4) & 0x7ff) as u32)
 }
 
 /// A runtime that keeps views in its books alone, for tests
@@ -6988,7 +7045,7 @@ mod tests {
     /// tells them.
     #[test]
     fn faults_at_once_on_one_block_all_go_on() {
-        faults_at_once(false);
+        faults_at_once(false, false);
     }
 
     /// The same with the waits for another's opening unasked
@@ -6997,16 +7054,34 @@ mod tests {
     /// said right after (`told_unasked`: [`OPEN_DONE`]'s invariant).
     #[test]
     fn faults_at_once_unasked_all_go_on() {
-        let (told, broken) = faults_at_once(true);
+        // (Most runs have 60 to 140 such waits of 800 writes, some one.)
+        let (mut told, mut broken) = (0, 0);
+        for _ in 0..5 {
+            let (n, wrong) = faults_at_once(true, false);
+            (told, broken) = (told + n, broken + wrong);
+            if told > 0 {
+                break;
+            }
+        }
         println!("{told} writes sent back unasked");
         assert!(told > 0, "some faults waited for another's opening");
         assert_eq!(broken, 0, "of {told} writes sent back unasked");
     }
 
+    /// The same with the page asked, not the region (`VICTORY_PAGE_ASK=1`),
+    /// alone and with the waits unasked.
+    #[test]
+    fn faults_at_once_with_the_page_asked_all_go_on() {
+        faults_at_once(false, true);
+        let (told, broken) = faults_at_once(true, true);
+        assert_eq!(broken, 0, "of {told} writes sent back unasked");
+    }
+
     /// [`faults_at_once_on_one_block_all_go_on`], with the waits unasked or
-    /// not: the writes sent back unasked, and of those the ones that found
-    /// the block not writable (all threads').
-    fn faults_at_once(no_query: bool) -> (u64, u64) {
+    /// not, and the page asked or the region: the writes sent back unasked,
+    /// and of those the ones that found the block not writable (all
+    /// threads').
+    fn faults_at_once(no_query: bool, page_ask: bool) -> (u64, u64) {
         const THREADS: usize = 8;
         const ROUNDS: usize = 100;
         let (section, one, two) = two_views(2 * BLOCK);
@@ -7019,6 +7094,7 @@ mod tests {
                 s.spawn(move || {
                     UNLOCKED_IN_TEST.set(t % 4 != 3);
                     NO_QUERY_IN_TEST.set(no_query);
+                    PAGE_ASK_IN_TEST.set(page_ask);
                     for round in 0..ROUNDS {
                         barrier.wait();
                         let view = if (round + t) % 3 == 0 { two } else { one };
@@ -7540,6 +7616,221 @@ mod no_query_tests {
         }
         println!("{wrong} writes sent back to a block not writable; {stuck} writes faulting more than three times");
         assert!(wrong > 0 && stuck > 0);
+    }
+}
+
+/// `VICTORY_PAGE_ASK`: [`writable`] asking about the one page against
+/// asking about the region (as before), for pages read-write, read-only,
+/// not there and every other kind, as their protection changes. These are
+/// also the check that the system (Wine, here) gives the page's protection
+/// at all: where it did not, the page would be asked of the region always,
+/// the same answers and nothing gained, and the first test fails.
+#[cfg(test)]
+mod page_ask_tests {
+    use super::{PAGE_ASK_IN_TEST, page_protection, writable};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
+        MapViewOfFile, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        SEC_RESERVE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+    };
+
+    const PAGE: usize = 4096;
+
+    /// [`writable`] before.
+    fn old_writable(at: usize) -> bool {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+    }
+
+    /// [`writable`] with the page asked, or not.
+    fn writable_as(page_ask: bool, at: usize) -> bool {
+        PAGE_ASK_IN_TEST.set(page_ask);
+        let answer = writable(at);
+        PAGE_ASK_IN_TEST.set(false);
+        answer
+    }
+
+    /// The three answers for `at` (and a byte further in its page): before,
+    /// now with the switch off, and on. They must all agree.
+    fn agree(what: &str, at: usize) -> bool {
+        let before = old_writable(at);
+        for at in [at, at + 7, at + PAGE - 1] {
+            assert_eq!((writable_as(false, at), writable_as(true, at)), (before, before), "{what} at {at:#x}");
+        }
+        before
+    }
+
+    /// A pagefile section of `len` bytes (`SEC_RESERVE` if `reserve`), and
+    /// a view of it, writable.
+    fn view(len: usize, reserve: bool) -> usize {
+        let flags = if reserve { PAGE_READWRITE | SEC_RESERVE } else { PAGE_READWRITE };
+        // SAFETY: a section of our own and a view of it, kept to the end.
+        unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), flags, 0, len as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize;
+            assert_ne!(at, 0);
+            at
+        }
+    }
+
+    /// Fixed cases, with what the page's own answer is where it is in
+    /// memory: read-write and read-only as it is protected and unprotected,
+    /// in private memory and in a view; and every kind it is not given for
+    /// (never touched, not there, reserved, freed, forbidden, a guard page).
+    #[test]
+    fn the_page_asked_answers_as_the_region() {
+        let mut old = 0;
+        // SAFETY: our own allocations: touched where they can be written,
+        // their protection changed, parts given back.
+        unsafe {
+            let a = VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(a, 0);
+            for page in [0, 1, 3, 4, 5, 6] {
+                ((a + page * PAGE) as *mut u8).write(1);
+            }
+            assert!(agree("read-write", a));
+            assert_eq!(page_protection(a), Some(PAGE_READWRITE));
+            for _ in 0..3 {
+                VirtualProtect((a + PAGE) as _, PAGE, PAGE_READONLY, &mut old);
+                assert!(!agree("made read-only", a + PAGE));
+                assert_eq!(page_protection(a + PAGE), Some(PAGE_READONLY));
+                VirtualProtect((a + PAGE) as _, PAGE, PAGE_READWRITE, &mut old);
+                assert!(agree("made read-write again", a + PAGE));
+                assert_eq!(page_protection(a + PAGE), Some(PAGE_READWRITE));
+            }
+            assert!(agree("read-write, never touched", a + 2 * PAGE));
+            VirtualFree((a + 3 * PAGE) as _, PAGE, MEM_DECOMMIT);
+            assert!(!agree("decommitted", a + 3 * PAGE));
+            VirtualProtect((a + 4 * PAGE) as _, PAGE, PAGE_NOACCESS, &mut old);
+            assert!(!agree("forbidden", a + 4 * PAGE));
+            VirtualProtect((a + 5 * PAGE) as _, PAGE, PAGE_READWRITE | PAGE_GUARD, &mut old);
+            assert!(!agree("a guard page", a + 5 * PAGE));
+            VirtualProtect((a + 6 * PAGE) as _, PAGE, PAGE_EXECUTE_READWRITE, &mut old);
+            assert!(!agree("executable and writable", a + 6 * PAGE));
+            let reserved = VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert!(!agree("reserved", reserved));
+            VirtualFree(reserved as _, 0, MEM_RELEASE);
+            assert!(!agree("freed", reserved));
+            assert!(!agree("the null page", 0x1000));
+            VirtualFree(a as _, 0, MEM_RELEASE);
+            assert!(!agree("freed", a + PAGE));
+
+            let v = view(1 << 20, false);
+            for page in 0..256 {
+                ((v + page * PAGE) as *mut u8).write(1);
+            }
+            assert!(agree("a view, read-write", v + PAGE));
+            assert_eq!(page_protection(v + PAGE), Some(PAGE_READWRITE));
+            VirtualProtect(v as _, 1 << 20, PAGE_READONLY, &mut old);
+            assert!(!agree("a view, read-only", v + PAGE));
+            assert_eq!(page_protection(v + PAGE), Some(PAGE_READONLY));
+            VirtualProtect((v + PAGE) as _, PAGE, PAGE_READWRITE, &mut old);
+            assert!(agree("a view, one page read-write", v + PAGE));
+            assert_eq!(page_protection(v + PAGE), Some(PAGE_READWRITE));
+            assert!(!agree("a view, the page beside", v + 2 * PAGE));
+            assert!(agree("a view never touched", view(1 << 16, false)));
+            let r = view(1 << 16, true);
+            VirtualAlloc(r as _, PAGE, MEM_COMMIT, PAGE_READWRITE);
+            (r as *mut u8).write(1);
+            assert!(agree("a view of a reserved section, committed", r));
+            assert!(!agree("a view of a reserved section, reserved", r + 2 * PAGE));
+        }
+    }
+
+    /// Seeded changes of protection, commits, decommits and touches of the
+    /// pages of private memory and of a view, the three answers compared
+    /// for every page after every change.
+    #[test]
+    fn the_page_asked_answers_as_the_region_through_any_changes() {
+        const PAGES: usize = 32;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 8) as usize
+        };
+        // SAFETY: our own memory.
+        let private = unsafe { VirtualAlloc(std::ptr::null(), PAGES * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(private, 0);
+        let shared = view(PAGES * PAGE, false);
+        let protections = [PAGE_READWRITE, PAGE_READONLY, PAGE_NOACCESS, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE];
+        let mut given = 0;
+        for step in 0..4000 {
+            let base = if random().is_multiple_of(2) { private } else { shared };
+            let at = base + random() % PAGES * PAGE;
+            let mut old = 0;
+            // SAFETY: a page of our own memory; written or read only where
+            // its protection lets it be (as the region says).
+            unsafe {
+                match random() % 6 {
+                    0 | 1 => {
+                        VirtualProtect(at as _, PAGE, protections[random() % protections.len()], &mut old);
+                    }
+                    2 if base == private => {
+                        VirtualFree(at as _, PAGE, MEM_DECOMMIT);
+                    }
+                    3 if base == private => {
+                        VirtualAlloc(at as _, PAGE, MEM_COMMIT, protections[random() % 2]);
+                    }
+                    _ => {
+                        let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                        VirtualQuery(at as *const _, &mut info, size_of_val(&info));
+                        if info.State == MEM_COMMIT {
+                            match info.Protect {
+                                PAGE_READWRITE | PAGE_EXECUTE_READWRITE => (at as *mut u8).write_volatile(step as u8),
+                                PAGE_READONLY | PAGE_EXECUTE_READ => {
+                                    let _ = (at as *const u8).read_volatile();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            for page in 0..PAGES {
+                for base in [private, shared] {
+                    agree(&format!("step {step}, page {page} of {base:#x}"), base + page * PAGE);
+                    given += usize::from(page_protection(base + page * PAGE).is_some());
+                }
+            }
+        }
+        println!("{given} answers of the page itself");
+        assert!(given > 0);
+    }
+
+    /// What the two questions cost (ignored: a measurement): a page of a
+    /// long run of read-only pages, a read-write page in it, and one of
+    /// small private memory.
+    #[test]
+    #[ignore]
+    fn page_ask_costs() {
+        const BIG: usize = 256 << 20;
+        let v = view(BIG, false);
+        let mut old = 0;
+        // SAFETY: the view, touched, then protected.
+        unsafe {
+            for page in (0..BIG).step_by(PAGE) {
+                ((v + page) as *mut u8).write(1);
+            }
+            VirtualProtect(v as _, BIG, PAGE_READONLY, &mut old);
+            VirtualProtect((v + PAGE) as _, PAGE, PAGE_READWRITE, &mut old);
+        }
+        let small = [0u8; 64];
+        for (what, at) in [("in 256 MB read-only", v + 8 * PAGE), ("read-write in it", v + PAGE), ("small private", small.as_ptr() as usize)] {
+            let time = |page_ask: bool| {
+                let t = std::time::Instant::now();
+                for _ in 0..2000 {
+                    std::hint::black_box(writable_as(page_ask, at));
+                }
+                t.elapsed().as_nanos() / 2000
+            };
+            println!("{what}: region {} ns, page {} ns", time(false), time(true));
+        }
     }
 }
 
