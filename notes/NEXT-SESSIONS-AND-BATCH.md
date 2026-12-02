@@ -38,11 +38,25 @@ and the base2 after it, with the picture fine (the owner's rule, amended 2026-12
   - The new exe goes into session H's exe folder, so the preload makes only what twin bias and host float change
     (its marks are kept by the exe's path).
   - `noticerev0` is left out: no notices were dropped on the RTX 5090 PC in session H, so it cannot differ there.
-- **Part 2, speed, judged inside one run (`VICTORY_AB`, diag build):**
-  - `smallcopy`, `noquery`, `pageask`, `rangememo` and `constonce` already change at run time (`asked_for!`).
-  - `planes` is to be made so, and each switch checked for a change between submissions.
-  - Then `thin3` and `library0` (start-time switches), bracketed by base and base2.
-  - Then the per-draw card timing, for the card-side ranking.
+- **Part 2, speed judged inside one run (`VICTORY_AB`, diag build), then the card's time by pipeline:**
+  - **Turned inside one run** (each switch read through `asked_for!`, and checked safe to change between calls):
+    - `abfaults` (no query, page ask);
+    - `abcopy` (small copy, range memo);
+    - `abguards` (guard batch, refused keep: both lost single runs in session H with their own counters better);
+    - `abconst` (session H's constants once, confirmed).
+    Each stays 5 minutes in the world. The report's "A/B turns" lines compare each switch's phases on and off
+    within every full cycle (slow drift cancels), and give each combination's fps.
+  - **Safe to turn, as checked:**
+    - the range memo is now made for every copy while it turns, so copies made in an off phase have one;
+    - the opening's bit is set and cleared whatever no-query says;
+    - a refusal kept by mistake costs time, not correctness;
+    - the constants table is emptied whatever the switch says, and its review tests already flip it per ask;
+    - `planes` now turns too, but runs only during video, so it gets no turned run on the boat.
+  - **Bracketed by base and base2** (start-time switches):
+    - `thin3`, `library0`;
+    - `pipewait` (XLauncher's 10 s pipeline wait, for the prologue's black walls);
+    - `gputiming` (the card's time by pipeline: the report's "card time by command" line ranks the programs).
+    The existing timing serialises the lists but ranks the programs; no new timer is needed for that.
 
 ---
 

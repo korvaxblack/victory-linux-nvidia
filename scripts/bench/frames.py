@@ -507,6 +507,7 @@ def report(path, defaults):
 
     out.extend(per_frame(path))
     out.extend(threads_lines(path))
+    out.extend(ab_lines(head, messages))
 
     errors = [text for level, text in messages if level == "ERROR"]
     problems = [line for line in lines if "panicked" in line or "device removed" in line]
@@ -638,6 +639,66 @@ def per_frame(log_path, skip_s=10.0, seconds=60.0, last=REPORT_LAST_S, end_skip=
     if waits:
         out.append(f"ms per frame ({span}): " + ", ".join(waits))
     out.extend(submitting_lines(means, span))
+    return out
+
+
+# A phase of VICTORY_AB (ab.rs), as the layer logs it at the phase's end.
+AB_PHASE = re.compile(
+    r"^A/B phase (\d+) bits (\d+) on \[([^\]]*)\]: (\d+) frames, mean ([\d.]+) ms, median ([\d.]+), "
+    r"p90 ([\d.]+), (\d+) draws a frame"
+)
+# Phases with fewer draws a frame are not the world (the title screen, loading): left out.
+AB_WORLD_DRAWS = 1000
+
+
+def ab_lines(head, messages):
+    """The report's lines on VICTORY_AB's turns (switches on and off while the title runs, so one
+    run measures both sides in the same scene): per switch, its phases with it on against the
+    phases with it off in each full cycle, as the frame time's change; and the fps of each
+    combination. Only phases in the world, and only cycles whose every phase is."""
+    asked = next((h.split("=", 1)[1] for h in head if h.startswith("VICTORY_AB=")), None)
+    if not asked:
+        return []
+    parts = [p.strip() for p in asked.split(",")]
+    switches = [p for p in parts[1:] if p]
+    if not switches:
+        return []
+    phases = []
+    for level, text in messages:
+        m = AB_PHASE.match(text)
+        if m:
+            number, bits, frames, mean, draws = int(m.group(1)), int(m.group(2)), int(m.group(4)), float(m.group(5)), int(m.group(8))
+            phases.append((number, bits, frames, mean, draws))
+    size = 1 << len(switches)
+    cycles = {}
+    for number, bits, frames, mean, draws in phases:
+        cycles.setdefault(number // size, {})[bits] = (frames, mean, draws)
+    full = [c for _, c in sorted(cycles.items())
+            if len(c) == size and all(f > 0 and d >= AB_WORLD_DRAWS for f, _, d in c.values())]
+    title = f"A/B turns ({parts[0]} s a phase; {' '.join(switches)}): {len(full)} full cycles in the world"
+    if len(full) < 2:
+        return [title + " (too few to say: stay longer in the world)"]
+    out = [title + f", phases under {AB_WORLD_DRAWS} draws a frame left out"]
+
+    def mean_ms(cycle, keep):
+        chosen = [(f, m) for bits, (f, m, _) in cycle.items() if keep(bits)]
+        frames = sum(f for f, _ in chosen)
+        return sum(f * m for f, m in chosen) / frames if frames else math.nan
+
+    for k, switch in enumerate(switches):
+        changes = [100.0 * (mean_ms(c, lambda b: b >> k & 1) / mean_ms(c, lambda b: not b >> k & 1) - 1.0) for c in full]
+        mean = statistics.mean(changes)
+        sd = statistics.stdev(changes)
+        faster = sum(1 for c in changes if c < 0)
+        out.append(f"  {switch} on against off: frame time {mean:+.1f} % (sd {sd:.1f} % over {len(changes)} cycles; "
+                   f"faster in {faster} of {len(changes)})")
+    names = []
+    for bits in range(size):
+        frames = sum(c[bits][0] for c in full)
+        ms = sum(c[bits][0] * c[bits][1] for c in full) / frames
+        on = [s for k, s in enumerate(switches) if bits >> k & 1] or ["none"]
+        names.append(f"{'+'.join(on)} {1000.0 / ms:.2f} fps")
+    out.append("  combinations: " + "; ".join(names))
     return out
 
 
