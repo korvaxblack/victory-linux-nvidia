@@ -188,6 +188,21 @@ default __GL_SHADER_DISK_CACHE_SKIP_CLEANUP "1"
 #        Windows (play.rs settings(), which play.sh does not apply): the title's own 30 fps
 #        cap held its screens at 30.0 fps and clipped the faster frames in play. The owner's
 #        choice of 2026-12-01, for every test from session H on; cap30 puts the cap back.
+#    - Session H, 2026-12-02 (build e83fff3, RTX 5090 PC; notes/PLAYTEST-2026-11-30-5090.md).
+#      Seven identical bases spanned 25.6-29.6 fps (sd 5 %), so from session H a switch wins
+#      only if it beats both the base before it and the base2 after it, the picture fine
+#      (the owner's rule as amended 2026-12-02):
+#      - Constant buffers of the same bytes filled once in a list (VICTORY_CONSTANTS_ONCE=1):
+#        +4.8 % and +3.3 %, fewer colours loading late.
+#      - Raw buffer-view twins that do not begin on 16 bytes kept with a bias the programs
+#        add, not made null (VICTORY_TWIN_BIAS=1): null twins ~700 -> ~8 a frame, +5.0 % and
+#        +3.3 %, p95 -14.9 %. A translator switch: the preload makes what it changes.
+#      - Max, min, med3 and the legacy multiply as plain host operations on NVIDIA
+#        (VICTORY_HOST_FLOAT=1): its second start +8.1 % and +6.4 %, p95 -13.7 %. A
+#        translator switch too; its first start, translating at the call, hid a scene.
+#      - Guarded textures hashed with AES rounds (VICTORY_DIGEST_AES=1): +6.7 % against the
+#        base and -1.7 % against base2, taken for what it is: the same decisions with a
+#        cheaper hash (digests are compared only within a run), 23.5 -> 70-139 GB/s.
 #      (Every title buffer on the card, VICTORY_CARD_ALL=1, gave +1.1 %, within the noise,
 #      and its lower RAM peak was too: RAM peaks of two identical bases differed by 8.4 GB
 #      in session E. It is left off, so as not to spend card memory a 16 GB card lacks.)
@@ -204,6 +219,10 @@ default VICTORY_ALIAS_DIRECT "1"
 default VICTORY_PAIRED_FOR "71883e40620a567a,34992f2b65a789a5"
 default VICTORY_HEAP "mi"
 default VICTORY_FRAME_INTERVAL_US "1000"
+default VICTORY_CONSTANTS_ONCE "1"
+default VICTORY_TWIN_BIAS "1"
+default VICTORY_HOST_FLOAT "1"
+default VICTORY_DIGEST_AES "1"
 # The diag build's walk of the whole address space for the memory line, every sixth
 # such line, takes Wine's memory lock that guards, faults and write-watch asks wait
 # for: left out of play as playtest.sh leaves it out of every measured run (and as
