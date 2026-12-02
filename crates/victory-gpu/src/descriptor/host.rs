@@ -245,6 +245,10 @@ pub(crate) struct HostHeap {
     /// another's view made stale stays, which says only "may"): a write of
     /// any other view needs nothing of `placed` ([`spans_quick`]).
     spanned: Slots,
+    /// The number of the newest range of [`NOTICES`] this heap's passes
+    /// took ([`notice_per_heap`]); at first the newest when it was made
+    /// (none before concerns a slot of it).
+    notice_cursor: std::sync::atomic::AtomicU64,
 }
 
 /// Since the last frame line: writes that left `placed` alone
@@ -1017,6 +1021,105 @@ const REMAPPED_MOST: usize = 1 << 15;
 /// once ([`HostHeap::texture_slots_remapped`]).
 static OVERFLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The ranges of [`remapped`] with each view heap reading them from its own
+/// cursor ([`notice_per_heap`]; [`REMAPPED`] is the list the heaps share
+/// with `VICTORY_NOTICE_PER_HEAP=0`).
+static NOTICES: Mutex<Notices> = Mutex::new(Notices::new());
+
+/// The ranges of title memory mapped, unmapped or written under texture
+/// views, for every view heap's texture passes, each heap reading them from
+/// its own cursor ([`HostHeap::notice_cursor`]): the newest
+/// [`REMAPPED_MOST`] of them, each numbered.
+#[derive(Debug)]
+struct Notices {
+    /// Oldest first, with their numbers, which grow (a range a later one
+    /// joins takes its number).
+    ranges: std::collections::VecDeque<(u64, (u64, u64))>,
+    /// The newest number given (0: none yet).
+    latest: u64,
+    /// The newest number dropped (0: none): a cursor below it missed ranges.
+    dropped: u64,
+    /// [`Notices::latest`] when a heap last took ranges: a range numbered
+    /// past it no heap has taken yet, and only such a range grows.
+    taken: u64,
+}
+
+impl Notices {
+    const fn new() -> Self {
+        Self { ranges: std::collections::VecDeque::new(), latest: 0, dropped: 0, taken: 0 }
+    }
+
+    /// Keeps `[start, end)`, at most `most` ranges, the oldest dropped to
+    /// make room. Returns how many of those dropped no heap had taken.
+    fn note(&mut self, start: u64, end: u64, most: usize) -> u64 {
+        self.latest += 1;
+        // Pages are mapped one after the other (a range a heap took stays
+        // as it took it).
+        if let Some((number, last)) = self.ranges.back_mut()
+            && *number > self.taken
+            && last.1 == start
+        {
+            *number = self.latest;
+            last.1 = end;
+            return 0;
+        }
+        let mut untaken = 0;
+        while self.ranges.len() >= most.max(1)
+            && let Some((number, _)) = self.ranges.pop_front()
+        {
+            self.dropped = number;
+            untaken += u64::from(number > self.taken);
+        }
+        self.ranges.push_back((self.latest, (start, end)));
+        untaken
+    }
+
+    /// For a heap whose cursor is `cursor`: the ranges numbered past it, and
+    /// whether ranges it had not taken were dropped. The cursor is the
+    /// newest number after.
+    fn take(&mut self, cursor: &std::sync::atomic::AtomicU64) -> (Vec<(u64, u64)>, bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let from = cursor.load(Relaxed);
+        let missed = from < self.dropped;
+        let first = self.ranges.partition_point(|&(number, _)| number <= from);
+        let ranges = self.ranges.iter().skip(first).map(|&(_, range)| range).collect();
+        cursor.store(self.latest, Relaxed);
+        self.taken = self.latest;
+        (ranges, missed)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`notice_per_heap`], for its thread only.
+    static TEST_NOTICE_PER_HEAP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether each view heap reads the ranges [`remapped`] keeps from its own
+/// cursor ([`NOTICES`]; `VICTORY_NOTICE_PER_HEAP`, on unless `0`).
+///
+/// The ranges were kept in one list for all heaps, and the heap whose
+/// texture pass ran first took them all: a placed texture of any other view
+/// heap under memory mapped, unmapped or written then was not looked at
+/// again until its own schedule. Now every heap's pass takes the ranges
+/// noted since its own last pass; the newest [`REMAPPED_MOST`] are kept,
+/// and a heap whose ranges were dropped meanwhile looks at every placed
+/// texture once ([`notice_revisit`]; without it, at the ranges kept).
+/// `VICTORY_NOTICE_PER_HEAP=0`: one list, the first pass takes it, as
+/// before.
+///
+/// Ported from KomanderDG88/VIniVIdiVIci 7af243f (`RemapQueue`,
+/// `remap_cursor`, `VICTORY_REMAP_PER_HEAP` in `descriptor/host.rs`;
+/// GPL-3.0). Fork review 2026-12-02.
+fn notice_per_heap() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NOTICE_PER_HEAP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NOTICE_PER_HEAP").is_none_or(|v| v != "0"))
+}
+
 /// Since the start: texture passes that looked at every placed texture
 /// because ranges had been dropped ([`notice_revisit`]).
 pub(crate) static REVISITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1092,12 +1195,54 @@ pub(crate) fn remapped(at: usize, len: usize) {
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
     }
-    let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
     STALE[1].fetch_add(1, Relaxed);
-    let dropped = keep_remapped(&mut ranges, start, end, REMAPPED_MOST, &OVERFLOWED, notice_revisit());
+    let (per_heap, revisit) = (notice_per_heap(), notice_revisit());
+    let dropped = note_remapped(&REMAPPED, &OVERFLOWED, &NOTICES, start, end, REMAPPED_MOST, per_heap, revisit);
     if dropped != 0 {
         STALE[2].fetch_add(dropped, Relaxed);
     }
+}
+
+/// [`remapped`] past its filter: keeps `[start, end)` in `notices` for
+/// every heap (`per_heap`, [`notice_per_heap`]) or in the list `shared`
+/// the first pass takes ([`keep_remapped`]). Returns how many ranges were
+/// dropped that no pass had taken. Locks one of the two and calls nothing.
+#[allow(clippy::too_many_arguments)]
+fn note_remapped(
+    shared: &Mutex<Vec<(u64, u64)>>,
+    overflowed: &std::sync::atomic::AtomicBool,
+    notices: &Mutex<Notices>,
+    start: u64,
+    end: u64,
+    most: usize,
+    per_heap: bool,
+    revisit: bool,
+) -> u64 {
+    if per_heap {
+        return notices.lock().unwrap_or_else(|e| e.into_inner()).note(start, end, most);
+    }
+    let mut ranges = shared.lock().unwrap_or_else(|e| e.into_inner());
+    keep_remapped(&mut ranges, start, end, most, overflowed, revisit)
+}
+
+/// What a heap's texture pass whose cursor is `cursor` takes of
+/// [`note_remapped`]'s ranges: from `notices` those past its cursor
+/// (`per_heap`), else the list `shared` ([`take_remapped`]); and whether it
+/// looks at every placed slot (with `revisit`, if ranges it had not taken
+/// were dropped).
+fn take_notices(
+    shared: &Mutex<Vec<(u64, u64)>>,
+    overflowed: &std::sync::atomic::AtomicBool,
+    notices: &Mutex<Notices>,
+    cursor: &std::sync::atomic::AtomicU64,
+    per_heap: bool,
+    revisit: bool,
+) -> (Vec<(u64, u64)>, bool) {
+    if per_heap {
+        let (ranges, missed) = notices.lock().unwrap_or_else(|e| e.into_inner()).take(cursor);
+        return (ranges, missed && revisit);
+    }
+    take_remapped(shared, overflowed, revisit)
 }
 
 /// [`remapped`]'s part under the lock: keeps `[start, end)` in `ranges`,
@@ -2706,6 +2851,7 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            notice_cursor: std::sync::atomic::AtomicU64::new(NOTICES.lock().unwrap_or_else(|e| e.into_inner()).latest),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -3008,7 +3154,14 @@ impl HostHeap {
             self.queue(super::queue_site::OTHER).writes
         };
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
+        // (Ranges this heap's passes have not taken.)
+        let unread = if notice_per_heap() {
+            let latest = NOTICES.lock().unwrap_or_else(|e| e.into_inner()).latest;
+            latest != self.notice_cursor.load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            noted(&REMAPPED)
+        };
+        (writes, unread || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -3092,13 +3245,15 @@ impl HostHeap {
     /// is uploaded although no descriptor says so. Slots tables read are
     /// left to their draws. After ranges were dropped ([`OVERFLOWED`],
     /// `VICTORY_NOTICE_REVISIT`) it makes every placed slot due, once.
+    /// Each heap takes the ranges noted since its own last pass
+    /// ([`NOTICES`]); with `VICTORY_NOTICE_PER_HEAP=0` they are kept in one
+    /// list for all heaps, and the heap whose pass runs first takes them.
     /// Returns how many slots it made due.
-    /// shortcut: the ranges are kept in one place for all heaps; the heap
-    /// whose pass runs first takes them (a title has one view heap).
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
-        let (mut ranges, all) = take_remapped(&REMAPPED, &OVERFLOWED, notice_revisit());
+        let (per_heap, revisit) = (notice_per_heap(), notice_revisit());
+        let (mut ranges, all) = take_notices(&REMAPPED, &OVERFLOWED, &NOTICES, &self.notice_cursor, per_heap, revisit);
         if ranges.is_empty() && !all {
             return 0;
         }
@@ -9875,10 +10030,12 @@ mod notice_tests {
     pub(super) static REMAPPED_TESTS: Mutex<()> = Mutex::new(());
 
     /// On a heap (a host device: Windows CI): with ranges dropped the next
-    /// pass makes every placed slot due, once; `=0` leaves them.
+    /// pass makes every placed slot due, once; `=0` leaves them. (The list
+    /// the heaps share: `VICTORY_NOTICE_PER_HEAP=0`.)
     #[test]
     fn dropped_ranges_make_every_placed_slot_due_once() {
         let _one = REMAPPED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        TEST_NOTICE_PER_HEAP.set(Some(false));
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
@@ -9902,5 +10059,311 @@ mod notice_tests {
         assert_eq!(slots(50), []);
         assert_eq!(slots(51), [3]);
         assert_eq!(heap.texture_slots_remapped(52), 0);
+    }
+}
+
+/// `VICTORY_NOTICE_PER_HEAP` (fork review 2026-12-02): each view heap reads
+/// the ranges of memory mapped, unmapped or written under texture views
+/// from its own cursor.
+#[cfg(test)]
+mod notice_heap_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// [`note_remapped`] before `VICTORY_NOTICE_PER_HEAP`: [`remapped`] past
+    /// its filter at 92144dac, with its list, flag and cap passed in.
+    fn old_note_remapped(
+        shared: &Mutex<Vec<(u64, u64)>>,
+        overflowed: &AtomicBool,
+        start: u64,
+        end: u64,
+        most: usize,
+        revisit: bool,
+    ) -> u64 {
+        let mut ranges = shared.lock().unwrap_or_else(|e| e.into_inner());
+        keep_remapped(&mut ranges, start, end, most, overflowed, revisit)
+    }
+
+    /// [`take_notices`] before: what [`HostHeap::texture_slots_remapped`]
+    /// took at 92144dac.
+    fn old_take_notices(shared: &Mutex<Vec<(u64, u64)>>, overflowed: &AtomicBool, revisit: bool) -> (Vec<(u64, u64)>, bool) {
+        take_remapped(shared, overflowed, revisit)
+    }
+
+    /// A heap as the pass sees it: its placed textures and its cursor.
+    struct Heap {
+        placed: Spans,
+        cursor: AtomicU64,
+    }
+
+    /// Where the heaps' textures start (a view at address 0 describes none).
+    const BASE: u64 = 1 << 20;
+
+    /// Three heaps of 32 placed textures of 64 KiB: the first at every
+    /// 256 KiB from [`BASE`], the second 128 KiB further on (other
+    /// memory), the third where the first's are (views of the same
+    /// textures in another heap).
+    fn heaps() -> Vec<Heap> {
+        [0, 0x2_0000, 0]
+            .into_iter()
+            .map(|offset| {
+                let mut placed = Spans { rule: Rule::Never, ..Default::default() };
+                for slot in 0..32u32 {
+                    let start = BASE + offset + (u64::from(slot) << 18);
+                    assert!(placed.note(slot, start, start + 0x1_0000, true).is_empty());
+                }
+                Heap { placed, cursor: AtomicU64::new(0) }
+            })
+            .collect()
+    }
+
+    /// A heap's pass now: the slots it makes due, and whether it looked at
+    /// all of them (`None`: it returned at once).
+    fn pass(
+        heap: &Heap,
+        shared: &Mutex<Vec<(u64, u64)>>,
+        overflowed: &AtomicBool,
+        notices: &Mutex<Notices>,
+        per_heap: bool,
+        revisit: bool,
+    ) -> Option<(Vec<u32>, bool)> {
+        let (mut ranges, all) = take_notices(shared, overflowed, notices, &heap.cursor, per_heap, revisit);
+        if ranges.is_empty() && !all {
+            return None;
+        }
+        Some((remapped_slots(&heap.placed, &mut ranges, all), all))
+    }
+
+    /// The same before.
+    fn old_pass(heap: &Heap, shared: &Mutex<Vec<(u64, u64)>>, overflowed: &AtomicBool, revisit: bool) -> Option<(Vec<u32>, bool)> {
+        let (mut ranges, all) = old_take_notices(shared, overflowed, revisit);
+        if ranges.is_empty() && !all {
+            return None;
+        }
+        Some((remapped_slots(&heap.placed, &mut ranges, all), all))
+    }
+
+    /// A notice: often right after the last (pages mapped one after the
+    /// other), else anywhere in the heaps' 8 MiB.
+    fn notice(seed: &mut u64, last_end: u64) -> (u64, u64) {
+        let r = xorshift(seed);
+        let start = if r.is_multiple_of(4) { last_end } else { BASE + (r >> 8) % (8 << 20) };
+        (start, start + 0x1000 * (1 + (r >> 40) % 4))
+    }
+
+    /// The fix: two heaps hold views of the texture under a notice. Before,
+    /// the first heap's pass took the notice and the second never looked
+    /// at its slot; now each takes it.
+    #[test]
+    fn a_second_view_heap_sees_the_notice_the_first_took() {
+        let heaps = heaps();
+        let at = BASE + (5 << 18);
+        for per_heap in [false, true] {
+            let (shared, overflowed, notices) = (Mutex::new(Vec::new()), AtomicBool::new(false), Mutex::new(Notices::new()));
+            let (old_shared, old_overflowed) = (Mutex::new(Vec::new()), AtomicBool::new(false));
+            assert_eq!(note_remapped(&shared, &overflowed, &notices, at, at + 0x1000, REMAPPED_MOST, per_heap, true), 0);
+            assert_eq!(old_note_remapped(&old_shared, &old_overflowed, at, at + 0x1000, REMAPPED_MOST, true), 0);
+            let first = pass(&heaps[0], &shared, &overflowed, &notices, per_heap, true);
+            let third = pass(&heaps[2], &shared, &overflowed, &notices, per_heap, true);
+            assert_eq!(old_pass(&heaps[0], &old_shared, &old_overflowed, true), Some((vec![5], false)));
+            assert_eq!(old_pass(&heaps[2], &old_shared, &old_overflowed, true), None, "before: the second heap saw nothing");
+            assert_eq!(first, Some((vec![5], false)));
+            if per_heap {
+                assert_eq!(third, Some((vec![5], false)));
+                // Once each.
+                assert_eq!(pass(&heaps[2], &shared, &overflowed, &notices, per_heap, true), None);
+                assert_eq!(pass(&heaps[0], &shared, &overflowed, &notices, per_heap, true), None);
+            } else {
+                assert_eq!(third, None, "=0: as before");
+            }
+        }
+    }
+
+    /// The numbered ranges: grown while no heap took them, kept as taken
+    /// after; the oldest dropped first; a cursor behind the newest dropped
+    /// is told so, once.
+    #[test]
+    fn numbered_ranges_grow_until_taken_and_tell_a_lagging_cursor() {
+        let mut notices = Notices::new();
+        let (a, b) = (AtomicU64::new(0), AtomicU64::new(0));
+        assert_eq!(notices.note(10, 20, 2), 0);
+        assert_eq!(notices.note(20, 30, 2), 0);
+        assert_eq!(notices.take(&a), (vec![(10, 30)], false));
+        // Taken by a: not grown any more.
+        assert_eq!(notices.note(30, 40, 2), 0);
+        assert_eq!(notices.take(&a), (vec![(30, 40)], false));
+        // b took nothing: the oldest goes, and b is told.
+        assert_eq!(notices.note(60, 70, 2), 0, "a had taken it");
+        assert_eq!(notices.ranges.len(), 2);
+        assert_eq!(notices.take(&b), (vec![(30, 40), (60, 70)], true));
+        assert_eq!(notices.take(&b), (Vec::new(), false));
+        assert_eq!(notices.take(&a), (vec![(60, 70)], false));
+        // Of the ranges dropped, those no heap had taken are counted.
+        assert_eq!(notices.note(100, 110, 4), 0);
+        assert_eq!(notices.note(120, 130, 4), 0);
+        assert_eq!(notices.note(140, 150, 1), 2);
+        assert_eq!(notices.take(&a), (vec![(140, 150)], true));
+    }
+
+    /// `VICTORY_NOTICE_PER_HEAP=0` is the code before: seeded notices and
+    /// passes of any heap through the old and the new functions, compared
+    /// after every step (lists, flags, counters, slots), the numbered
+    /// ranges and the cursors never touched.
+    #[test]
+    fn one_list_for_all_heaps_as_before() {
+        let heaps = heaps();
+        for (revisit, most) in [8, 64, REMAPPED_MOST].into_iter().flat_map(|most| [(false, most), (true, most)]) {
+            let mut seed = 0x2545_f491_4f6c_dd1d ^ most as u64 ^ u64::from(revisit);
+            let (shared, overflowed, notices) = (Mutex::new(Vec::new()), AtomicBool::new(false), Mutex::new(Notices::new()));
+            let (old_shared, old_overflowed) = (Mutex::new(Vec::new()), AtomicBool::new(false));
+            let (mut dropped, mut old_dropped, mut last_end) = (0, 0, 0);
+            for step in 0..6_000 {
+                let r = xorshift(&mut seed);
+                if r.is_multiple_of(7) {
+                    let heap = &heaps[(r >> 32) as usize % heaps.len()];
+                    assert_eq!(
+                        pass(heap, &shared, &overflowed, &notices, false, revisit),
+                        old_pass(heap, &old_shared, &old_overflowed, revisit),
+                        "step {step}"
+                    );
+                } else {
+                    let rounds = if r.is_multiple_of(101) { most as u64 + 3 } else { 1 };
+                    for _ in 0..rounds {
+                        let (start, end) = notice(&mut seed, last_end);
+                        dropped += note_remapped(&shared, &overflowed, &notices, start, end, most, false, revisit);
+                        old_dropped += old_note_remapped(&old_shared, &old_overflowed, start, end, most, revisit);
+                        last_end = end;
+                    }
+                }
+                assert_eq!(*shared.lock().unwrap(), *old_shared.lock().unwrap(), "step {step}");
+                assert_eq!(overflowed.load(Relaxed), old_overflowed.load(Relaxed), "step {step}");
+                assert_eq!(dropped, old_dropped, "step {step}");
+                assert_eq!(notices.lock().unwrap().latest, 0);
+                assert!(heaps.iter().all(|h| h.cursor.load(Relaxed) == 0));
+            }
+            assert!(most == REMAPPED_MOST || dropped > 0, "most {most}: nothing dropped");
+        }
+    }
+
+    /// Each heap's passes, per heap: the slots under every range noted since
+    /// that heap's last pass, no more (model test against a list per heap
+    /// that keeps everything); every placed slot only after ranges it had
+    /// not taken were dropped, which needs more than the cap of notices
+    /// since its last pass. One heap: the same slots as the one list
+    /// before, pass for pass. Negative controls: one list for all heaps,
+    /// and the numbered ranges without the revisit, both miss slots.
+    #[test]
+    fn each_heap_sees_every_notice_since_its_last_pass() {
+        let all_heaps = heaps();
+        for (count, most) in [(1, 8), (1, 64), (3, 8), (3, 64), (3, 1_024)] {
+            let heaps = &all_heaps[..count];
+            let everything: Vec<u32> = (0..32).collect();
+            for (per_heap, revisit) in [(true, true), (true, false), (false, true)] {
+                let mut seed = 0xd1b5_4a32_d192_ed03 ^ (most as u64) << 8 ^ count as u64 ^ u64::from(per_heap) << 1;
+                let (shared, overflowed, notices) = (Mutex::new(Vec::new()), AtomicBool::new(false), Mutex::new(Notices::new()));
+                let (old_shared, old_overflowed) = (Mutex::new(Vec::new()), AtomicBool::new(false));
+                for heap in heaps {
+                    heap.cursor.store(0, Relaxed);
+                }
+                // Per heap: every range noted since its last pass, and how many.
+                let mut since: Vec<(Vec<(u64, u64)>, usize)> = vec![(Vec::new(), 0); count];
+                let (mut last_end, mut misses, mut revisits, mut passes) = (0, 0, 0, 0);
+                for step in 0..8_000 {
+                    let r = xorshift(&mut seed);
+                    if r.is_multiple_of(5) {
+                        let h = (r >> 32) as usize % count;
+                        passes += 1;
+                        let got = pass(&heaps[h], &shared, &overflowed, &notices, per_heap, revisit);
+                        if count == 1 && per_heap && revisit {
+                            assert_eq!(got, old_pass(&heaps[h], &old_shared, &old_overflowed, true), "step {step}");
+                        }
+                        let (mut ranges, noted) = std::mem::take(&mut since[h]);
+                        let wanted = remapped_slots(&heaps[h].placed, &mut ranges, false);
+                        let (slots, all) = got.unwrap_or_default();
+                        if all {
+                            assert_eq!(slots, everything, "step {step}");
+                            assert!(noted > most, "step {step}: a revisit after {noted} notices");
+                            revisits += 1;
+                        } else if per_heap && revisit {
+                            assert_eq!(slots, wanted, "step {step}");
+                        }
+                        if !wanted.iter().all(|slot| slots.contains(slot)) {
+                            misses += 1;
+                        }
+                    } else {
+                        let rounds = if r.is_multiple_of(97) { most as u64 + (r >> 50) % 32 } else { 1 };
+                        for _ in 0..rounds {
+                            let (start, end) = notice(&mut seed, last_end);
+                            note_remapped(&shared, &overflowed, &notices, start, end, most, per_heap, revisit);
+                            old_note_remapped(&old_shared, &old_overflowed, start, end, most, true);
+                            for (ranges, noted) in &mut since {
+                                ranges.push((start, end));
+                                *noted += 1;
+                            }
+                            last_end = end;
+                        }
+                    }
+                    assert!(notices.lock().unwrap().ranges.len() <= most);
+                }
+                assert!(passes > 1_000);
+                let label = format!("{count} heaps, most {most}, per heap {per_heap}, revisit {revisit}");
+                if revisit && (per_heap || count == 1) {
+                    assert_eq!(misses, 0, "{label}");
+                    assert!(most > 64 || revisits > 0, "{label}: no revisit");
+                } else if count > 1 && most <= 64 {
+                    assert!(misses > 0, "{label}: the negative control missed nothing");
+                }
+            }
+        }
+    }
+
+    /// On two heaps (a host device: Windows CI): memory mapped under a
+    /// texture both view makes each heap's slot due; `=0`: only the first.
+    #[test]
+    fn remapped_memory_makes_the_slots_of_every_view_heap_due() {
+        let _one = super::notice_tests::REMAPPED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let other = HostHeap::new(false, 8).expect("a second view heap");
+        let at = 0x7feb_0000_0000u64;
+        let mut desc = [0u32; 16];
+        (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+        let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+        for (h, slot) in [(&heap, 1), (&other, 3)] {
+            assert!(h.note_buffer(slot, Some(&view), false).is_empty());
+            let (queued, write) = h.texture_slots_due(u64::MAX, 8).0[0];
+            assert_eq!(queued, slot);
+            h.texture_slot_done(slot, write, None);
+        }
+        let due = |h: &HostHeap, at: u64| -> Vec<u32> { h.texture_slots_due(at, 8).0.into_iter().map(|d| d.0).collect() };
+        for per_heap in [true, false] {
+            TEST_NOTICE_PER_HEAP.set(Some(per_heap));
+            // (Ranges of other tests' heaps are taken first.)
+            heap.texture_slots_remapped(40);
+            other.texture_slots_remapped(40);
+            for h in [&heap, &other] {
+                for (slot, write) in h.texture_slots_due(u64::MAX, 8).0 {
+                    h.texture_slot_done(slot, write, None);
+                }
+            }
+            remapped(at as usize, 0x1000);
+            assert!(heap.texture_news().1);
+            assert_eq!(heap.texture_slots_remapped(50), 1);
+            assert_eq!(other.texture_slots_remapped(50), usize::from(per_heap));
+            assert_eq!(due(&heap, 51), [1]);
+            assert_eq!(due(&other, 51), if per_heap { vec![3] } else { vec![] });
+            assert_eq!(other.texture_slots_remapped(52), 0);
+        }
+        TEST_NOTICE_PER_HEAP.set(None);
     }
 }
