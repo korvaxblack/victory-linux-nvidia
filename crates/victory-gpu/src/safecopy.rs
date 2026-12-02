@@ -6,7 +6,8 @@
 //! page instead of faulting: some 35,000 calls a frame, each of which locks
 //! the pages it copies, 39 ms of kernel time on the submitting thread alone.
 //!
-//! [`copy`] is one `rep movsb`. A fault in it is taken by the handler of
+//! [`copy`] is one `rep movsb` (copies under 1 KiB by SSE2 moves with
+//! `VICTORY_SMALL_COPY=1`: [`small_copy`]). A fault in it is taken by the handler of
 //! [`crate::watch`] (`on_write`, the first in the process), which opens a
 //! block we guard ourselves and lets the copy go on, and otherwise sends it
 //! to its failing exit. `VICTORY_SAFE_COPY=0`: through the kernel, as before.
@@ -18,7 +19,8 @@ std::arch::global_asm!(
     ".globl victory_safe_copy_at",
     ".globl victory_safe_copy_after",
     ".globl victory_safe_copy_failed",
-    // rcx destination, rdx source, r8 bytes; eax: whether all were copied.
+    // rcx destination, rdx source, r8 bytes, r9 the small-copy limit
+    // ([`small_copy`]; 0: none); eax: whether all were copied.
     // A leaf that leaves the stack alone (the two registers it must give
     // back are kept in volatile ones), so a stack walk through it works.
     "victory_safe_copy:",
@@ -28,6 +30,55 @@ std::arch::global_asm!(
     "mov rsi, rdx",
     "mov rcx, r8",
     "victory_safe_copy_at:",
+    // Under the limit: 32-byte SSE2 moves, then 8-byte ones and single
+    // bytes, all inside the fault range, so a fault leaves through the
+    // failing exit, or is made again once its block is opened, as one in
+    // `rep movsb` is (the load or store is made again whole, and the
+    // registers it holds come back with the context). A destination that
+    // begins inside the source goes by `rep movsb`, which copies forward a
+    // byte at a time and so copies again what it has just written: the
+    // same bytes as before for any two ranges.
+    "cmp rcx, r9",
+    "jae 17f",
+    "mov rax, rdi",
+    "sub rax, rsi",
+    "cmp rax, rcx",
+    "jb 17f",
+    "cmp rcx, 32",
+    "jb 13f",
+    "12:",
+    "movdqu xmm0, xmmword ptr [rsi]",
+    "movdqu xmm1, xmmword ptr [rsi + 16]",
+    "movdqu xmmword ptr [rdi], xmm0",
+    "movdqu xmmword ptr [rdi + 16], xmm1",
+    "add rsi, 32",
+    "add rdi, 32",
+    "sub rcx, 32",
+    "cmp rcx, 32",
+    "jae 12b",
+    "13:",
+    "cmp rcx, 8",
+    "jb 15f",
+    "14:",
+    "mov rax, qword ptr [rsi]",
+    "mov qword ptr [rdi], rax",
+    "add rsi, 8",
+    "add rdi, 8",
+    "sub rcx, 8",
+    "cmp rcx, 8",
+    "jae 14b",
+    "15:",
+    "test rcx, rcx",
+    "jz victory_safe_copy_after",
+    "16:",
+    "mov al, byte ptr [rsi]",
+    "mov byte ptr [rdi], al",
+    "inc rsi",
+    "inc rdi",
+    "dec rcx",
+    "jnz 16b",
+    "jmp victory_safe_copy_after",
+    "17:",
     "rep movsb",
     "victory_safe_copy_after:",
     "mov eax, 1",
@@ -174,7 +225,7 @@ std::arch::global_asm!(
 );
 
 unsafe extern "system" {
-    fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize, small: usize) -> u32;
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
@@ -398,7 +449,34 @@ pub(crate) fn on() -> bool {
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_copy(dst, src, len) != 0 }
+    unsafe { victory_safe_copy(dst, src, len, small_copy()) != 0 }
+}
+
+/// The copies under this many bytes go by SSE2 moves inside the fault range,
+/// the rest by `rep movsb`: 1 KiB with `VICTORY_SMALL_COPY=1`; off by
+/// default, 0: all by `rep movsb`, as before.
+///
+/// `rep movsb` starts slowly on a short copy: on a Ryzen 7 3700X, into
+/// plain memory, 64-byte copies went from 1.4 to 4.8 GB/s and 256-byte ones
+/// from 3.1 to 12.4 GB/s with the moves; from 4 KiB the two are alike
+/// (memory bound). The bytes copied, and whether a copy fails, are those of
+/// `rep movsb` for every length and any two ranges (the tests below).
+/// Ported from upstream (trustno1-coder/VIctory-NVIDIA) 36c23d49 by
+/// OGShotz, GPL-3.0, where it is on, its limit a number to choose; fork
+/// review 2026-12-02.
+fn small_copy() -> usize {
+    const SMALL: usize = 1024;
+    #[cfg(test)]
+    if let Some(on) = SMALL_IN_TEST.get() {
+        return if on { SMALL } else { 0 };
+    }
+    if crate::asked_for!("VICTORY_SMALL_COPY") { SMALL } else { 0 }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`small_copy`] for this thread's copies (`None`: by the switch).
+    static SMALL_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if
@@ -407,6 +485,14 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_copy_at as *const () as usize, victory_safe_copy_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_copy_failed as *const () as usize);
+    }
+    #[cfg(test)]
+    {
+        use tests::{victory_old_safe_copy_after, victory_old_safe_copy_at, victory_old_safe_copy_failed};
+        let (from, to) = (victory_old_safe_copy_at as *const () as usize, victory_old_safe_copy_after as *const () as usize);
+        if (from..to).contains(&at) {
+            return Some(victory_old_safe_copy_failed as *const () as usize);
+        }
     }
     let (from, to) = (victory_safe_put_at as *const () as usize, victory_safe_put_after as *const () as usize);
     if (from..to).contains(&at) {
@@ -452,22 +538,344 @@ mod tests {
         }
     }
 
+    // `victory_safe_copy` before the small copies (`rep movsb` alone), to
+    // compare with. Its faults leave through its own failing exit
+    // ([`failing_exit`] knows it in tests).
+    std::arch::global_asm!(
+        ".globl victory_old_safe_copy",
+        ".globl victory_old_safe_copy_at",
+        ".globl victory_old_safe_copy_after",
+        ".globl victory_old_safe_copy_failed",
+        "victory_old_safe_copy:",
+        "mov r10, rsi",
+        "mov r11, rdi",
+        "mov rdi, rcx",
+        "mov rsi, rdx",
+        "mov rcx, r8",
+        "victory_old_safe_copy_at:",
+        "rep movsb",
+        "victory_old_safe_copy_after:",
+        "mov eax, 1",
+        "mov rsi, r10",
+        "mov rdi, r11",
+        "ret",
+        "victory_old_safe_copy_failed:",
+        "xor eax, eax",
+        "mov rsi, r10",
+        "mov rdi, r11",
+        "ret",
+    );
+
+    unsafe extern "system" {
+        fn victory_old_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
+        pub(super) fn victory_old_safe_copy_at();
+        pub(super) fn victory_old_safe_copy_after();
+        pub(super) fn victory_old_safe_copy_failed();
+    }
+
+    /// [`copy`] before the small copies.
+    ///
+    /// # Safety
+    /// As [`copy`]'s.
+    unsafe fn old_copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+        // SAFETY: as above; its faults leave through its failing exit.
+        unsafe { victory_old_safe_copy(dst, src, len) != 0 }
+    }
+
+    /// [`copy`] with the small copies on or off (`VICTORY_SMALL_COPY`).
+    ///
+    /// # Safety
+    /// As [`copy`]'s.
+    unsafe fn copy_as(small: bool, dst: *mut u8, src: *const u8, len: usize) -> bool {
+        SMALL_IN_TEST.set(Some(small));
+        // SAFETY: the caller's.
+        let done = unsafe { copy(dst, src, len) };
+        SMALL_IN_TEST.set(None);
+        done
+    }
+
+    /// Seeded numbers for the tests (xorshift).
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 8) as usize
+        }
+    }
+
     #[test]
     fn copies_every_length_and_alignment() {
         assert!(on());
         let (a, b) = (Pages::new(1 << 16), Pages::new(1 << 16));
         a.fill();
-        for len in [0usize, 1, 3, 4, 8, 31, 64, 255, 4095, 4096, 4097, 60_000] {
-            for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2)] {
-                // SAFETY: inside the two allocations.
-                unsafe {
-                    std::ptr::write_bytes(b.0, 0xEE, b.1);
-                    assert!(copy(b.0.add(da), a.0.add(sa), len));
-                    let (to, from) = (std::slice::from_raw_parts(b.0, b.1), std::slice::from_raw_parts(a.0, a.1));
-                    assert_eq!(to[da..da + len], from[sa..sa + len]);
-                    assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE));
+        for small in [false, true] {
+            for len in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 255, 513, 1023, 1024, 1025, 4095, 4096, 4097, 60_000] {
+                for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2)] {
+                    // SAFETY: inside the two allocations.
+                    unsafe {
+                        std::ptr::write_bytes(b.0, 0xEE, b.1);
+                        assert!(copy_as(small, b.0.add(da), a.0.add(sa), len));
+                        let (to, from) = (std::slice::from_raw_parts(b.0, b.1), std::slice::from_raw_parts(a.0, a.1));
+                        assert_eq!(to[da..da + len], from[sa..sa + len]);
+                        assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE));
+                    }
                 }
             }
+        }
+    }
+
+    /// With the small copies (`VICTORY_SMALL_COPY=1`) against the copy
+    /// before (`rep movsb` alone): every length from 0 to past the limit at
+    /// every alignment of either range within 16 bytes, overlapping ranges
+    /// at every distance up to 40 bytes either way, then seeded ranges of
+    /// any kind. The same bytes everywhere, in the range and around it.
+    #[test]
+    fn small_copies_copy_what_rep_movsb_copies() {
+        assert!(on());
+        const N: usize = 1 << 16;
+        let (a, old, new) = (Pages::new(N), Pages::new(N), Pages::new(N));
+        a.fill();
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        // Copies `len` bytes from `a` at `sa` to `da` both ways, `overlap`:
+        // within the destination itself, from `sa` there; then compares the
+        // destinations up to 64 bytes past the end.
+        let check = |da: usize, sa: usize, len: usize, overlap: bool, random: &mut Random| {
+            let end = (da.max(sa) + len + 64).min(N);
+            let seed = random.next() as u8;
+            // SAFETY: inside the three allocations.
+            unsafe {
+                for to in [&old, &new] {
+                    if overlap {
+                        // Bytes that differ, as copying them again is seen.
+                        (0..end).for_each(|i| to.0.add(i).write((i as u8).wrapping_mul(13) ^ seed));
+                    } else {
+                        std::ptr::write_bytes(to.0, seed, end);
+                    }
+                }
+                let (from_old, from_new) = if overlap { (old.0.add(sa), new.0.add(sa)) } else { (a.0.add(sa), a.0.add(sa)) };
+                assert!(old_copy(old.0.add(da), from_old, len));
+                assert!(copy_as(true, new.0.add(da), from_new, len));
+                let (was, now) = (std::slice::from_raw_parts(old.0, end), std::slice::from_raw_parts(new.0, end));
+                if was != now {
+                    let at = (0..end).find(|&i| was[i] != now[i]).unwrap_or(0);
+                    panic!("{len} bytes from {sa} to {da} (overlap {overlap}): byte {at} is {:#x}, not {:#x}", now[at], was[at]);
+                }
+            }
+        };
+        for len in 0..=1100 {
+            for da in 0..16 {
+                for sa in 0..16 {
+                    check(da, sa, len, false, &mut random);
+                }
+            }
+            for shift in 1..=40 {
+                check(64 + shift, 64, len, true, &mut random);
+                check(64, 64 + shift, len, true, &mut random);
+            }
+            check(64, 64, len, true, &mut random);
+        }
+        for _ in 0..20_000 {
+            let len = if random.next().is_multiple_of(2) { random.next() % 1100 } else { random.next() % 64 };
+            let (da, sa) = (random.next() % (N - 2048), random.next() % (N - 2048));
+            let overlap = random.next().is_multiple_of(4);
+            let sa = if overlap { (da + random.next() % 80).saturating_sub(40) } else { sa };
+            check(da, sa, len, overlap, &mut random);
+        }
+    }
+
+    /// The negative control of the comparison above: the same moves without
+    /// the look at whether the destination begins inside the source (here
+    /// in Rust, 32, 8 and 1 bytes at a time, each loaded before it is
+    /// stored) copy what `rep movsb` copies for ranges apart and for a
+    /// destination before the source, and not for one that begins inside it.
+    #[test]
+    fn moves_that_ignore_overlap_differ_from_rep_movsb() {
+        assert!(on());
+        /// # Safety
+        /// Both ranges are inside one buffer of ours.
+        unsafe fn moves(dst: *mut u8, src: *const u8, len: usize) {
+            let mut at = 0;
+            for step in [32usize, 8, 1] {
+                while len - at >= step {
+                    // SAFETY: inside the ranges; loaded whole before stored.
+                    unsafe {
+                        let piece: [u8; 32] = std::array::from_fn(|i| if i < step { src.add(at + i).read() } else { 0 });
+                        std::ptr::copy_nonoverlapping(piece.as_ptr(), dst.add(at), step);
+                    }
+                    at += step;
+                }
+            }
+        }
+        let (old, new) = (Pages::new(4096), Pages::new(4096));
+        let mut differ = Vec::new();
+        for shift in -40isize..=40 {
+            for len in [7usize, 8, 33, 64, 100] {
+                // SAFETY: inside the two allocations.
+                let same = unsafe {
+                    for to in [&old, &new] {
+                        (0..1024).for_each(|i| to.0.add(i).write((i as u8).wrapping_mul(13) ^ 0x5A));
+                    }
+                    let (da, sa) = (512usize.wrapping_add_signed(shift), 512);
+                    assert!(old_copy(old.0.add(da), old.0.add(sa), len));
+                    moves(new.0.add(da), new.0.add(sa), len);
+                    std::slice::from_raw_parts(old.0, 1024) == std::slice::from_raw_parts(new.0, 1024)
+                };
+                if !same {
+                    differ.push((shift, len));
+                }
+            }
+        }
+        assert!(!differ.is_empty() && differ.iter().all(|&(shift, len)| shift > 0 && (shift as usize) < len), "{differ:?}");
+    }
+
+    /// A copy that runs into a page that cannot be read (forbidden, or not
+    /// there) or written (read-only, and no block we guard) fails with the
+    /// small copies as it did before, for every length from 0 to past the
+    /// limit and many ways into the page; what a failed copy wrote is the
+    /// source's bytes, in its range and before the page. Of a destination
+    /// store across the edge, the handler is told the address in the page
+    /// that is not there, as of `rep movsb`'s byte there: else it would
+    /// find the address writable and send the copy back for ever.
+    #[test]
+    fn small_copies_fail_where_rep_movsb_fails() {
+        use windows_sys::Win32::System::Memory::MEM_COMMIT;
+        assert!(on());
+        let (a, b) = (Pages::new(3 << 12), Pages::new(3 << 12));
+        a.fill();
+        let mut random = Random(0x2545_F491_4F6C_DD1D);
+        let mut old = 0;
+        // (Source, destination) for a copy `k` bytes before the page's
+        // start, the page in the source or the destination.
+        let ways = |k: usize, into: bool| {
+            // SAFETY: inside the allocations.
+            unsafe {
+                if into { (a.0.cast_const(), b.0.add(4096 - k)) } else { (a.0.add(4096 - k).cast_const(), b.0) }
+            }
+        };
+        for kind in 0..3 {
+            // SAFETY: pages of our allocations.
+            unsafe {
+                match kind {
+                    0 => VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old),
+                    1 => VirtualFree(a.0.add(4096).cast(), 4096, MEM_DECOMMIT),
+                    _ => VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_READONLY, &mut old),
+                };
+            }
+            let into = kind == 2;
+            for len in 0..=1100usize {
+                let mut ks = vec![0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 63, 64, 65, len.saturating_sub(1), len, len + 1];
+                ks.extend((0..3).map(|_| random.next() % (len + 2)));
+                for k in ks.into_iter().filter(|&k| k <= 4096) {
+                    let (from, to) = ways(k, into);
+                    // The destination's bytes that can be written: before
+                    // the page, or (the page in the source) to 64 past the end.
+                    let n = if into { k.min(len + 64) } else { len + 64 };
+                    for small in [None, Some(true), Some(false)] {
+                        // SAFETY: a page that is not there fails the copy;
+                        // the rest is inside the allocations.
+                        let done = unsafe {
+                            std::ptr::write_bytes(to, 0xEE, n);
+                            match small {
+                                None => old_copy(to, from, len),
+                                Some(small) => copy_as(small, to, from, len),
+                            }
+                        };
+                        assert_eq!(done, len <= k, "kind {kind}, {len} bytes, {k} before the page, {small:?}");
+                        // SAFETY: as above.
+                        let after = unsafe { std::slice::from_raw_parts(to, n) };
+                        for (i, &byte) in after.iter().enumerate() {
+                            // SAFETY: a byte of the source that can be read.
+                            let copied = i < len && (into || i < k) && byte == unsafe { from.add(i).read() };
+                            assert!(copied || byte == 0xEE, "kind {kind}, {len} bytes, {k} before, {small:?}: byte {i} is {byte:#x}");
+                        }
+                    }
+                }
+            }
+            // SAFETY: as above.
+            unsafe {
+                VirtualAlloc(a.0.add(4096).cast(), 4096, MEM_COMMIT, PAGE_READWRITE);
+                VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+                VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+            }
+            a.fill();
+        }
+    }
+
+    /// Small copies into title memory whose blocks we guard, across the edge
+    /// of a guarded one at every stage of the moves (the 32-byte, 8-byte
+    /// and single-byte ones): the handler opens the block and the copy goes
+    /// on with all its bytes, and the next asking tells the block written.
+    /// (A view kept to the end, as the journal keeps its addresses.)
+    #[test]
+    fn small_copies_into_guarded_blocks_go_on() {
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        assert!(on());
+        // Two guarded blocks.
+        const BLOCK: usize = crate::watch::PAGE;
+        const LEN: usize = 2 * BLOCK;
+        // SAFETY: a pagefile section of our own and a view of it.
+        let at = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, LEN as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, LEN).Value as usize;
+            assert_ne!(at, 0);
+            crate::inplace::title_memory_section(section as usize, LEN as u64, true);
+            crate::title_memory_remapped(at, LEN);
+            crate::inplace::title_memory_view(at, LEN, section as usize, 0);
+            at
+        };
+        let source: Vec<u8> = (0..2048).map(|i| (i * 7 + 3) as u8).collect();
+        for small in [false, true] {
+            for (k, len) in [(1, 2), (4, 5), (16, 40), (20, 40), (24, 33), (31, 64), (32, 64), (33, 40), (5, 13), (100, 1000), (7, 1023)] {
+                let (asked, _) = crate::watch::writes(at, at + LEN, true).expect("a view");
+                let to = at + BLOCK - k;
+                // SAFETY: inside the view; each guarded block faults into
+                // the handler, which opens it.
+                assert!(unsafe { copy_as(small, to as *mut u8, source.as_ptr(), len) }, "{k} before, {len} bytes");
+                // SAFETY: inside the view.
+                let there = unsafe { std::slice::from_raw_parts(to as *const u8, len) };
+                assert_eq!(there, &source[..len], "{k} before, {len} bytes, small {small}");
+                let (_, written) = crate::watch::writes(at, at + LEN, true).expect("a view");
+                for block in [at / BLOCK, at / BLOCK + 1] {
+                    assert!(written.iter().any(|w| w.0 == block && w.1 > asked), "{k} before, {len} bytes, small {small}: {written:?}");
+                }
+            }
+        }
+    }
+
+    /// What small copies cost against `rep movsb` (ignored: a measurement),
+    /// in plain memory: scattered pieces of 16 to 1,024 bytes.
+    #[test]
+    #[ignore]
+    fn small_copy_costs() {
+        assert!(on());
+        const N: usize = 64 << 20;
+        let (from, to) = (Pages::new(N), Pages::new(N));
+        from.fill();
+        to.fill();
+        for piece in [16usize, 64, 256, 1000, 4096] {
+            let count = (N / 4096).min(16384);
+            let at = |i: usize| (i * 7919 % (N / 4096 - 1)) * 4096 + i % 61;
+            let time = |small: bool| {
+                let mut best = f64::MAX;
+                for _ in 0..7 {
+                    let t = std::time::Instant::now();
+                    for i in 0..count {
+                        // SAFETY: inside the two allocations.
+                        assert!(unsafe { copy_as(small, to.0.add(at(i)), from.0.add(at(i)), piece) });
+                    }
+                    best = best.min(t.elapsed().as_secs_f64());
+                }
+                (best * 1e9 / count as f64, count as f64 * piece as f64 / best / 1e9)
+            };
+            let (before, now) = (time(false), time(true));
+            println!(
+                "{piece:>5} bytes: rep movsb {:.1} ns ({:.2} GB/s), small copies {:.1} ns ({:.2} GB/s)",
+                before.0, before.1, now.0, now.1
+            );
         }
     }
 
@@ -783,42 +1191,54 @@ mod tests {
     }
 
     /// Missing, forbidden and read-only pages: the copy fails, at any byte,
-    /// and the process goes on.
+    /// and the process goes on; so too with the small copies, which run into
+    /// a forbidden page as well (upstream 36c23d49's cases).
     #[test]
     fn faults_are_failures() {
         assert!(on());
-        let (a, b) = (Pages::new(3 << 12), Pages::new(3 << 12));
-        a.fill();
-        let mut old = 0;
-        // SAFETY: pages of our allocations.
-        unsafe {
-            assert!(copy(b.0, a.0, b.1));
-            VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
-            assert!(!copy(b.0, a.0, b.1));
-            assert!(copy(b.0, a.0, 4096));
-            assert!(!copy(b.0, a.0.add(8191), 1));
-            assert!(copy(b.0, a.0.add(8192), 4096));
-            VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
-            VirtualFree(a.0.add(8192).cast(), 4096, MEM_DECOMMIT);
-            assert!(!copy(b.0, a.0, b.1));
-            VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_READONLY, &mut old);
-            assert!(!copy(b.0, a.0, 8192));
-            assert!(!copy(std::ptr::without_provenance_mut(0x10), a.0, 4));
-            assert!(!copy(b.0, std::ptr::without_provenance(usize::MAX - 7), 4));
-            VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
-        }
-        // Many faults, on several threads at once.
-        let at = a.0 as usize;
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                s.spawn(move || {
-                    let mut to = [0u8; 64];
-                    for _ in 0..500 {
-                        // SAFETY: a decommitted page and our own buffer.
-                        assert!(!unsafe { copy(to.as_mut_ptr(), (at + 8192) as *const u8, 64) });
-                    }
-                });
+        for small in [false, true] {
+            let (a, b) = (Pages::new(3 << 12), Pages::new(3 << 12));
+            a.fill();
+            let mut old = 0;
+            let copy = |dst: *mut u8, src: *const u8, len: usize| {
+                // SAFETY: the callers' below.
+                unsafe { copy_as(small, dst, src, len) }
+            };
+            // SAFETY: pages of our allocations.
+            unsafe {
+                assert!(copy(b.0, a.0, b.1));
+                VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+                assert!(!copy(b.0, a.0, b.1));
+                assert!(copy(b.0, a.0, 4096));
+                assert!(!copy(b.0, a.0.add(8191), 1));
+                // Small copies that run into the forbidden page fail too.
+                assert!(!copy(b.0, a.0.add(4096 - 20), 40));
+                assert!(!copy(b.0, a.0.add(4096 - 3), 8));
+                assert!(copy(b.0, a.0.add(4096 - 40), 40));
+                assert!(copy(b.0, a.0.add(8192), 4096));
+                VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+                VirtualFree(a.0.add(8192).cast(), 4096, MEM_DECOMMIT);
+                assert!(!copy(b.0, a.0, b.1));
+                VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_READONLY, &mut old);
+                assert!(!copy(b.0, a.0, 8192));
+                assert!(!copy(b.0.add(4096 - 20), a.0, 40));
+                assert!(!copy(std::ptr::without_provenance_mut(0x10), a.0, 4));
+                assert!(!copy(b.0, std::ptr::without_provenance(usize::MAX - 7), 4));
+                VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
             }
-        });
+            // Many faults, on several threads at once.
+            let at = a.0 as usize;
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(move || {
+                        let mut to = [0u8; 64];
+                        for _ in 0..500 {
+                            // SAFETY: a decommitted page and our own buffer.
+                            assert!(!unsafe { copy_as(small, to.as_mut_ptr(), (at + 8192) as *const u8, 64) });
+                        }
+                    });
+                }
+            });
+        }
     }
 }
