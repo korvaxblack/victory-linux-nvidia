@@ -356,13 +356,19 @@ class Report(unittest.TestCase):
         read += ["sync_wait_n", "heap_alloc_n", "heap_free_n", "refresh_asked_mb", "copy_mb"]
         read += list(frames.WAIT_COLUMNS) + list(frames.MEMORY_COLUMNS)
         read += list(frames.SUBMIT_COLUMNS) + list(frames.FINER_COLUMNS) + list(frames.LINE_COLUMNS)
+        read += list(frames.STANDIN_COLUMNS)
         self.assertEqual([name for name in read if name not in columns], [])
         # What was added last is at the end: an older file's columns keep their places.
         self.assertEqual(columns[62], "vram_textures_mb")
         self.assertEqual(columns[63], "sync_wake_n")
         self.assertEqual(columns[78], "refresh_asked_mb")
         self.assertEqual(columns[79], "line_busy_ms")
-        self.assertEqual(columns[-1], "line_busy_copy_ms")
+        self.assertEqual(columns[90], "line_busy_copy_ms")
+        # The grey stand-in's, in the order frames.py reads them (standin.rs NAMES).
+        self.assertEqual(columns[91:], list(frames.STANDIN_COLUMNS))
+        with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "standin.rs")) as f:
+            names = re.search(r"pub\(crate\) const NAMES: \[&str; 7\] = \[(.*?)\];", f.read(), re.S).group(1)
+        self.assertEqual(tuple(re.findall(r'"([a-z]+)"', names)), frames.STANDIN_REASONS)
 
     def test_the_submitting_thread_and_the_line_are_reported(self):
         cols = ["at_s", "frames", "frame_ms"] + list(frames.SUBMIT_COLUMNS)
@@ -406,6 +412,43 @@ class Report(unittest.TestCase):
         text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
         self.assertNotIn("submitting thread", text)
         self.assertNotIn("line of submissions", text)
+
+    def test_the_grey_stand_in_is_reported(self):
+        cols = ["at_s", "frames", "frame_ms"] + list(frames.STANDIN_COLUMNS)
+        def row(at, n_frames, reads, longest, slots):  # noqa: E306
+            values = {c: 0 for c in cols}
+            values.update(at_s=at, frames=n_frames, frame_ms=37, standin_read_n=sum(reads), standin_longest_ms=longest,
+                          standin_slots=sum(slots))
+            for why, n in zip(frames.STANDIN_REASONS, reads):
+                values[f"standin_read_{why}_n"] = n
+            for why, n in zip(frames.STANDIN_REASONS, slots):
+                values[f"standin_slots_{why}"] = n
+            return ",".join(str(values[c]) for c in cols)
+        noise = ([999] * 7, 99999, [999] * 7)
+        # The run's last minute: two windows of 6 and 2 frames. Reads a frame are weighted by frames; the
+        # longest is the most of either window; the slots are the last window's, not a mean.
+        csv_text = "\n".join([
+            ",".join(cols), row(1, 6, *noise),
+            row(70, 6, [4, 0, 1, 0, 2, 0, 1], 5200, [30, 2, 1, 0, 5, 0, 2]),
+            row(71, 2, [0, 0, 1, 0, 6, 0, 1], 900, [10, 0, 0, 0, 1, 0, 0]),
+            row(72, 1, *noise), row(73, 1, *noise),
+        ]) + "\n"
+        write(self.dir.name, "play.framelog.csv", csv_text)
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertIn("the grey stand-in (last 2 s, ending 2 s before the end): 8.0 title slots a frame read through tables "
+                      "while they showed it (waits 3.0, away 0.0, room 1.0, upload 0.0, lists 3.0, refused 0.0, stale 1.0); "
+                      "the longest a slot had shown it 5200 ms; 11 slots showed it at the span's end (waits 10, away 0, "
+                      "room 0, upload 0, lists 1, refused 0, stale 0)\n", text)
+        # After the submitting thread's lines.
+        write(self.dir.name, "play.framelog.csv", csv_text.replace("at_s,frames,frame_ms,", "at_s,frames,frame_ms,lock_wait_ms,", 1)
+              .replace("\n70,", "\n70,0,").replace("\n71,", "\n71,0,").replace("\n1,", "\n1,0,")
+              .replace("\n72,", "\n72,0,").replace("\n73,", "\n73,0,"))
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertLess(text.index("ms per frame ("), text.index("the grey stand-in ("))
+        # A build before these columns: no line.
+        write(self.dir.name, "play.framelog.csv", "at_s,frames,frame_ms\n11,5,90\n12,1,90\n13,1,90\n")
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertNotIn("grey stand-in", text)
 
     def test_ab_turns_are_judged_within_each_cycle(self):
         # VICTORY_AB=10 with two switches: X (bit 1) and Y (bit 2), a cycle of four phases. The first cycle is the
@@ -741,6 +784,8 @@ class Playtest(unittest.TestCase):
             "abconst": ["VICTORY_AB=10,VICTORY_CONSTANTS_ONCE"],
             "pipewait": ["VICTORY_PIPELINE_WAIT_MS=10000"],
         })
+        # The ReVIctory review of 2026-12-02: glass given the screen-space reflection pre-pass (the loader's patch).
+        session_i.update({"glassssr": ["VICTORY_GLASS_SSR=1"]})
         for name in ("abfaults", "abcopy", "abguards", "abconst"):
             for turned in runs[name][0].split("=", 1)[1].split(",")[1:]:
                 self.assertIn(f'asked_for!("{turned}")', sources, name)
@@ -1491,6 +1536,30 @@ class ReportNames(unittest.TestCase):
         text = self.run_report(["build          unknown (" + "0F" * 32 + ")"])
         self.assertIn("title: an unknown build (BLAKE3 " + "0f" * 32 + "): no title patches, so the stall watchdog stays armed", text)
         self.assertIn("title: no build line", self.run_report(["# nothing"]))
+
+    def test_the_glass_patch_says_whether_it_took(self):
+        # The four lines glass_ssr.rs logs (`say`), each read as the loader writes it.
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "..", "crates", "victory-loader", "src", "glass_ssr.rs")) as f:
+            source = f.read()
+        loader = "victory_loader::glass_ssr"
+        lines = {
+            "off": "glass SSR: off, the title's reflection pre-pass mask left as it is (VICTORY_GLASS_SSR=1 turns it on)",
+            "patched: glass takes the screen-space pre-pass": "glass SSR: the title's reflection pre-pass mask patched, "
+            "5 -> 7: glass takes the screen-space pre-pass (VICTORY_GLASS_SSR)",
+            "not patched: the title's bytes there are not the ones expected (another build?)": "glass SSR: not patched, "
+            "the title's bytes there are not the ones expected (another build?)",
+        }
+        flat = re.sub(r'\\\n\s*', "", source)
+        for state, message in lines.items():
+            self.assertIn(message, flat, state)
+            level = "WARN" if "not patched" in message else "INFO"
+            text = self.run_report([traced(level, loader, message, site="0x3592854")])
+            self.assertIn(f"glass reflections (VICTORY_GLASS_SSR): {state}\n", text)
+        text = self.run_report([traced("WARN", loader, "glass SSR: not patched", site="0x3592854", why="outside the image")])
+        self.assertIn("glass reflections (VICTORY_GLASS_SSR): not patched site=0x3592854 why=outside the image\n", text)
+        # A build before the patch: no line.
+        self.assertNotIn("glass reflections", self.run_report(["# nothing"]))
 
     def test_the_layers_own_build_line_is_not_the_titles(self):
         # The launcher's "build" lines of its own (the F3 panel's name) carry no 64-digit hash.
