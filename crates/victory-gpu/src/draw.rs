@@ -5254,8 +5254,9 @@ impl State {
         if let Some(view) = host.mirror(index, handle, true) {
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
+            // (Counted if it shows the grey stand-in: `crate::standin`.)
             if crate::descriptor::host::is_texture_view(&view) {
-                host.texture_slot_tabled(index, true);
+                host.texture_slot_read(index);
             } else {
                 host.slot_tabled(index);
             }

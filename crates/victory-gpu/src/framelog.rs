@@ -290,12 +290,17 @@ pub(crate) struct Window {
     /// lists alone, inside other columns (`crate::host::walked`).
     pub(crate) prelude_ms: f64,
     pub(crate) walks_ms: f64,
+    /// The grey stand-in (`crate::standin`): title slots draws read through
+    /// tables while they showed it, by reason, over the window; the longest
+    /// a slot had shown it; the slots that show it at the window's end, by
+    /// reason.
+    pub(crate) standin: crate::standin::Taken,
 }
 
 /// The columns of `VICTORY_FRAMELOG`, in order. `at_s` is the end of the
 /// window, in seconds since the log's first window began. New ones are
 /// added at the end only ([`RELEASED`] in the tests).
-pub(crate) const COLUMNS: [&str; 91] = [
+pub(crate) const COLUMNS: [&str; 108] = [
     "at_s",
     "frames",
     "fps",
@@ -392,6 +397,29 @@ pub(crate) const COLUMNS: [&str; 91] = [
     "line_busy_direct_ms",
     "line_busy_compute_ms",
     "line_busy_copy_ms",
+    // The grey stand-in ([`crate::standin`]): title slots a frame draws read
+    // through tables while they showed it, all and by reason
+    // ([`crate::standin::NAMES`]); the longest a slot had shown it (ms, as of
+    // such a read, a look of the texture pass, or its end, within the
+    // window); then the slots that show it at the window's end, all and by
+    // reason (not per frame).
+    "standin_read_n",
+    "standin_read_waits_n",
+    "standin_read_away_n",
+    "standin_read_room_n",
+    "standin_read_upload_n",
+    "standin_read_lists_n",
+    "standin_read_refused_n",
+    "standin_read_stale_n",
+    "standin_longest_ms",
+    "standin_slots",
+    "standin_slots_waits",
+    "standin_slots_away",
+    "standin_slots_room",
+    "standin_slots_upload",
+    "standin_slots_lists",
+    "standin_slots_refused",
+    "standin_slots_stale",
 ];
 
 impl Window {
@@ -410,6 +438,7 @@ impl Window {
         let ms = |g: usize| w[g].1 / frames;
         let c = &self.counted;
         let per = |count: u64| count as f64 / frames;
+        let g = &self.standin;
         [
             at_s,
             f64::from(self.frames),
@@ -504,6 +533,23 @@ impl Window {
             self.line.busy_by_kind[0],
             self.line.busy_by_kind[1],
             self.line.busy_by_kind[2],
+            per(g.reads.iter().sum()),
+            per(g.reads[0]),
+            per(g.reads[1]),
+            per(g.reads[2]),
+            per(g.reads[3]),
+            per(g.reads[4]),
+            per(g.reads[5]),
+            per(g.reads[6]),
+            g.longest_ms as f64,
+            g.showing.iter().sum::<u64>() as f64,
+            g.showing[0] as f64,
+            g.showing[1] as f64,
+            g.showing[2] as f64,
+            g.showing[3] as f64,
+            g.showing[4] as f64,
+            g.showing[5] as f64,
+            g.showing[6] as f64,
         ]
     }
 
@@ -758,6 +804,48 @@ mod tests {
         assert_eq!(line.split(',').take(n).collect::<Vec<_>>(), plain.split(',').take(n).collect::<Vec<_>>());
     }
 
+    /// The grey stand-in's columns (`crate::standin`): the reads per frame
+    /// and the slots at the window's end, each reason in its own place, in
+    /// the order of `crate::standin::NAMES`; every column before them as a
+    /// window without them writes it.
+    #[test]
+    fn the_standin_columns_are_written_in_their_place() {
+        let w = Window {
+            frames: 20,
+            secs: 1.0,
+            standin: crate::standin::Taken {
+                reads: [20, 40, 60, 80, 100, 120, 140],
+                longest_ms: 7_250,
+                showing: [1, 2, 3, 4, 5, 6, 7],
+            },
+            ..Window::default()
+        };
+        let mut line = String::new();
+        w.line(3.0, &mut line);
+        let header = windows_header();
+        let by_name: std::collections::BTreeMap<&str, &str> =
+            header.split(',').zip(line.split(',')).collect();
+        let get = |name: &str| by_name[name];
+        // 560 reads over 20 frames; each reason per frame.
+        assert_eq!(get("standin_read_n"), "28");
+        let reads: Vec<&str> =
+            crate::standin::NAMES.iter().map(|n| get(&format!("standin_read_{n}_n"))).collect();
+        assert_eq!(reads, ["1", "2", "3", "4", "5", "6", "7"]);
+        assert_eq!((get("standin_longest_ms"), get("standin_slots")), ("7250", "28"));
+        let slots: Vec<&str> =
+            crate::standin::NAMES.iter().map(|n| get(&format!("standin_slots_{n}"))).collect();
+        assert_eq!(slots, ["1", "2", "3", "4", "5", "6", "7"]);
+        // The last columns, and nothing of them in a column before them.
+        let n = COLUMNS.iter().position(|c| *c == "standin_read_n").unwrap();
+        assert_eq!(n + 17, COLUMNS.len());
+        let before = Window { frames: 20, secs: 1.0, ..Window::default() };
+        let mut plain = String::new();
+        before.line(3.0, &mut plain);
+        let first = |l: &str| l.split(',').take(n).map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(first(&line), first(&plain));
+        assert!(plain.split(',').skip(n).all(|v| v == "0"), "{plain}");
+    }
+
     /// The header as builds before these columns wrote it: a reader of
     /// such a file's columns, by place or by name, reads a newer file too.
     const RELEASED: &str = "at_s,frames,fps,frame_ms,median_ms,p95_ms,p99_ms,longest_ms,over_50ms,over_100ms,preparing_ms,\
@@ -778,7 +866,11 @@ mod tests {
             ",sync_wake_n,sync_wake_ms,sync_reset_n,sync_reset_ms,sync_wait_n,heap_alloc_n,heap_free_n,ranges_wait_n,\
              ranges_wait_ms,journal_read_wait_n,journal_read_wait_ms,journal_note_wait_n,journal_note_wait_ms,guards_wait_n,\
              guards_wait_ms,refresh_asked_mb,line_busy_ms,line_unfold_ms,line_wait_lists_ms,title_room_ms,title_present_ms,\
-             thin_calls,thin_ms,prelude_ms,walks_ms,line_busy_direct_ms,line_busy_compute_ms,line_busy_copy_ms"
+             thin_calls,thin_ms,prelude_ms,walks_ms,line_busy_direct_ms,line_busy_compute_ms,line_busy_copy_ms,\
+             standin_read_n,standin_read_waits_n,standin_read_away_n,standin_read_room_n,standin_read_upload_n,\
+             standin_read_lists_n,standin_read_refused_n,standin_read_stale_n,standin_longest_ms,standin_slots,\
+             standin_slots_waits,standin_slots_away,standin_slots_room,standin_slots_upload,standin_slots_lists,\
+             standin_slots_refused,standin_slots_stale"
         );
         // The values of a window keep their places too: a window with only the old numbers set.
         let w = Window { frames: 10, secs: 1.0, vram_terms: [1, 2, 3, 4], ..Window::default() };

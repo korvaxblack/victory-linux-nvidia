@@ -12580,6 +12580,9 @@ impl Meter {
         crate::shadow::back_line(frames);
         let (split, after_send_ms) = submit_split_line(frames);
         let (prelude_ms, walks_ms) = finer_line(frames);
+        // Taken every window, logged or not: the reads are the window's.
+        let standin = crate::standin::COUNTS.take();
+        crate::standin::line(&standin, frames);
         crate::heap::say();
         let wine = crate::wincount::take();
         let counted = crate::wincount::take_counted();
@@ -12620,6 +12623,7 @@ impl Meter {
                     line,
                     prelude_ms,
                     walks_ms,
+                    standin,
                 },
             );
         }
