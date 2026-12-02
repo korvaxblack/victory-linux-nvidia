@@ -10,8 +10,9 @@
 set -u
 ARM="${1:-}"; case "$ARM" in none|wide) ;; thin3) export VICTORY_THIN_THREADS=3 ;; *) echo "usage: $0 none|wide|thin3" >&2; exit 2 ;; esac
 SETTLE="${SETTLE:-45}"; HOLD="${HOLD:-60}"
-OUTDIR="/media/montel/Extreme SSD/Games/scarlett project/victory-run/profile/ab-masks"
-TREE="/media/montel/Extreme SSD/Games/scarlett project/victory-run/korvax-tree"
+PROJECT="${PROJECT:?set PROJECT to the local project folder}"
+OUTDIR="$PROJECT/victory-run/profile/ab-masks"
+TREE="$PROJECT/victory-run/korvax-tree"
 mkdir -p "$OUTDIR"; cd /home/montel/vl-main/handoff || exit 1
 gamepids() { for p in $(pgrep -f 'victory\.exe run'); do [ "$(cat /proc/$p/comm 2>/dev/null)" != start.exe ] && [ "$p" != $$ ] && echo "$p"; done; }
 [ -n "$(gamepids)" ] && { echo "a victory.exe is already running; close it first" >&2; exit 1; }

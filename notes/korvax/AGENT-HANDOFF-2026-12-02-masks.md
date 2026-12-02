@@ -3,7 +3,7 @@
 Verdict: **REJECTED.** Widening every victory.exe thread's CPU mask to 0-11 gives +0.29 fps (+2.2 %), 3 valid runs per arm. That is under the +2 fps bar and under the ~1.6 fps noise. The earlier single-run "+1.8 fps" (022758 vs 033151) is not reproduced: 022758 ran with a system-wide off-CPU perf record, which cost fps.
 
 ## 1. State
-- Tree: `scarlett project/victory-run/korvax-tree`, korvax/main `d2e77a65`, clean. No code changed.
+- Tree: `$PROJECT/victory-run/korvax-tree`, korvax/main `d2e77a65`, clean. No code changed.
 - Build: `pt-artifact/victory-diag-korvax2/victory.exe`, sha256 `fe5ef118ad1f8052…` (full: fe5ef118ad1f80529ce0f4d5597bb53c37f8167570396a2ccfae201de8b728fb), stamp `8e009a9f (+uncommitted)` = d2e77a65 code.
 - Runner: GE-Proton11-15, prefix /home/montel/vl-main/prefix-GE-Proton11-15, cache-korvax. Defaults unchanged.
 - CPU: i5-10400, 6 cores / 12 threads; logical CPU n and n+6 are SMT siblings.
@@ -34,7 +34,7 @@ Valid runs only: none 12.47 / 13.18 / 13.07, mean **12.91** (sd 0.38, 77.5 ms). 
 
 ## 4. Evidence
 - Logs: `/home/montel/vl-main/logs/play-playtest-20261202-<stamp>-base.{log,report.txt,frametime.csv,framelog.csv}` for each stamp above.
-- Per-run artifacts and summary: `scarlett project/victory-run/profile/ab-masks/` (`<tag>.masks-before/-after`, `.run.txt`, `.report.txt`, `.vmstat`, `.system-at-window` from 042105 on, `ab-summary.txt`).
+- Per-run artifacts and summary: `$PROJECT/victory-run/profile/ab-masks/` (`<tag>.masks-before/-after`, `.run.txt`, `.report.txt`, `.vmstat`, `.system-at-window` from 042105 on, `ab-summary.txt`).
 
 ## 5. Solid
 - The title sets its own masks: 8 `title-main`-type workers on 0-7 and 4 Bink threads on 0-3; the other ~145 threads are on 0-11. Seen identically in all 7 runs.

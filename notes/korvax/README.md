@@ -1,6 +1,7 @@
 # korvax fork notes
 
 Results from the RTX 5060 Ti 16 GB / i5-10400 box go here, on branch `korvax/main` of
+`$PROJECT` = the local project folder (the run box keeps these notes and the run tree there).
 https://github.com/korvaxblack/victory-linux-nvidia (not to BoyfriendOfMandy's repo, and not using its CI builds).
 Read `AGENT-ROADMAP.md` first (measurement contract, §0a), then the newest `AGENT-HANDOFF-*.md`.
 

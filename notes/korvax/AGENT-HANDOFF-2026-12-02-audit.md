@@ -34,7 +34,7 @@ Consequences:
 
 ## Evidence checked
 
-- Git: `scarlett project/victory-run/korvax-tree` branch `korvax/main` = `d2e77a65`; chain `fd22dd6a` → `febc98ed` → `0c204006` (revert; `git diff fd22dd6a..0c204006` empty) → `8e009a9f` → `d2e77a65`. The last two touch only `crates/victory-gpu/src/watch.rs` diagnostics; the fork vs `34916a3f` is one line in `crates/victory-gpu/src/draw.rs` plus five lines in `scripts/linux/play.sh` (`VICTORY_ALIAS_TARGETS` default 1; `PRELOAD=shaders|warm`). Worktree clean.
+- Git: `$PROJECT/victory-run/korvax-tree` branch `korvax/main` = `d2e77a65`; chain `fd22dd6a` → `febc98ed` → `0c204006` (revert; `git diff fd22dd6a..0c204006` empty) → `8e009a9f` → `d2e77a65`. The last two touch only `crates/victory-gpu/src/watch.rs` diagnostics; the fork vs `34916a3f` is one line in `crates/victory-gpu/src/draw.rs` plus five lines in `scripts/linux/play.sh` (`VICTORY_ALIAS_TARGETS` default 1; `PRELOAD=shaders|warm`). Worktree clean.
 - Reports/CSVs: `/home/montel/vl-main/logs/play-playtest-<stamp>-*.report.txt` and `.frametime.csv` for all eight runs; the report's `ms per frame` line and my last-60-s CSV re-cut agree within 0.1–0.2 fps.
 - Build: `/media/montel/Extreme SSD/Games/pt-artifact/victory-diag-korvax2/victory.build` = `diag (diagnostics mimalloc) 8e009a9f (+ uncommitted changes) 2026-12-02T00:01:23-06:00`; exe sha256 `fe5ef118ad1f80529ce0f4d5597bb53c37f8167570396a2ccfae201de8b728fb`; the 004920 report says `8e009a9f`. The handoff says `d2e77a65`; the binary does contain the d2e77a65 submit-thread code (the log has the line), but the stamp is the build truth.
 - Perf capture: `/home/montel/vl-main/handoff/profile/run1.data`, `run1.script.txt`, `run1.submit.txt`; 255,415 samples, 60 s at 499 Hz, PID 728298, maps show victory.exe code at anonymous `6ffffc911000–6ffffd56a000`. The 42% off-CPU figure (17,310/29,940 on-CPU) is valid. Symbolization is correct for code (victory code is anonymous r-xp; data carries the exe path); 297/11,077 first in-window frames (2.7%) are rw-p data symbolized as globals (`HOST`, `OWNED`, …), so filter by r-xp for function lists. No first in-window frame landed in another module despite the 32 MB window.
@@ -119,5 +119,5 @@ The reviewer asked whether the errors indicate intent. I cannot establish intent
 - Run artifacts: `/home/montel/vl-main/logs/play-playtest-<stamp>-*.{log,report.txt,frametime.csv,framelog.csv}`.
 - Perf: `/home/montel/vl-main/handoff/profile/run1.*`.
 - Build: `/media/montel/Extreme SSD/Games/pt-artifact/victory-diag-korvax2/`.
-- Tree: `/media/montel/Extreme SSD/Games/scarlett project/victory-run/korvax-tree`.
+- Tree: `$PROJECT/victory-run/korvax-tree`.
 - Run wrapper: `/home/montel/vl-main/handoff/run-11-15.sh`, `run-korvax.sh`.
