@@ -49,6 +49,9 @@
 #   libsamplers pipelines with static samplers kept in the library: the first
 #             minute, and graded light (the fork review of 2026-12-02)
 #   thin3     three list threads, for a six-core processor
+#   noticerev0, noticeheap0, texlook0, texretry0: the stand-in fixes of session I
+#             (on by default) turned off one at a time
+#   opaquegrey, widenv, planes: session I's switches that are off by default
 #   pageslots DirectStorage writes make the texture slots under them due again:
 #             stand-in assets and textures that stay stale (the picture)
 #   alias1    short-lived targets sharing pages, the layer's default on a card of
@@ -135,6 +138,13 @@ constonce|VICTORY_CONSTANTS_ONCE=1|no|constant buffers of the same bytes filled 
 library0|VICTORY_LIBRARY=0|no|no host pipeline library: pipelines come from vkd3d-proton and the driver disk cache only (Vice-Tay d9d53e70: under Wine on NVIDIA the library pipelines were compiled again at every launch): the first minute fps and stalls; run it twice in a row
 libsamplers|VICTORY_LIBRARY_STATIC_SAMPLERS=1|no|pipelines with static samplers loaded from and kept in the pipeline library, not made again every start (about 1,200 compiled per start, tapin): the first minute and the opening cutscene; the picture where light is graded (posterized light in steps with green and magenta fringes was what NVIDIA on Windows did before the samplers were made in one order)
 thin3|VICTORY_THIN_THREADS=3|no|three list threads, not eight (for a six-core processor: VIctory-Neo had frames over 50 ms about halved on a six-core stand-in, fps about the same): frames over 50 ms and fps
+noticerev0|VICTORY_NOTICE_REVISIT=0|no|placed textures not revisited once after their list of memory notices overflowed, as before session I (on since: every placed slot made due once after a drop, klbf): grey stand-ins and low-detail characters early on against base
+noticeheap0|VICTORY_NOTICE_PER_HEAP=0|no|the memory notices read by the first view heap alone, as before session I (on since: each heap reads them from its own cursor, vinividivici): placed textures that stay stale where the title uses a second heap
+texlook0|VICTORY_TEXTURE_LOOK_MS=0|no|a slot whose memory is away looked at again only every pass or 256 frames, as before session I (on since: about every 4 s by the frame clock, VIctory-RDNA): grey stand-ins against base, and preparing
+texretry0|VICTORY_TEXTURE_RETRY=0|no|a texture refused for want of card memory refused for good, as before session I (on since: tried again after 500 ms, never at the budget, ruff-lab): missing textures, most on 16 GB cards
+opaquegrey|VICTORY_STANDIN_OPAQUE=1|no|the 1x1 grey stand-in made opaque (its alpha was 0.5, which flips alpha-tested foliage in and out; SlaktarnVI): the distant trees flickering, against a solid grey card until a texture arrives
+widenv|VICTORY_INDIRECT_WIDE_NV=1|no|NVIDIA cards run indirect dispatches wider than 65535 groups, as AMD cards do (the title tile list of 67440 lost its last 1905 tiles, the lowest of the picture; VIctory-NVIDIA-8GB): the light in the bottom part of the picture, no hang, and the log line device_says
+planes|VICTORY_PLANE_LOCKLESS=1|no|single-level planes the processor writes read without the runtime mapping lock first, kept only when no mapping change overlapped the read (foxhound PLANE_PIN, made safe): preparing while scenes stream in
 cardall|VICTORY_CARD_ALL=1|no|every title buffer given a copy on the card, not only those of 64 KiB and up (in upstream 11-30 benchmark set; session G: 1.1 percent more fps, within the noise, left off for the card memory a 16 GB card lacks): fps, card memory
 pageslots|VICTORY_PAGE_WRITES=1|no|a DirectStorage write also makes the placed textures picked by index under it due again, not only the guarded blocks (watch.rs page_writes, bits 1 and 2; by default a texture slot is checked again only 4, 12, 40, 120 and 400 frames after its upload): grey stand-in assets, missing walls, a cutscene outfit that comes and goes; the report texture queue lines, since bit 2 once flooded the queue
 waterlight0|VICTORY_WATER_LIGHT=0|no|the water two tiled light programs left out (upstream default on 32-lane cards since 11-29): fps at the boat, and how much darker the water looks

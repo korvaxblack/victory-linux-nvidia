@@ -641,6 +641,19 @@ class Playtest(unittest.TestCase):
             for switch in switches:
                 key = switch.split("=", 1)[0]
                 self.assertIn(f'"{key}"', sources, key)
+        # Session I (the fork review of 2026-12-02): the stand-in fixes are on in the code, each with a run that
+        # turns it off; the other switches are off, each with a run that turns it on. Each is read by the layer.
+        session_i = {"noticerev0": ["VICTORY_NOTICE_REVISIT=0"], "noticeheap0": ["VICTORY_NOTICE_PER_HEAP=0"],
+                     "texlook0": ["VICTORY_TEXTURE_LOOK_MS=0"], "texretry0": ["VICTORY_TEXTURE_RETRY=0"],
+                     "opaquegrey": ["VICTORY_STANDIN_OPAQUE=1"], "widenv": ["VICTORY_INDIRECT_WIDE_NV=1"],
+                     "planes": ["VICTORY_PLANE_LOCKLESS=1"]}
+        for name, switches in session_i.items():
+            self.assertEqual(runs[name], switches, name)
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+            key = switches[0].split("=", 1)[0]
+            self.assertIn(f'"{key}"', sources, name)
+            self.assertNotIn(key, linux, "set in the code, not by play.sh")
         # The translator's switches among them are in the shader key: each run translates again.
         with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "shader_cache.rs")) as f:
             keyed = re.search(r"const KEYED: \[&str; \d+\] = \[(.*?)\];", f.read(), re.S).group(1)
