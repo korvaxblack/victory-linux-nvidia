@@ -48,7 +48,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them. (`VICTORY_PAIRED_FOR`
 /// is in the key of the programs it names alone: [`program_key`].)
-const KEYED: [&str; 49] = [
+const KEYED: [&str; 50] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -96,6 +96,9 @@ const KEYED: [&str; 49] = [
     "VICTORY_DEFRAG",
     "VICTORY_LOOP_SKIP_LANES",
     "VICTORY_PACKED_STORE",
+    // (loops whose trip count the program fixes run past the stage's cap:
+    // `victory_shader`'s `emit/lower/trips.rs`)
+    "VICTORY_LOOP_TRIPS",
     // (where views a program from pieces takes from the resource heap are
     // placed: `victory_shader::pieces::heap_views_on`)
     "VICTORY_HEAP_VIEW",

@@ -50,6 +50,9 @@ mod float_rewrites;
 mod handles;
 #[cfg(test)]
 pub(super) use float_rewrites::TEST_FLOAT_REWRITES;
+/// Loops whose trip count the program fixes run it past the stage's cap (`VICTORY_LOOP_TRIPS`),
+/// a child module so it shares the emitter's state.
+mod trips;
 
 type Why = &'static str;
 
@@ -607,6 +610,9 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Loop headers whose trip count the program fixes, with that count
+    /// ([`trips::constant_trip`]): above the stage's cap, it is theirs.
+    trips: HashMap<usize, u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// This shader meets the two halves of each console wave on their own.
@@ -3004,6 +3010,7 @@ impl<'a> Lower<'a> {
             mode16: round16::Mode::Default,
             code_table: None,
             counters: HashMap::new(),
+            trips: HashMap::new(),
             abort: None,
             half_meet,
             meet_base,
@@ -3739,6 +3746,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.find_trips();
         self.cur = self.s.entry;
         self.hoist_lds_inits();
         self.find_sections();
@@ -15988,12 +15996,9 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
+        // A loop whose trip count the program fixes runs that count instead
+        // (`trips.rs`, `VICTORY_LOOP_TRIPS`).
+        let limit = self.loop_cap(to);
         let limit = self.s.m.i32(limit);
         self.counters
             .get_mut(&to)
