@@ -1922,8 +1922,10 @@ fn plane_lockless() -> bool {
     if let Some(on) = TEST_PLANE_LOCKLESS.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_LOCKLESS").is_some_and(|v| v == "1"))
+    // (Read once; with `VICTORY_AB` naming it, diagnostics builds, on and off
+    // while the title runs: each upload chooses for itself, and one read
+    // without the lock that a change overlapped is made again with it.)
+    crate::asked_for!("VICTORY_PLANE_LOCKLESS")
 }
 
 #[cfg(test)]

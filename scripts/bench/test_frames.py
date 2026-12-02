@@ -407,6 +407,36 @@ class Report(unittest.TestCase):
         self.assertNotIn("submitting thread", text)
         self.assertNotIn("line of submissions", text)
 
+    def test_ab_turns_are_judged_within_each_cycle(self):
+        # VICTORY_AB=10 with two switches: X (bit 1) and Y (bit 2), a cycle of four phases. The first cycle is the
+        # title screen (12 draws a frame: left out), then four cycles in the world whose phases drift slower by 2 % a
+        # cycle, and a cycle cut off by the quitting. X makes frames 2 % shorter, Y 1 % longer; the drift cancels
+        # within each cycle.
+        def phase(n, bits, ms, draws):
+            on = " ".join(s for k, s in enumerate(["VICTORY_X", "VICTORY_Y"]) if bits >> k & 1)
+            return traced("INFO", "victory_gpu::ab", f"A/B phase {n} bits {bits} on [{on}]: 250 frames, mean {ms:.4f} ms, "
+                                                    f"median {ms:.1f}, p90 {ms:.1f}, {draws} draws a frame")
+        factor = lambda bits: (0.98 if bits & 1 else 1.0) * (1.01 if bits & 2 else 1.0)  # noqa: E731
+        lines = ["# VICTORY_AB=10,VICTORY_X,VICTORY_Y"]
+        lines += [phase(n, n % 4, 2.0, 12) for n in range(4)]
+        for cycle in range(1, 5):
+            lines += [phase(4 * cycle + b, b, 36.0 * (1 + 0.02 * cycle) * factor(b), 4100) for b in range(4)]
+        lines += [phase(20, 0, 50.0, 4100), phase(21, 1, 20.0, 4100)]
+        text = self.run_report(lines)
+        self.assertIn("A/B turns (10 s a phase; VICTORY_X VICTORY_Y): 4 full cycles in the world, phases under 1000 draws "
+                      "a frame left out\n", text)
+        self.assertIn("  VICTORY_X on against off: frame time -2.0 % (sd 0.0 % over 4 cycles; faster in 4 of 4)\n", text)
+        self.assertIn("  VICTORY_Y on against off: frame time +1.0 % (sd 0.0 % over 4 cycles; faster in 0 of 4)\n", text)
+        # Each combination over the four cycles, frame-weighted: 36 ms times the drift's mean (1.05) times its factor.
+        fps = [f"{1000.0 / (36.0 * 1.05 * factor(b)):.2f}" for b in range(4)]
+        self.assertIn(f"  combinations: none {fps[0]} fps; VICTORY_X {fps[1]} fps; VICTORY_Y {fps[2]} fps; "
+                      f"VICTORY_X+VICTORY_Y {fps[3]} fps\n", text)
+        # Without VICTORY_AB, no lines; with too few cycles in the world, it says so.
+        self.assertNotIn("A/B turns", self.run_report(lines[1:]))
+        short = self.run_report(lines[:9])
+        self.assertIn("A/B turns (10 s a phase; VICTORY_X VICTORY_Y): 1 full cycles in the world (too few to say: stay "
+                      "longer in the world)", short)
+
     def test_no_framelog_beside_says_so(self):
         text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
         self.assertIn("per frame: no framelog beside the log (FRAMES=1 writes it)", text)
@@ -702,6 +732,18 @@ class Playtest(unittest.TestCase):
                      "opaquegrey": ["VICTORY_STANDIN_OPAQUE=1"], "widenv": ["VICTORY_INDIRECT_WIDE_NV=1"],
                      "planes": ["VICTORY_PLANE_LOCKLESS=1"], "smallcopy": ["VICTORY_SMALL_COPY=1"],
                      "noquery": ["VICTORY_FAULT_NO_QUERY=1"], "pageask": ["VICTORY_PAGE_ASK=1"]}
+        # Session I's second part: switches turned on and off inside one run (VICTORY_AB, ab.rs; each read through
+        # asked_for!, which turns with it), and the pipeline wait of XLauncher's settings.
+        session_i.update({
+            "abfaults": ["VICTORY_AB=10,VICTORY_FAULT_NO_QUERY,VICTORY_PAGE_ASK"],
+            "abcopy": ["VICTORY_AB=10,VICTORY_SMALL_COPY,VICTORY_RANGE_MEMO"],
+            "abguards": ["VICTORY_AB=10,VICTORY_GUARD_BATCH,VICTORY_REFUSED_KEEP"],
+            "abconst": ["VICTORY_AB=10,VICTORY_CONSTANTS_ONCE"],
+            "pipewait": ["VICTORY_PIPELINE_WAIT_MS=10000"],
+        })
+        for name in ("abfaults", "abcopy", "abguards", "abconst"):
+            for turned in runs[name][0].split("=", 1)[1].split(",")[1:]:
+                self.assertIn(f'asked_for!("{turned}")', sources, name)
         for name, switches in session_i.items():
             self.assertEqual(runs[name], switches, name)
             self.assertNotIn(name, defaults_listed)
