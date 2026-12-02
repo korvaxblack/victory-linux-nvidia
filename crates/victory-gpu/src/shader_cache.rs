@@ -48,7 +48,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them. (`VICTORY_PAIRED_FOR`
 /// is in the key of the programs it names alone: [`program_key`].)
-const KEYED: [&str; 49] = [
+const KEYED: [&str; 50] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -101,6 +101,8 @@ const KEYED: [&str; 49] = [
     "VICTORY_HEAP_VIEW",
     // (raw twins kept with a bias the programs add: `victory_shader::emit::twin_bias_on`)
     "VICTORY_TWIN_BIAS",
+    // (cube arrays decoded as such: `lower/cube_array.rs`)
+    "VICTORY_CUBE_ARRAYS",
 ];
 
 /// What identifies a translation beside its container: the translator

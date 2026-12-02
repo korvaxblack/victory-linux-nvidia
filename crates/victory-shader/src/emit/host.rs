@@ -1108,6 +1108,10 @@ pub enum View<'a> {
     Texture(u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F cube SRV (face size, mip count, texels in D3D subresource order).
     Cube(u32, u16, &'a [[f32; 4]]),
+    /// An RGBA32F cube-array SRV of one level (face size, cubes, texels cube
+    /// by cube as [`View::Cube`]'s); giangero1's VIctory-RTX3070-8GB 39785ac
+    /// (GPL-3.0), fork review 2026-12-02.
+    CubeArray(u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F 3D texture SRV (width, height, depth, texels x fastest).
     Texture3D(u32, u32, u32, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
@@ -1331,10 +1335,11 @@ impl Host {
                         dev.CreateShaderResourceView(&tex, None, at);
                         keep.push(tex);
                     }
-                    View::Texture(..) | View::Cube(..) => {
+                    View::Texture(..) | View::Cube(..) | View::CubeArray(..) => {
                         let (w, h, mut texels, faces, mips) = match *v {
                             View::Texture(w, h, t) => (w, h, t, 1, 1),
                             View::Cube(n, mips, t) => (n, n, t, 6, mips),
+                            View::CubeArray(n, cubes, t) => (n, n, t, 6 * cubes, 1),
                             _ => unreachable!(),
                         };
                         let mut desc = texture(w, h, D3D12_RESOURCE_FLAG_NONE);
@@ -1395,11 +1400,23 @@ impl Host {
                                 },
                             },
                         };
-                        dev.CreateShaderResourceView(
-                            &tex,
-                            (faces == 6).then_some(&cube as *const _),
-                            at,
-                        );
+                        let array = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                                    MipLevels: 1,
+                                    NumCubes: faces / 6,
+                                    ..Default::default()
+                                },
+                            },
+                            ..cube
+                        };
+                        let srv = match *v {
+                            View::Cube(..) => Some(&cube as *const _),
+                            View::CubeArray(..) => Some(&array as *const _),
+                            _ => None,
+                        };
+                        dev.CreateShaderResourceView(&tex, srv, at);
                         keep.push(tex);
                     }
                     View::RawUav(_) | View::HalfUav(_) => {
