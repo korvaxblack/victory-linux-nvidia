@@ -104,6 +104,8 @@ const KEYED: [&str; 50] = [
     "VICTORY_HEAP_VIEW",
     // (raw twins kept with a bias the programs add: `victory_shader::emit::twin_bias_on`)
     "VICTORY_TWIN_BIAS",
+    // (cube arrays decoded as such: `lower/cube_array.rs`)
+    "VICTORY_CUBE_ARRAYS",
 ];
 
 /// What identifies a translation beside its container: the translator
