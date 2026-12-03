@@ -9,6 +9,7 @@ mod inspect;
 mod memcpy;
 #[cfg(windows)]
 mod play;
+mod re;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -384,6 +385,9 @@ enum Command {
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(replay::Replay),
+    /// The reverse-engineering harness's records (VICTORY_RE runs, diagnostics builds): info, classify, report,
+    /// hazards, diff, fingerprint (docs/reverse-engineering.md).
+    Re(re::Options),
     /// PlayStation button prompts (and with --xelu the Settings controller
     /// picture) built from your copy of the game, written as a
     /// VICTORY_FILE_PATCH list into the cache folder. Prompt symbols: Kenney's
@@ -566,6 +570,7 @@ fn main() -> Result<()> {
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
+        Command::Re(options) => re::run(options),
         Command::Glyphs { game, xelu, out } => glyphs::run(game, xelu, out),
         Command::Config => show_config(),
         #[cfg(windows)]

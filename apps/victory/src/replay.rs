@@ -217,6 +217,12 @@ pub(crate) struct Replay {
     /// Use the D3D12 debug layer (slow).
     #[arg(long)]
     debug_layer: bool,
+    /// The reverse-engineering harness's replay proof (docs/reverse-engineering.md): judge every barrier of the
+    /// capture needed or redundant from what the frame's commands touch, write the capture again without the
+    /// redundant ones (`pruned` in its folder), play the capture twice as it is and once pruned, and compare
+    /// everything the frame writes. Fails if the pruned frame differs.
+    #[arg(long)]
+    prune_check: bool,
 }
 
 /// `3..7` (both included) or `5`.
@@ -298,6 +304,19 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         debug: r.debug_layer,
         breadcrumbs: r.breadcrumbs,
     };
+    if r.prune_check {
+        let outcome = victory_hle::replay::prune::check(&r.folder, &options)?;
+        for line in victory_hle::replay::prune::verdict_lines(&outcome.plan) {
+            println!("{line}");
+        }
+        print!("{}", outcome.text());
+        anyhow::ensure!(
+            outcome.identical(),
+            "the frame is not the same without the barriers found redundant: the verdicts are not proven"
+        );
+        println!("the pruned frame makes what the frame makes, bit for bit");
+        return Ok(());
+    }
     if let Some(text) = &r.slots {
         let (list, command) = text
             .split_once(':')
@@ -505,5 +524,20 @@ mod tests {
         assert_eq!(super::pair("12,7", ','), Some((12, 7)));
         assert_eq!(super::pair("12", ','), None);
         assert_eq!(super::range("1..x"), None);
+    }
+
+    /// `--prune-check` is a switch of its own, off unless given.
+    #[test]
+    fn the_prune_check_is_read_from_the_command_line() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Line {
+            #[command(flatten)]
+            replay: super::Replay,
+        }
+        let plain = Line::try_parse_from(["replay", "captures"]).unwrap().replay;
+        assert!(!plain.prune_check);
+        let asked = Line::try_parse_from(["replay", "captures", "--prune-check"]).unwrap().replay;
+        assert!(asked.prune_check && asked.folder == std::path::Path::new("captures"));
     }
 }

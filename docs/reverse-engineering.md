@@ -1,0 +1,508 @@
+# Reverse engineering: sessions, reports and static facts
+
+The harness records, while the title runs, what it does with its memory and its GPU work, and turns the
+records into reports: what should live on the card, what our layer spends today, and what each placement would
+cost in card memory. It places nothing. This page starts with the sessions of a first use, in order, then covers
+the scripts under `scripts/linux/re/` one by one: recording a session, the measurements beside one, reading the
+reports, check mode, the replay proof, function fingerprints, the Ghidra fact passes, the optional agent setup,
+and what stays on your machine.
+
+**Anything an AI agent reads is sent to its model provider.** A fact file, a report, a log line, a decompiled
+function: once an agent has read it, it has left your machine, whatever the files do. Decide what an agent may
+read with that in mind (see "An agent and the static view" below).
+
+## First use: the sessions, in order
+
+Run everything from the checkout, with `PROTON` and `GAME_EXE` set as for `scripts/linux/play.sh`. `$VL_RE` is
+the knowledge base (`~/.local/share/victory-linux/re` unless you chose another). Each `session.sh` run records
+into a folder of its own under `$VL_RE/sessions/`, named `<stamp>-<spot>-<scene>`; below, `$S` stands for the
+folder of the session just recorded. Quit the title the usual way at the end of a session: the last records
+are written when it exits.
+
+### 1. Once: the build, the knowledge base, perf, Ghidra
+
+```sh
+scripts/linux/build-xwin.sh --diag                 # the diagnostics build: only it records
+scripts/linux/re/kb-init.sh                        # the knowledge base, outside the checkout
+scripts/linux/play.sh                              # once, if it never ran with this Proton: it makes the prefix
+sudo sysctl -w kernel.perf_event_paranoid=1        # for the perf session (step 3); until the next boot
+```
+
+- `victory re` and `victory replay` are subcommands of `victory.exe`, a Windows program.
+  `scripts/linux/re/victory.sh` runs them under the same Proton and prefix, and hands every absolute Linux
+  path on its command line to Wine: `scripts/linux/re/victory.sh re info $S/re-*.vre`.
+- Ghidra is optional and only for the static questions the last report section asks ("Static facts with
+  Ghidra" below): your own Ghidra, `GHIDRA_HOME` pointing at it, then `ghidra/import.sh` on the executable.
+
+### 2. Memory sessions: five places, played normally
+
+One session each with `--mem`, at two outdoor spots, an interior, a cutscene and a loading transition. Play as
+you would and move around: an area's class rests on what was seen done with it, so what the session never does
+is not seen. `FRAMES=1` adds the frame log the report reads.
+
+```sh
+FRAMES=1 scripts/linux/re/session.sh --spot boat-start --scene play --mem
+VICTORY_DATA_DIR=~/victory-saves/street FRAMES=1 \
+  scripts/linux/re/session.sh --spot street --scene play --mem
+FRAMES=1 scripts/linux/re/session.sh --spot interior-1 --scene play --mem
+FRAMES=1 scripts/linux/re/session.sh --spot boat-start --scene cutscene --mem
+FRAMES=1 scripts/linux/re/session.sh --spot street --scene loading --mem
+```
+
+- The first spot is where a new game starts (the boat). The second is a street, loaded from a test save.
+  `VICTORY_DATA_DIR` is the folder the launcher keeps saves in: point it at a folder that holds the test save
+  and your own saves stay where they are. Given as a Linux path, `play.sh` hands it to Wine (so are
+  `VICTORY_CACHE_DIR` and `VICTORY_RECORD`).
+- For the loading session, load a save or travel so that a loading screen falls inside the session.
+- The labels are yours: lower-case letters, digits and dashes.
+
+Then look at one session and at all of them:
+
+```sh
+scripts/linux/re/victory.sh re info $S/re-*.vre
+scripts/linux/re/victory.sh re report $VL_RE/sessions/*/re-*.vre \
+  --framelog ~/.local/share/victory-linux/logs/play-<stamp>.framelog.csv -o $VL_RE/reports/first
+```
+
+`info` should show Frame, Chunk and Access records and few or none dropped. The report is `report.md` and
+`report.html` in the folder given ("Reading the reports" below, and step 7).
+
+### 3. A perf-sampling session: who reads and writes, by sampling
+
+A memory session with `perf mem` beside it, to see which of the title's instructions load from and store to
+each area. In one terminal the session; in a second, once you stand at the spot, the sampler and (if you want
+the processor ledger's thread rows) the thread reader:
+
+```sh
+FRAMES=1 scripts/linux/re/session.sh --spot street --scene play --mem          # terminal 1
+scripts/linux/re/perf_mem.sh --dir $S --seconds 60 -- -k CLOCK_REALTIME        # terminal 2
+scripts/linux/re/threads.sh --dir $S --seconds 60 \
+  --frametime ~/.local/share/victory-linux/logs/play-<stamp>.frametime.csv     # terminal 2, after it
+```
+
+After the session, the join (it writes `re-<stamp>.samples.vre` beside the record file):
+
+```sh
+perf script -i $S/perf-mem-<stamp>.data -F tid,time,event,addr,data_src,ip > $S/perf.txt
+python3 scripts/linux/re/perf_mem_join.py $S/re-<stamp>.vre $S/perf.txt
+```
+
+The join's last lines say how many samples it placed and how many it left out, and why. Give the side files
+to `report` and `classify` with the sessions' record files: `$VL_RE/sessions/*/re-*.vre` matches them too.
+
+### 4. A read-watch session: proof for the keys the report names
+
+Sampling sees most readers, not all. The classes that put an area on the card alone (1, 2 and 3) rest on the
+processor never reading it. Section 3 of the report lists each area's class and says so where nothing has
+looked for reads; pick the keys of the largest such areas, write them into a file, one key (16 hex digits) a
+line, and watch them:
+
+```sh
+scripts/linux/re/session.sh --spot street --scene play --mem --read $VL_RE/notes/keys-1.txt
+```
+
+Every touch of a watched area by the title's code faults and is recorded with the instruction's offset, so
+this session is slow on purpose: a few keys at a time. Stay where the earlier sessions were and do what they
+did. A key whose memory our own layer reads is given back unwatched, and the report lists it under "Keys the
+read watch could not confirm"; `--read-force` watches such a key all the same and can slow the session to a
+crawl.
+
+### 5. A frame-structure session, and one capture for the prune proof
+
+Standing still at one spot, so that the recorded frames are alike:
+
+```sh
+scripts/linux/re/session.sh --spot street --scene still --mem --frames every:60
+scripts/linux/re/victory.sh re hazards $S/re-<stamp>.vre
+```
+
+The session's records hold each frame's commands, barriers (the title's and ours), queue events, indirect
+executions and the work our layer added. They do not hold what each draw touches, so `hazards` says of such
+frames that their barriers are not judged. A capture holds that. Record one frame in a run of its own, at the
+same spot, and prove the verdicts on the card:
+
+```sh
+mkdir -p $VL_RE/sessions/captures
+VICTORY_RECORD=$VL_RE/sessions/captures scripts/linux/play.sh      # terminal 1; stand at the spot
+touch $VL_RE/sessions/captures/go                                  # terminal 2: capture the next frame
+scripts/linux/re/victory.sh replay $VL_RE/sessions/captures --prune-check
+```
+
+The log says `frame recorder: the frame is captured` when it is done (`docs/replay.md`). `--prune-check`
+judges every barrier of the captured frame, writes the capture again without the redundant ones, plays it
+twice as it is and once pruned, and compares everything the frame writes. It ends with the counts and with
+whether the pruned frame is the same, bit for bit.
+
+### 6. Classify, then a check-mode session
+
+```sh
+scripts/linux/re/victory.sh re classify $VL_RE/sessions/*/re-*.vre -o $VL_RE/builds/table-1.toml
+scripts/linux/re/session.sh --spot street --scene play --mem --table $VL_RE/builds/table-1.toml
+```
+
+`classify` gives every area a class from all sessions together and writes the placement table (one build's
+sessions only: it refuses a mix). The check-mode session runs the title as always and tests every access
+against the table's class for its area. Play somewhere and somehow the earlier sessions did not. Each access
+the table did not predict is recorded as a contradiction, and a log line a second counts them; nothing is
+placed. Report it with the table:
+
+```sh
+scripts/linux/re/victory.sh re report $VL_RE/sessions/*/re-*.vre \
+  --table $VL_RE/builds/table-1.toml -o $VL_RE/reports/checked
+```
+
+A clean check session over new ground is the evidence a later placement needs; a contradiction names the area,
+the rule broken and the frame, and that area's class is not yet to be trusted.
+
+### 7. Reading the report
+
+1. **The end-state gap** (the first table): today against the stored-once state, for card memory, PC memory,
+   processor time a frame and link bytes a frame. Each row names the steps that close it and the evidence still
+   missing.
+2. **Section 1, sessions and coverage**: which sessions the report rests on and whether records were dropped.
+   Read this before trusting anything below it.
+3. **Section 3, what should live on the card**: each area's class, what decided it, and whether the sessions
+   agree. Under it, the keys the read watch could not confirm.
+4. **Section 15, the ranked recommendations**: each candidate change with what it moves in each ledger and what
+   is still unproved.
+5. **Section 14, contradictions** (with `--table`): what a check-mode session found against the table.
+6. **Section 16, open questions**: the offsets a static pass should look at, each with its question.
+
+The three ledgers (memory, processor, GPU) and sections 2 to 13 are the detail behind those. Every figure says
+whether it was measured or derived, and from how many sessions.
+
+**What has not run yet.** The harness was built and tested without the title: its parts on synthetic records,
+its hooks under Wine on memory of the tests' own, its device tests in CI. The first session on your machine is
+its first run with the title. If a session's `info` shows no Chunk records, or many dropped, stop there and
+keep the log.
+
+## The knowledge base
+
+Everything the harness produces lives in one local folder, never in the checkout:
+
+```sh
+scripts/linux/re/kb-init.sh            # $VL_HOME/re, i.e. ~/.local/share/victory-linux/re
+scripts/linux/re/kb-init.sh /some/dir  # or a folder of your choice (then set VL_RE=/some/dir)
+```
+
+It refuses a folder inside the checkout (any folder that holds `.victory-root`, or lies below one, through
+links too), makes the folders readable by you only, and can be run again at any time: it adds what is missing
+and changes nothing that is there.
+
+| Path | Holds |
+|---|---|
+| `sessions/<stamp>-<spot>-<scene>/` | one recorded session: `.vre` record files, `session.toml`, `perf` data, thread side files, fault books, captures |
+| `builds/<build id>/` | one build of the title, named by the first 16 bytes of the executable's BLAKE3 (the build hash in every record file): `facts/` (the static passes' files), `functions.tsv`, `contexts.tsv` |
+| `reports/` | `victory re report` output |
+| `ghidra/` | the Ghidra project (`re`), the copies of the passes it runs, and Ghidra's logs |
+| `notes/` | prose in our own words |
+| `roles.tsv` | our role word for a function identity (length, masked hash) |
+| `thread-groups.tsv` | thread-name patterns for `threads.sh` (the title's own thread names stay here) |
+| `questions.md` | open questions, each with its offsets and what would settle it |
+
+The scripts find it through `VL_RE` (default `$VL_HOME/re`; `VL_HOME` as `play.sh` has it).
+
+## Recording a session
+
+A session is one run through `play.sh` with the harness's recorders on. It needs a diagnostics build
+(`scripts/linux/build-xwin.sh --diag`); a release build ignores the switches and says so in its log.
+
+```sh
+PROTON=... GAME_EXE=... FRAMES=1 \
+  scripts/linux/re/session.sh --spot harbour-day --scene drive --mem
+```
+
+| Option | Switch it sets | Records |
+|---|---|---|
+| `--mem` | `VICTORY_RE_MEM=1` | memory areas, mappings, views, our copies and the accesses to each area a frame |
+| `--frame` | `VICTORY_RE_FRAME=1` | the frame's structure (passes, commands, barriers), every 300th frame in play |
+| `--frames n,m,...` or `--frames every:k` | `VICTORY_RE_FRAME=1`, `VICTORY_RE_FRAMES` | the same, for those frames |
+| `--read FILE` | `VICTORY_RE_READ=FILE` | the read watch on the context keys FILE lists (slow on purpose) |
+| `--read-open-ms N`, `--read-force` | `VICTORY_RE_READ_OPEN_MS`, `VICTORY_RE_READ_FORCE=1` | with `--read`: how long a watched page stays open; also areas our layer reads (can slow the session to a crawl) |
+| `--table FILE` | `VICTORY_RE_TABLE=FILE`, `VICTORY_RE_CHECK=1` | check mode against a placement table: contradictions, nothing placed |
+| `--chain-depth N`, `--chain-maps` | `VICTORY_RE_CHAIN_DEPTH`, `VICTORY_RE_CHAIN_MAPS=1` | the context key's depth (1 to 6); mappings keyed by their own chain |
+
+`VICTORY_RE` is always set, to the session's folder (`--dir`, default
+`$VL_RE/sessions/<stamp>-<spot>-<scene>`). `play.sh` hands `VICTORY_RE`, `VICTORY_RE_READ` and `VICTORY_RE_TABLE`
+to Wine as `Z:\...` paths, and likewise `VICTORY_DATA_DIR`, `VICTORY_CACHE_DIR` and `VICTORY_RECORD` when they
+are given as Linux paths. Labels are our own words: lower-case letters, digits and dashes, up to 32 (a spot
+such as `harbour-day` or `interior-1`, a scene such as `drive`, `cutscene` or `loading`).
+
+- `--dry-run` prints exactly the switches the session would set, one `NAME=value` a line, and runs nothing.
+- A run refuses to start when any `VICTORY_RE*` variable is already set, so the session has exactly the
+  switches asked. Every other variable reaches `play.sh` as it is: `FRAMES=1` gives the frame log and the
+  threads file the report reads beside the records.
+- `<dir>/session.toml` is written when the run starts and again when it ends: `format`, `spot`, `scene`,
+  `recorders`, `play_stamp` and `play_log` (the run's `play.sh` log), `started`, `ended`, `status`, and the
+  `[switches]` the run had. The script ends with `play.sh`'s status.
+
+The order of a first use is at the top of this page. A key is trusted only over several sessions: at least
+four, covering two world spots, one interior, one cutscene and one loading transition (the owner's default).
+
+Every record of a session carries one frame number: it starts at 0 and rises by one at each present, with the
+Frame record that present writes.
+
+## Beside a session: threads and `perf mem`
+
+Both run from a second terminal while the session is at its spot. Both find the title's process by its command
+line (`victory.exe run`), and only when exactly one process matches: Wine names the process itself `main`, so its
+name finds nothing or the wrong one. `--pid` names it instead.
+
+**Processor time by thread group** (`threads.sh`): read from outside the process, from
+`/proc/<pid>/task/*/stat` and `schedstat` at the start and the end of the span; nothing in the process pays for
+it and nothing is changed.
+
+```sh
+scripts/linux/re/threads.sh --dir <session folder> --seconds 60 --frametime ~/.local/share/victory-linux/logs/play-<stamp>.frametime.csv
+```
+
+It writes `<dir>/re-<stamp>.threads.vre`: a record file (the harness's 64-byte header, with zeros where the
+sampler cannot know the build or the image) holding one Thread record (type 28) a group: the span's first and
+last frame, the group, processor nanoseconds and run-queue wait nanoseconds. The frames come from `--frames
+FIRST:LAST`, or from the frame-time file of a `FRAMES=1` run (its last frame at the start and at the end), else
+0 and 0. Give the file to `victory re report` with the session's records. A thread that ends during the span is
+not counted (the table says how many); one that starts during it counts whole; without `schedstat` a thread's time
+comes from its ticks and its wait is 0 (the table says so).
+
+Threads are grouped by the kernel's name of each (15 bytes at most: `victory-pipelines-3` is `victory-pipelin`),
+the first matching pattern winning: the knowledge base's `thread-groups.tsv` (a pattern, a tab, a group a line),
+then these:
+
+| Group | Built-in patterns |
+|---|---|
+| `title-main-workers` (0) | `title-main`: the title's main thread, which we name, and the threads it makes without a name of their own |
+| `title-other` (1) | any name no pattern matches |
+| `list` (2) | `victory-list-*` |
+| `submit` (3) | `victory-submit` |
+| `wide` (4) | `victory-wide-*` |
+| `relay-land` (5) | `victory-relay`, `victory-land-*`, `victory-under-*`, `victory-late-wa*` |
+| `heap-sync-records` (6) | `victory-heap-sy*`, `victory-records*`, `victory-views-*` |
+| `storage` (7) | `dstorage *` |
+| `pipelines` (8) | `victory-pipelin*`, `victory-pieces`, `victory-program*`, `victory-known` |
+| `other-ours` (9) | every other `victory*`, `main`, `wine*`, `vkd3d*`, `dxvk*`, and our unprefixed threads (`uploads ahead *`, `mapping *`, ...) |
+
+The title's own thread names are the title's text: they go into the local `thread-groups.tsv`, never into the
+tree. `--names` lists every name with its group on the terminal, to write that file. A thread the driver or Wine
+makes without naming it carries its maker's name, so it counts with its maker's group.
+
+**Loads and stores by site** (`perf_mem.sh`): `perf mem record` on the process for the span (default 60 s), into
+`<dir>/perf-mem-<stamp>.data`. It needs `kernel.perf_event_paranoid` at 1 or lower (or `CAP_PERFMON`), and the
+processor's memory sampling: Intel's load-latency events, or AMD's IBS from Linux 6.1. `--dry-run` prints the
+command; options after `--` go to `perf mem record`. Then `perf_mem_join.py` (in the same folder) turns the
+samples into AccessSample rows against the session's records:
+
+```sh
+perf script -i <dir>/perf-mem-<stamp>.data -F tid,time,event,addr,data_src,ip > <dir>/perf.txt
+python3 scripts/linux/re/perf_mem_join.py <dir>/re-<stamp>.vre <dir>/perf.txt
+```
+
+It writes `<dir>/re-<stamp>.samples.vre`, a side file of the record file's format. Samples are matched to the
+chunk that held the address at that time when perf's times are Unix times (`-- -k CLOCK_REALTIME` after
+`perf_mem.sh`'s own options) or `--offset-us` gives the difference; otherwise over the whole run.
+
+## Reading the reports
+
+`victory re`, a subcommand of `victory.exe`, reads the records. On Linux, `scripts/linux/re/victory.sh re ...`
+runs it under Proton's Wine in `play.sh`'s prefix, with no network, and hands absolute Linux paths to Wine
+(`--dry-run` prints the command).
+
+| Command | Does |
+|---|---|
+| `victory re info <file.vre>` | the header, counts by record type, records dropped |
+| `victory re report <files...> [--table t.toml] [--framelog f.csv] [--profile p] [--threads t.csv] [--roles roles.tsv] [--console x\|s] -o <dir>` | `report.md` and a self-contained `report.html` |
+| `victory re classify <files...> -o table.toml` | a class for every memory area, as a placement table (one build's sessions) |
+| `victory re diff <a.vre> <b.vre>` | areas whose class or accesses differ between two sessions |
+| `victory re hazards <file.vre> [--frame n]` | each barrier and queue wait of the recorded frames needed or redundant, by pass; overlap candidates; dead work |
+| `victory re fingerprint <executable> -o functions.tsv` | the unmasked function fingerprints (below), as a fact file |
+| `victory replay <capture> --prune-check` | the replay proof on a captured frame (below) |
+
+The files given to `report` and `classify` are record files and side files, told apart by what they hold: a
+session's `re-<stamp>.vre`, the join's `re-<stamp>.samples.vre`, the thread reader's `re-<stamp>.threads.vre`.
+`report` judges barriers itself whenever a file holds Command and Barrier records.
+
+A report opens with the gap between today and the stored-once state (card memory, PC memory, processor time a
+frame, link bytes a frame), then three ledgers: memory (how many copies of each byte exist and where, against the
+console's budget, for a 32 GB and a 16 GB card), processor (title against our layer by thread group, our layer by
+mechanism and by memory area) and GPU (what the title asked for, what we added, which of ours can go). Then the
+sessions it rests on, the memory map, the class of each area and why, the asset delays, the read-backs, the
+frame's structure, barriers, indirect arguments, overlap and dead work, contradictions, the ranked
+recommendations, and the open questions for the static passes. Every figure says whether it was measured or
+derived, and from how many sessions. Memory areas are named by key, entry, kind and size class, with our role
+word from `roles.tsv` where there is one.
+
+Reports hold image offsets and behaviour, no code. They stay in the knowledge base; a finding goes into a note in
+the tree only in our own words.
+
+## Check mode
+
+`session.sh --table FILE` (`VICTORY_RE_TABLE=FILE` with `VICTORY_RE_CHECK=1`, beside `--mem`) runs the title
+against a placement table before anything is placed by it. Every memory area gets its class from the table when
+it is made, and every later record of what the processor or the card did with it is tested against that class:
+
+| The table's class | A contradiction is |
+|---|---|
+| 1 card-only | a processor write after the frame of creation, a processor read, a shader write |
+| 2 CPU writes, card reads | a processor read, a shader write, pages mapped into it after creation |
+| 3 the same, remapped | a processor read, a shader write |
+| 4 shader writes or card reads, CPU reads at few sites | a processor write after creation, a ninth distinct reading site |
+| 5 not read by the card | a card read or a view of it, a shader write |
+| 6 mixed | nothing |
+| not in the table | the area itself, said once a key |
+
+Each is written as a Contradiction record (the area, the table's class, the rule, the frame, a detail: bytes,
+or the reading site's offset), and the log has a line a second with the counts by rule. Nothing else changes:
+the session's other records are those it would have without the table. A table of another build of the title
+is refused, since its keys are offsets of that build's image. Processor reads are only seen by a read watch
+(`--read`) or a perf join, so a check session without either tests writes, card reads, shader writes and
+mappings.
+
+## The replay proof
+
+`victory replay <capture> --prune-check` (through `victory.sh` on Linux) takes a captured frame
+(`VICTORY_RECORD`, `docs/replay.md`), which holds what every command touches. It judges each barrier needed or
+redundant, writes the capture again without the redundant ones into `pruned` in its folder, plays the capture
+twice as it is and once pruned, and compares every resource the frame writes. It prints each verdict, the
+counts, the resources that already differ between two plain runs (left out of the verdict), and those that
+differ only without the barriers; it fails if any do. Barriers kept for the state they set are counted apart.
+It needs a D3D12 device.
+
+## Function fingerprints
+
+Two kinds, over the same functions: the entries of the image's exception table (`.pdata`).
+
+| | Unmasked | Masked |
+|---|---|---|
+| Made by | `victory re fingerprint` (`crates/victory-pe/src/fingerprint.rs`) | `ghidra/pass.sh <build> fingerprint` (`ghidra/fingerprint.py`) |
+| Hash | BLAKE3 of the function's bytes as they are | BLAKE3 of its bytes with every address-dependent field cleared |
+| Needs | nothing (no instruction decoder) | Ghidra, whose decoder names each operand's bits |
+| Identifies | a function within one build | a function across builds: `(length, masked hash)` holds while the function is unchanged, wherever it lies |
+| Fact schema | `fingerprints-raw` | `fingerprints` |
+
+Both write `offset, length, hash` rows (offset in hex, length in decimal, the first 16 bytes of the hash as 32
+hex). For a function with nothing to clear the two hashes are equal. The masked one clears: references and
+branches that leave the function (calls, jumps, RIP-relative data, imports), address operands outside it, and
+immediates that fall inside the image as absolute addresses, each by the operand's bits as Ghidra's decoder gives
+them (the whole instruction where it gives none). Branches inside the function are its own shape and are kept. A
+displacement that is an image offset without Ghidra knowing it (a switch table read relative to the image base,
+say) is not cleared, so such a function can miss in another build; `diff_builds.py` finds it by its callers and
+callees.
+
+## Static facts with Ghidra
+
+The questions a trace cannot settle (is this area ever read here; what does this loop wait for; is this the
+same function in the new build) go to a handful of headless passes. **They return facts only**: offsets,
+lengths, counts, hashes and yes/no. None prints or writes instruction text, decompiled text, strings or names.
+
+Setup, once: your own Ghidra (11.3 or later runs the passes with PyGhidra; set `GHIDRA_PY=jython` for an older
+one's Jython), `GHIDRA_HOME` pointing at it, and the knowledge base. PyGhidra installs itself on its first start,
+which needs the network once; start `$GHIDRA_HOME/support/pyghidraRun` yourself for that.
+
+```sh
+export GHIDRA_HOME=~/ghidra
+scripts/linux/re/ghidra/import.sh /path/to/the/title.exe      # prints the build id; analysis takes long
+scripts/linux/re/ghidra/pass.sh <build id> fingerprint
+scripts/linux/re/ghidra/pass.sh <build id> functions
+scripts/linux/re/ghidra/pass.sh <build id> xrefs 0x1a2b30 0x2c4d58
+scripts/linux/re/ghidra/pass.sh <build id> pointer-use 0x1a2b30 arg1
+scripts/linux/re/ghidra/pass.sh <build id> wait-loop 0x2c4d58
+python3 scripts/linux/re/ghidra/diff_builds.py <old build id> <new build id>
+```
+
+| Pass | Writes (`builds/<id>/facts/`) | Columns |
+|---|---|---|
+| `fingerprint` | `fingerprints.tsv` | offset, length, masked hash of each `.pdata` function |
+| `functions` | `functions.tsv` | offset, length, callers, callees (distinct functions; a jump to another function's start counts as a call); then each caller-callee pair once |
+| `xrefs <offset>...` | `xrefs-<offset>.tsv` | per offset: the function holding it, and each of its callers and callees by offset |
+| `pointer-use <function> <argN or register>` | `pointer-use-<function>-<pointer>.tsv` | loads and stores through the pointer (copies, casts, pointer arithmetic and joins followed), calls that pass it on, and whether any path loads through it; from the decompiler's data flow, held in memory only |
+| `wait-loop <offset>` | `wait-loop-<offset>.tsv` | the innermost loop around the offset; each fixed location it reads and how many instructions write it (and which, by offset); whether it reads through a register instead; whether it pauses, yields, sleeps (`Sleep(0)` included) or waits, and how many other calls it makes |
+| `diff_builds.py A B` (no Ghidra) | the terminal, or `-o FILE` | each identity of A missing from B, with B's best three candidates by shared callers' and callees' identities |
+
+How the rule is kept:
+
+- **`import.sh`** imports the executable through a link named `<build id>.exe` into the project folder
+  `/<build id>`, and refuses an executable inside the checkout. Ghidra's own output goes to
+  `ghidra/logs/` in the knowledge base, not the terminal: it names the program.
+- **`pass.sh`** runs a pass read-only, without analysis, from a copy of the scripts in the knowledge base (so
+  nothing Ghidra's Python keeps beside a script lands in the checkout), inside `unshare -rn` where the kernel
+  allows it, and checks the file afterwards. A file that is not all facts is deleted.
+- **`facts.py`** is the one format: sections of `#facts <schema> 1`, the schema's column names, and rows of
+  typed fields. Its parser refuses a field over 32 characters, any field not of its column's type (a hex offset,
+  a decimal count, `yes`/`no`, a 32-hex hash, a word of a fixed list), anything outside printable ASCII, any other
+  comment line, and any schema or column it does not know. Its errors name the line and the column, never what
+  was there. Every pass writes through it; `python3 scripts/linux/re/ghidra/facts.py check FILE...` checks any
+  file.
+- **To see code**, open the project in Ghidra yourself (`$GHIDRA_HOME/ghidraRun`, the project in
+  `$VL_RE/ghidra`). No script here shows it; an agent never gets it from these passes.
+
+**Status.** The passes' pure parts (the fact format, BLAKE3, the `.pdata` walk, masking, the call graph, the
+pointer slice, the wait-loop rules, the build diff) are tested by `scripts/linux/re/test_re.py`. Their Ghidra side
+(`ghidra_glue.py` and the passes' few lines around it) was written against Ghidra's API without a Ghidra to run
+it in; the tests check its arithmetic against a stand-in of the few classes it uses, and `import.sh` and `pass.sh`
+around a stand-in launcher. Its first run on your machine is its first test against Ghidra itself. If a pass
+fails, its log in `ghidra/logs/` says where.
+
+## An agent and the static view (optional)
+
+Without anything more, an agent can run `pass.sh` and read the fact files: that is the default, and the only
+way that keeps code text from it. Anything it reads goes to its model provider, as said at the top: facts,
+reports, logs.
+
+A Ghidra MCP server lets an agent ask the project questions directly. If you set one up:
+
+- **Headless-first.** Pick a server that opens the project without Ghidra's window (a pyghidra-based one), from
+  its official repository, at a version you pin. Prefer one with no tool that runs arbitrary scripts or code.
+- **No network.** Start it inside the same sandbox `play.sh` gives the title: a network namespace of its own
+  (`unshare -rn`, with the loopback up). Inside it, "localhost" is the namespace's own: a client outside cannot
+  reach a TCP port there. So run the server over **stdio**, the agent's MCP configuration starting it as
+  `unshare -rn sh -c 'ip link set lo up; exec <the server, with its stdio option, on $VL_RE/ghidra>'`. A server
+  that only speaks TCP binds to `127.0.0.1`, and the agent's client runs in the same namespace.
+- **Facts only.** Allow, in the agent's tool permissions, only the server's tools that return addresses,
+  counts and cross-references (functions, callers, callees, references to and from an address). Leave out
+  decompiling, disassembling, strings, data listings, renaming, comments and script running until you decide
+  otherwise. Changes to the project (names, comments) go through our own reviewed scripts, not the server.
+- **Read-only.** Point it at the project in the knowledge base, never at anything in the checkout; the server's
+  own logs and caches go to the knowledge base too.
+
+This page names no server and no flags: they change between releases. Check the chosen server's own
+documentation for how to select stdio, open a project read-only and turn tools off.
+
+## The repository and the local boundary
+
+| In the tree | Local only (the knowledge base) |
+|---|---|
+| All code and tests of the harness; this page | `.vre` files, `perf` data, fault books, captures, `session.toml` |
+| Later, by the owner's decision: placement tables (hashes and classes only) | `functions.tsv`, `roles.tsv`, `contexts.tsv` (the chains behind keys), `thread-groups.tsv`, `questions.md`, notes |
+| Synthetic fixtures our own code makes | The Ghidra project, its logs, any listing, the executable |
+| | Reports (`report.md`, `report.html`): they hold image offsets and behaviour |
+
+What enforces it:
+
+- `cargo xtask policy` (`xtask/src/policy.rs`): allowed file types, no binary content, no long encoded runs,
+  no known binary formats. A `.vre` file is binary and cannot be committed by mistake.
+- CI's "no title names" step covers notes and docs: role words are generic ("constants ring writer").
+- `docs/asset-policy.md`: build identities and per-build offsets under our names are allowed; any part of the
+  executable, and anything disassembled or decompiled, is not. The fingerprints store no byte pattern at all.
+- The record writer, `kb-init.sh`, `session.sh`, `threads.sh`, `perf_mem.sh` and the fact writer refuse a path
+  inside a directory that holds `.victory-root`.
+
+## Files
+
+| File | |
+|---|---|
+| `scripts/linux/re/session.sh` | one recorded session through `play.sh` |
+| `scripts/linux/re/victory.sh` | `victory re ...` and `victory replay ...` under Proton's Wine |
+| `scripts/linux/re/threads.sh`, `threads.py` | processor time and run-queue wait by thread group, as Thread records |
+| `scripts/linux/re/perf_mem.sh` | `perf mem record` on the title's process |
+| `scripts/linux/re/perf_mem_join.py` | the samples joined with a session's records, as AccessSample records |
+| `scripts/linux/re/fixtures/side_files.txt` | the record format's shared test fixture (hex text): read and written the same by the Rust and the Python side |
+| `scripts/linux/re/kb-init.sh` | the knowledge base |
+| `scripts/linux/re/lib.sh` | shared: the checkout check, the process lookup, labels |
+| `scripts/linux/re/ghidra/import.sh`, `pass.sh`, `common.sh` | Ghidra headless: import, and one fact pass |
+| `scripts/linux/re/ghidra/fingerprint.py`, `functions.py`, `xrefs.py`, `pointer_use.py`, `wait_loop.py` | the passes (Ghidra scripts) |
+| `scripts/linux/re/ghidra/ghidra_glue.py` | what the passes ask of Ghidra |
+| `scripts/linux/re/ghidra/fpcore.py` | the passes' pure parts: BLAKE3, `.pdata`, masking, call graph, pointer slice, wait loops |
+| `scripts/linux/re/ghidra/facts.py` | the fact format, its parser and writer |
+| `scripts/linux/re/ghidra/diff_builds.py` | two builds' identities compared (no Ghidra) |
+| `scripts/linux/re/test_re.py`, `test_perf_mem_join.py` | the tests: `python3 -m unittest` in `scripts/linux/re` |
+| `crates/victory-re/` | the records, the classifier, the hazard interpreter, check mode's rules, the reports: `cargo test -p victory-re` |
+| `crates/victory-gpu/src/re_mem.rs`, `re_read.rs`, `re_frame.rs`, `re_check.rs`, `replay/prune.rs` | the layer's hooks: memory, the read watch, frame structure, check mode, the replay proof |

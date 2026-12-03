@@ -93,6 +93,18 @@ pub mod query;
 pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
+// The reverse-engineering harness's hooks (VICTORY_RE, diagnostics builds; docs/reverse-engineering.md): memory
+// (B), the read watch (C), frame structure (D), check mode (E).
+#[cfg(all(windows, feature = "diagnostics"))]
+#[doc(hidden)]
+pub mod re_check;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod re_frame;
+#[cfg(all(windows, feature = "diagnostics"))]
+#[doc(hidden)]
+pub mod re_mem;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod re_read;
 #[cfg(windows)]
 mod residency;
 pub mod resource;
@@ -113,6 +125,8 @@ mod shadow;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod standin;
 #[cfg(windows)]
 pub mod streamline;
 mod switch;

@@ -1687,6 +1687,10 @@ pub(crate) struct HostList {
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
+    /// Where its shaders pick views of a heap, in the order noted, for the
+    /// refreshes of the pass over them it may be given as it is submitted
+    /// (`VICTORY_SWEEP_FIRST`, [`aside::sweep_first`]).
+    picks: Mutex<Vec<aside::Pick>>,
     /// Another number each time something changes that what a draw reads
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
@@ -3516,6 +3520,40 @@ fn put_in<B>(
     let at = at.min(steps.len());
     steps.splice(at..at, put);
     constants.clear();
+}
+
+/// Puts what a list is given as it is submitted ([`HostList::take_given`];
+/// `VICTORY_SWEEP_FIRST`): each pass's refreshes at the place noted for it,
+/// in the order noted. A place noted later stands behind what was put
+/// before it, as when [`HostList::refreshes_coming`] put the refreshes of
+/// the pass before at the next one's beginning.
+fn put_given<B>(
+    steps: &mut Vec<Step>,
+    constants: &mut ConstantFills<B>,
+    given: Vec<(usize, Vec<aside::Refresh>)>,
+) {
+    let mut put = 0;
+    for (at, found) in given {
+        let n = found.len();
+        put_in(
+            steps,
+            constants,
+            at + put,
+            found.into_iter().map(|(shadow, from, to)| {
+                Step::Refresh(shadow, from as usize, (to - from) as usize)
+            }),
+        );
+        put += n;
+    }
+}
+
+/// [`HostList::take_given`] of lists submitted, in their order
+/// (`VICTORY_SWEEP_FIRST`): nothing for lists that pick no views, and
+/// nothing with the switch off.
+fn take_given(runs: &[&HostList]) {
+    for list in runs {
+        list.take_given();
+    }
 }
 
 /// Tests of `VICTORY_CONSTANTS_ONCE` ([`constants_once`]; mandy 357c71023;
@@ -6634,6 +6672,8 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
             }
         }
     }
+    #[cfg(feature = "diagnostics")]
+    crate::re_mem::declared(&back);
     back
 }
 
@@ -6722,7 +6762,11 @@ fn hand_back(back: &[Declared]) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
         for ((shadow, from, to), found) in work.iter().zip(found) {
+            #[cfg(feature = "diagnostics")]
+            let re_started = crate::re_mem::started();
             let written = shadow.copy_back_with(*from, to - from, Some(found));
+            #[cfg(feature = "diagnostics")]
+            crate::re_mem::landed(*from, to - from, written, re_started);
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written);
@@ -6754,7 +6798,11 @@ fn hand_back(back: &[Declared]) {
             }
         }
         for (from, to) in spans {
+            #[cfg(feature = "diagnostics")]
+            let re_started = crate::re_mem::started();
             let written = shadow.copy_back(from, to - from);
+            #[cfg(feature = "diagnostics")]
+            crate::re_mem::landed(from, to - from, written, re_started);
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(from, to - from, written);
@@ -6924,6 +6972,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
+                picks: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
@@ -7727,6 +7776,8 @@ impl Host {
                 });
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();
+                #[cfg(feature = "diagnostics")]
+                crate::re_mem::relay_landed(flights.iter().flat_map(|f| f.back.iter()), landing);
                 stage.next("landing: ranges done with");
                 let finishing = std::time::Instant::now();
                 // Only now, and flight by flight: a range another flight
@@ -7991,6 +8042,8 @@ impl Host {
         late_threads();
         if let Some(cut) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            // (Before the steps are looked at.)
+            take_given(&runs);
             walked(|| card_steps::cut_for(&runs))
         } {
             match split(lists, order, cut) {
@@ -8299,6 +8352,10 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // The refreshes these lists are given ([`HostList::take_given`]),
+        // before the lock: the one pass that may be waited for (a heap's
+        // first, before any has ended) is waited for without it.
+        take_given(runs);
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -8524,6 +8581,8 @@ impl Host {
             let preluding = std::time::Instant::now();
             let uploads = list.prelude_uploads(&mut batch);
             let prelude = list.prelude(&uploads, this_submission);
+            #[cfg(feature = "diagnostics")]
+            crate::re_frame::prelude(prelude.as_ref(), uploads.len());
             FINER[PRELUDE].fetch_add(preluding.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if let Some(prelude) = prelude {
                 lists.push(Some(prelude));
@@ -8565,6 +8624,8 @@ impl Host {
         }
         let declared = walked(|| declared_writes(runs));
         let card = self.card_before(&declared, &picked, flown);
+        #[cfg(feature = "diagnostics")]
+        crate::re_frame::card(card.as_ref().map(|c| c.check.is_some()));
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
@@ -8599,6 +8660,8 @@ impl Host {
             lists.push(Some(behind));
             firsts.iter_mut().for_each(|first| *first += 1);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::re_frame::sent(&lists);
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         if late {
@@ -9175,6 +9238,7 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        self.own_passes_ended();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -9217,6 +9281,69 @@ impl HostList {
                 Step::Refresh(shadow, from as usize, (to - from) as usize)
             }),
         );
+    }
+
+    /// As [`HostList::refreshes_coming`], of the pass over the buffer views
+    /// of the heap at `heap` of `frame`, begun by this list: its refreshes
+    /// go to the first list of its frame submitted that picks views of the
+    /// heap, and what that list was not given stands here, where it was
+    /// begun ([`HostList::take_given`]; `VICTORY_SWEEP_FIRST`).
+    pub(crate) fn sweep_coming(
+        &self,
+        heap: usize,
+        frame: u64,
+        work: impl FnOnce() -> Vec<aside::Refresh> + Send + 'static,
+    ) {
+        self.take_coming();
+        let at = self.deferred().copies.len();
+        let own = Some(aside::sweep(heap, frame, work));
+        let pick = aside::Pick { heap, frame, at, own };
+        self.picks.lock().unwrap_or_else(|e| e.into_inner()).push(pick);
+    }
+
+    /// A shader of the list picks views of the heap at `heap` from here on,
+    /// and the pass of `frame` over it was begun by another list
+    /// (`VICTORY_SWEEP_FIRST`).
+    pub(crate) fn picks_from(&self, heap: usize, frame: u64) {
+        let at = self.deferred().copies.len();
+        let pick = aside::Pick { heap, frame, at, own: None };
+        self.picks.lock().unwrap_or_else(|e| e.into_inner()).push(pick);
+    }
+
+    /// At the close: the passes this list began have ended (what they made
+    /// is there when it runs, as before), what they found left for the list
+    /// given it (`VICTORY_SWEEP_FIRST`).
+    fn own_passes_ended(&self) {
+        let own: Vec<_> = self
+            .picks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|p| p.own.clone())
+            .collect();
+        for pass in own {
+            pass.ended();
+        }
+    }
+
+    /// As the list is submitted, where it picks views of a heap: the
+    /// refreshes it is given ([`aside::given`]: a pass's if it is the first
+    /// list of its frame submitted that picks them, what is left of its own
+    /// if it began the pass), put where it first picks
+    /// (`VICTORY_SWEEP_FIRST`). Once: a list submitted again has them among
+    /// its steps.
+    fn take_given(&self) {
+        let picks = std::mem::take(&mut *self.picks.lock().unwrap_or_else(|e| e.into_inner()));
+        if picks.is_empty() {
+            return;
+        }
+        let given: Vec<(usize, Vec<aside::Refresh>)> = picks
+            .iter()
+            .filter_map(|pick| aside::given(pick).map(|found| (pick.at, found)))
+            .collect();
+        let mut deferred = self.deferred();
+        let deferred = &mut *deferred;
+        put_given(&mut deferred.copies, &mut deferred.constants, given);
     }
 
     /// A new host list for one of the title's lists (`crate::list::detach`),
@@ -9305,6 +9432,7 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.picks.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.deferred().clear();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -11050,6 +11178,8 @@ fn submit_split_line(frames: f64) -> ([f64; 16], f64) {
              {again:.1} begun again after a wait for flights"
         );
     }
+    aside::log(frames);
+    crate::descriptor::host::at_once_log(frames);
     (ms, after)
 }
 
@@ -12580,6 +12710,9 @@ impl Meter {
         crate::shadow::back_line(frames);
         let (split, after_send_ms) = submit_split_line(frames);
         let (prelude_ms, walks_ms) = finer_line(frames);
+        // Taken every window, logged or not: the reads are the window's.
+        let standin = crate::standin::COUNTS.take();
+        crate::standin::line(&standin, frames);
         crate::heap::say();
         let wine = crate::wincount::take();
         let counted = crate::wincount::take_counted();
@@ -12620,6 +12753,7 @@ impl Meter {
                     line,
                     prelude_ms,
                     walks_ms,
+                    standin,
                 },
             );
         }

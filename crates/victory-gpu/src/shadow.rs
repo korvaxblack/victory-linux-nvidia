@@ -3424,6 +3424,8 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        crate::re_mem::copy_dropped(self.id);
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -4990,6 +4992,8 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        #[cfg(feature = "diagnostics")]
+        crate::re_mem::refresh_asked(self, self.mapped, address, len);
         // In place: the card reads title memory itself. Only the GPU's
         // memory: the title wrote nothing there.
         if self.place.is_some() || self.gpu_only || crate::watch::gpu_only(address, address + len) {
@@ -5091,7 +5095,11 @@ impl Shadow {
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let re_started = crate::re_mem::started();
         self.copy(from, to);
+        #[cfg(feature = "diagnostics")]
+        crate::re_mem::refresh_copied_whole(from, to, re_started);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
@@ -5158,6 +5166,8 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        #[cfg(feature = "diagnostics")]
+        let re_started = crate::re_mem::started();
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
@@ -5230,6 +5240,8 @@ impl Shadow {
         crate::watch::parts_written_into(again_at, parts);
         let runs: &[(usize, usize, bool)] = if by_parts_into(runs, again_at, parts, cut) { cut } else { runs };
         let bytes = self.take_all(runs);
+        #[cfg(feature = "diagnostics")]
+        crate::re_mem::refresh_copied(from, to, runs, re_started);
         STALE_LISTS.set(lists);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.

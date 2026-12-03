@@ -721,6 +721,9 @@ pub(crate) fn sync_heaps() {
         count.fetch_add(n, Relaxed);
     }
     SYNC_SHORT.fetch_add(short, Relaxed);
+    // Slots written since the last round whose textures wait for a pass:
+    // one is asked for now (`VICTORY_TEXTURES_AT_ONCE`).
+    host::round_over();
 }
 
 /// Pages [`sync_heaps`] read in place of which a part could not be read
@@ -1930,6 +1933,8 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let (resource, desc) = normal_placed(false, resource, desc);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::re_mem::placed_view(false, &desc);
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1942,6 +1947,8 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let (resource, desc) = normal_placed(true, resource, desc);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::re_mem::placed_view(true, &desc);
         record(handle, View::Placed(true, resource, desc));
     }
 }

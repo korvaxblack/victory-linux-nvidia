@@ -593,6 +593,8 @@ fn clamp_into(
     let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
     if recorded {
         list.indirect_readable(dst);
+        #[cfg(feature = "diagnostics")]
+        crate::re_frame::clamp(&list.list, u64::from(spec.1) * u64::from(spec.2));
     }
     recorded
 }

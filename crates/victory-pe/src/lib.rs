@@ -5,6 +5,7 @@
 //! host binaries alike. This crate never modifies anything; patching lives in
 //! `victory-loader`, which uses the raw offsets exported from [`layout`].
 
+pub mod fingerprint;
 mod image;
 pub mod implib;
 pub mod layout;

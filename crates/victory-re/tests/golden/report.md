@@ -1,0 +1,449 @@
+# Reverse-engineering report: what should live on the card, and what the layer spends today
+
+Built from 2 sessions and 3 side records. Local only: this report holds image offsets and behaviour of the title, so it stays outside the source tree.
+
+Figures: (m) measured, read off the records named under each table's title; (d) derived from them. The harness places nothing: every step below is a candidate until check mode is clean.
+
+## The end-state gap
+
+The end state: the title fits the card at low VRAM and the processor does only the title's own work, every byte stored once, where it is used. This table is today against that state; the ledgers below are where each figure comes from.
+
+**Today against the stored-once target**
+
+*Built from: the memory ledger (Chunk, HostCopy), the processor ledger (Access, Thread), Access sums; 2 sessions, 14 frames.*
+
+| Resource | Today | Stored-once target | Gap | The ranked steps that close it |
+|---|---|---|---|---|
+| Card memory | 20.50 GiB (m) | 14.50 GiB (d) | 6.00 GiB (d) | 1. place area 0000000000000033 as class 5 (not read by the card); 2. place area 0000000000000011 (streamed textures) as class 1 (card-only) |
+| PC memory | 27.00 GiB (m) | 5.00 GiB (d) | 22.00 GiB (d) | 1. place area 0000000000000011 (streamed textures) as class 1 (card-only); 2. place area 0000000000000022 as class 2 (CPU writes, card reads); 3. place area 0000000000000044 as class 4 (shader writes or card reads, CPU reads at few sites) |
+| Processor time a frame (every thread group) | 11.000 ms (m) | 10.295 ms (d) | 0.705 ms (d) | 1. place area 0000000000000022 as class 2 (CPU writes, card reads); 2. place area 0000000000000011 (streamed textures) as class 1 (card-only) |
+| Link bytes a frame, each way | 56.50 KiB to the card, 438 B back (m) | 28.88 KiB to the card, 438 B back (d) | 27.62 KiB to the card, 0 B back (d) | 1. place area 0000000000000011 (streamed textures) as class 1 (card-only) |
+
+(m): measured, read off the records. (d): derived from them by the rules each section states. Every figure rests on 2 sessions; a frame is one of the 14 Frame records. The processor's target is the title's own work plus the layer's floor (translation of its list calls, sends of the writes it really makes). The link's target is the bytes the title's processor newly wrote and the card read, once, and the read-backs the title consumed.
+
+**The first steps, and the evidence still missing before each is safe**
+
+*Built from: section 15 (the classifier, the ledgers).*
+
+| Step | Gap closed: the four resources' shares, summed (d) | Still unproved |
+|---|---|---|
+| place area 0000000000000011 (streamed textures) as class 1 (card-only) | 2.45 | a read-watch on this key (no fault or sample names it); seen in 2 of the 4 sessions a trusted key asks for |
+| place area 0000000000000022 as class 2 (CPU writes, card reads) | 0.83 | seen in 1 of the 4 sessions a trusted key asks for |
+| place area 0000000000000033 as class 5 (not read by the card) | 0.67 | a read-watch on this key (no fault or sample names it); seen in 1 of the 4 sessions a trusted key asks for |
+| place area 0000000000000044 as class 4 (shader writes or card reads, CPU reads at few sites) | 0.05 | seen in 1 of the 4 sessions a trusted key asks for |
+| drop our redundant waits and transitions in pass 000000000000b2b2 | 0.00 | the replay proof (--prune-check) on a captured frame |
+| drop the clamps for producer program 0000000000000d15 | 0.00 | that the producer's values are bounded in every scene |
+
+## The memory ledger
+
+Taken at frame 5 of re-memory.vre: the frame at whose end the session with the highest peak holds the most bytes (title chunks that lie in no other chunk, plus host copies). On the console one budget holds what the PC splits into PC memory and card memory: the larger console's profile, about 13.5 GB for a title (13.50 GiB).
+
+Stored-once target, by the area's class: classes 1 to 3 once, on the card; class 5 once, in PC memory; class 4 on the card with a read-back window in PC memory (the most bytes that landed in it in one frame); mixed and unknown areas, the key 0 and host-only objects as today. An area that lies inside another chunk keeps its title bytes in that chunk's row.
+
+**Copies of each byte, by area**
+
+*Built from: Chunk, ChunkEnd, HostCopy; the class from the classifier (Access, View, Map, ReadFault, AccessSample); 2 sessions.*
+
+| Area | Entry | Kind | Size class | Class (d) | Title bytes (m) | CPU side (m) | Staging (m) | Snapshots (m) | Read-back buffers (m) | Card copy (m) | BAR window (m) | Host texture (m) | Pool piece (m) | Expanded formats (d) | Targets, own memory (m) | Targets, shared pages (m) | Twins (m) | Upload and scratch (m) | Copies (d) | Stored-once target (d) | Saving, PC memory (d) | Saving, card (d) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0000000000000011 (streamed textures) | committed | 3 | 33 | 1 (card-only) | 8.00 GiB | 8.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 10.00 GiB | 0 B | 2.00 GiB | 0 B | 0 B | 0 B | 0 B | 3.25 | card | 16.00 GiB | 2.00 GiB |
+| 0000000000000033 | virtual alloc | 3 | 32 | 5 (not read by the card) | 4.00 GiB | 0 B | 0 B | 0 B | 0 B | 4.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 2.00 | PC memory | 0 B | 4.00 GiB |
+| 0000000000000022 | heap | 3 | 31 | 2 (CPU writes, card reads) | 2.00 GiB | 0 B | 1.00 GiB | 2.00 GiB | 0 B | 2.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 3.50 | card | 5.00 GiB | 0 B |
+| 0000000000000044 | committed | 3 | 30 | 4 (shader writes or card reads, CPU reads at few sites) | 1.00 GiB | 0 B | 0 B | 0 B | 1.00 MiB | 1.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 2.00 | card, and a read-back window in PC memory | 1.00 GiB | 0 B |
+| 0000000000000055 | committed | 3 | 30 | 6 (mixed) | 1.00 GiB | 0 B | 0 B | 0 B | 0 B | 1.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 2.00 | as today (no class) | 0 B | 0 B |
+| host-only objects | - | - | - | 0 (unknown) | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 1.00 GiB | 0 B | 512.00 MiB | 0 B | n/a | as today (no class) | 0 B | 0 B |
+| 0000000000000066 | placed | 3 | 30 | 1 (card-only) | 1.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 1.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 2.00 | card | 0 B | 0 B |
+
+**Totals, against the console's budget line**
+
+*Built from: the table above; the budget line is a public figure (a constant in victory-re, with its sources).*
+
+| Memory | Today (m) | Stored-once target (d) | Saving (d) | Budget line | Today against it (d) | Target against it (d) |
+|---|---|---|---|---|---|---|
+| PC memory | 27.00 GiB | 5.00 GiB | 22.00 GiB | 13.50 GiB | 13.50 GiB over | 8.50 GiB under |
+| Card memory | 20.50 GiB | 14.50 GiB | 6.00 GiB | 13.50 GiB | 7.00 GiB over | 1.00 GiB over |
+| Both (the console's one budget) | 47.50 GiB | 19.50 GiB | 28.00 GiB | 13.50 GiB | 34.00 GiB over | 6.00 GiB over |
+
+**Two cards**
+
+*Built from: HostCopy (card places); budgets: the framelog's vram_budget_mb where a framelog was given, else the card's nominal size.*
+
+| View | Budget | Card memory today (m) | Fits today (d) | Stored-once target (d) | Fits at the target (d) | Held without the card using it (m) |
+|---|---|---|---|---|---|---|
+| 32 GB card | 30.00 GiB (m) | 20.50 GiB | yes: 9.50 GiB to spare | 14.50 GiB | yes: 15.50 GiB to spare | 4.00 GiB |
+| 16 GB card | 16.00 GiB (d) | 20.50 GiB | no: 4.50 GiB over | 14.50 GiB | yes: 1.50 GiB to spare | 4.00 GiB |
+
+**What holds card memory today, 32 GB card: largest first**
+
+*Built from: HostCopy (card places), Access and View (whether the card uses the area).*
+
+| Area | Class (d) | Card memory (m) | The card uses it (m) | Fits (d) |
+|---|---|---|---|---|
+| 0000000000000011 (streamed textures) | 1 (card-only) | 10.00 GiB | yes | yes |
+| 0000000000000033 | 5 (not read by the card) | 4.00 GiB | no | yes |
+| 0000000000000022 | 2 (CPU writes, card reads) | 2.00 GiB | yes | yes |
+| host-only objects | 0 (unknown) | 1.50 GiB | yes | yes |
+| 0000000000000044 | 4 (shader writes or card reads, CPU reads at few sites) | 1.00 GiB | yes | yes |
+| 0000000000000055 | 6 (mixed) | 1.00 GiB | yes | yes |
+| 0000000000000066 | 1 (card-only) | 1.00 GiB | yes | yes |
+
+**What holds card memory today, 16 GB card: what holds card memory without the card using it first (class 5, and card copies with no card read)**
+
+*Built from: HostCopy (card places), Access and View (whether the card uses the area).*
+
+| Area | Class (d) | Card memory (m) | The card uses it (m) | Fits (d) |
+|---|---|---|---|---|
+| 0000000000000033 | 5 (not read by the card) | 4.00 GiB | no | no |
+| 0000000000000011 (streamed textures) | 1 (card-only) | 10.00 GiB | yes | yes |
+| 0000000000000022 | 2 (CPU writes, card reads) | 2.00 GiB | yes | yes |
+| host-only objects | 0 (unknown) | 1.50 GiB | yes | yes |
+| 0000000000000044 | 4 (shader writes or card reads, CPU reads at few sites) | 1.00 GiB | yes | yes |
+| 0000000000000055 | 6 (mixed) | 1.00 GiB | yes | yes |
+| 0000000000000066 | 1 (card-only) | 1.00 GiB | yes | no |
+
+Fits: room is given first to what the card uses, largest first, then to the rest; an area that does not fit is what would have to leave the card, or shrink, on that card.
+
+## The processor ledger
+
+**Title against layer, by thread group**
+
+*Built from: Thread records (the sampler's side file, from /proc/<pid>/task/*/stat and schedstat).*
+
+| Thread group | Processor time a frame (m) | Run-queue wait a frame (m) | Frames spanned (m) |
+|---|---|---|---|
+| title: main and workers | 8.000 ms | 0.500 ms | 10 |
+| ours: submit | 3.000 ms | 0.100 ms | 10 |
+
+**Where the sampled threads' time is**
+
+*Built from: the sampling profiler's stacks (VICTORY_PROFILE), counted by the module of the innermost frame.*
+
+| Innermost frame in | Samples (m) | Share (d) |
+|---|---|---|
+| the title's code (and modules that are neither ours nor the system's) | 600 | 0.50 |
+| our code | 300 | 0.25 |
+| the kernel, Wine and system libraries | 300 | 0.25 |
+
+**Our layer by mechanism**
+
+*Built from: Access time fields over 14 frames; the framelog's split where a framelog was given.*
+
+| Mechanism | Time a frame | Share of the recorded mechanisms (d) | Removed by the recommended placements, a frame (d) | From |
+|---|---|---|---|---|
+| asking (discovery) | 0.429 ms (m) | 0.57 | 0.429 ms | Access |
+| guarding (discovery) | 0.071 ms (m) | 0.09 | 0.071 ms | Access |
+| refresh copies | 0.036 ms (m) | 0.05 | 0.036 ms | Access |
+| sends | 0.168 ms (m) | 0.22 | 0.161 ms | Access |
+| snapshots and compares | 0.009 ms (m) | 0.01 | 0.009 ms | Access |
+| fetches and landing | 0.043 ms (m) | 0.06 | 0.000 ms | Access |
+| asking, as the framelog splits it | 3.000 ms a framelog row (m) | - | - | framelog column ask_ms, mean of 2 rows |
+| refresh copies, as the framelog splits it | 2.000 ms a framelog row (m) | - | - | framelog column refresh_ms, mean of 2 rows |
+| texture detile and hashing | 5.000 ms a framelog row (m) | - | - | framelog column texture_ms, mean of 2 rows |
+
+Not recorded by any record or framelog column: storage decompression. Descriptor mirroring, list translation and texture work appear only with a framelog.
+
+**Our layer by memory area**
+
+*Built from: Access, summed by the chunk's key over 14 frames.*
+
+| Area | Class (d) | Asking a frame (m) | Guarding a frame (m) | Refresh copies a frame (m) | Sends a frame (m) | Snapshots and compares a frame (m) | Fetches and landing a frame (m) | All a frame (d) | Bytes asked a frame (m) | Bytes moved a frame (m) | Asked over moved (d) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0000000000000022 | 2 (CPU writes, card reads) | 0.286 ms | 0.000 ms | 0.000 ms | 0.143 ms | 0.000 ms | 0.000 ms | 0.429 ms | 111.61 KiB | 55.80 KiB | 2.00 |
+| 0000000000000011 (streamed textures) | 1 (card-only) | 0.143 ms | 0.071 ms | 0.036 ms | 0.018 ms | 0.009 ms | 0.000 ms | 0.277 ms | 69.75 KiB | 69.75 KiB | 1.00 |
+| 0000000000000044 | 4 (shader writes or card reads, CPU reads at few sites) | 0.000 ms | 0.000 ms | 0.000 ms | 0.000 ms | 0.000 ms | 0.043 ms | 0.043 ms | 0 B | 0 B | n/a |
+| 0000000000000055 | 6 (mixed) | 0.000 ms | 0.000 ms | 0.000 ms | 0.007 ms | 0.000 ms | 0.000 ms | 0.007 ms | 0 B | 714 B | 0.00 |
+
+**What each recommendation removes**
+
+*Built from: the two tables above and the classifier: the mechanism time, per area, that stops existing under that placement.*
+
+| Step | Asking a frame (d) | Guarding a frame (d) | Refresh copies a frame (d) | Sends a frame (d) | Snapshots and compares a frame (d) | Fetches and landing a frame (d) | All a frame (d) |
+|---|---|---|---|---|---|---|---|
+| place area 0000000000000011 (streamed textures) as class 1 (card-only) | 0.143 ms | 0.071 ms | 0.036 ms | 0.018 ms | 0.009 ms | 0.000 ms | 0.277 ms |
+| place area 0000000000000022 as class 2 (CPU writes, card reads) | 0.286 ms | 0.000 ms | 0.000 ms | 0.143 ms | 0.000 ms | 0.000 ms | 0.429 ms |
+
+The floor: the title's own work, the translation of its list calls, and the writes it really makes. Of the 0.755 ms a frame the recorded mechanisms take, the recommended placements remove 0.705 ms; 0.050 ms stays.
+
+## The GPU ledger
+
+**What the title asked for, by pass**
+
+*Built from: Command and Barrier (origin title), Pass, CommandTime; 2 recorded frames.*
+
+| Pass | Recorded frames it is in (m) | Draws a frame (m) | Dispatches a frame (m) | Copies a frame (m) | Clears and resolves a frame (m) | Its own barriers a frame (m) | Card time a frame |
+|---|---|---|---|---|---|---|---|
+| 000000000000a1a1 | 2 | 1.0 | 1.0 | 0.0 | 0.0 | 1.0 | 0.400 ms (m) |
+| 000000000000b2b2 | 2 | 1.0 | 0.0 | 0.0 | 1.0 | 0.0 | 1.600 ms (m) |
+
+**What we added**
+
+*Built from: OwnWork (2 frames with any), Barrier and Command (origin ours; 2 recorded frames).*
+
+| Our work | Records (m) | Pieces (m) | Pieces a frame (d) | Bytes (m) | Card time | How it can go |
+|---|---|---|---|---|---|---|
+| clamp passes | 2 | 2 | 1.0 | 40 B | 0.100 ms (m) | by producer evidence: producers whose values the clamp never changed: 1 of 1 producer programs (section 12) |
+| send lists | 2 | 4 | 2.0 | 390.62 KiB | not timed | by a placement: areas of classes 1 to 3 are not sent: 99% of sent bytes belong to such areas |
+| full waits added | 2 | 2 | 1.0 | 0 B | not timed | by the hazard verdicts: the redundant ones (section 11): 2 of ours judged redundant |
+| full waits of ours (Barrier records) | 2 | 2 | 1.0 | - | not timed | by the hazard verdicts (section 11) |
+| commands of ours (Command records) | 2 | 2 | 1.0 | - | see the kinds above | with the work they belong to |
+
+Which of ours can go is the last column: by a placement (sends, compares and alias copies for areas of classes 1 to 3), by the hazard verdicts (redundant waits and transitions), by producer evidence (clamps), by assets arriving on time (stand-ins). Prelude uploads are the floor.
+
+## 1. Sessions and coverage
+
+**The sessions this report rests on**
+
+*Built from: each file's header and Frame records; session.toml beside it for the spot and scene.*
+
+| Session | Build | Console profile | Build kind | Spot | Scene | Frames (m) | Load / play / cutscene (m) | Records (m) | Dropped by a full queue (m) | Skipped (unknown to this reader) (m) | Cut-short tail (m) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| re-memory.vre | abababababababababababababababab | larger console | diagnostics | spot one | day | 10 | 2 / 8 / 0 | 50 | 0 | 0 | none |
+| re-frames.vre | abababababababababababababababab | larger console | diagnostics | spot two | - | 4 | 0 / 4 / 0 | 48 | 5 | 0 | none |
+
+7 keys were seen; 1 of them in every session. A key is trusted by default when it is seen in each of at least four sessions covering two world spots, one interior, one cutscene and one loading transition.
+
+## 2. The memory map
+
+**Every area**
+
+*Built from: Chunk, ChunkEnd, Map, ResourceDesc; 2 sessions.*
+
+| Area | Who allocates it (entry) | Kind | Size class | Instances (m) | Bytes, all instances (m) | Largest instance (m) | Median lifetime, frames (m) | Never ended (m) | Inside another chunk (m) | Asked write-combined (m) | Remaps after creation (m) | Most common resource (dimension, format) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0000000000000011 (streamed textures) | committed | 3 | 33 | 2 | 8.06 GiB | 8.00 GiB | - | 2 | 0 | 0 | 0 | 3, 67 |
+| 0000000000000033 | virtual alloc | 3 | 32 | 1 | 4.00 GiB | 4.00 GiB | - | 1 | 0 | 1 | 3 | - |
+| 0000000000000022 | heap | 3 | 31 | 1 | 2.00 GiB | 2.00 GiB | - | 1 | 0 | 0 | 0 | - |
+| 0000000000000077 | virtual alloc | 3 | 31 | 1 | 2.00 GiB | 2.00 GiB | 4 | 0 | 0 | 0 | 0 | - |
+| 0000000000000044 | committed | 3 | 30 | 1 | 1.00 GiB | 1.00 GiB | - | 1 | 0 | 0 | 0 | - |
+| 0000000000000055 | committed | 3 | 30 | 1 | 1.00 GiB | 1.00 GiB | - | 1 | 0 | 0 | 0 | - |
+| 0000000000000066 | placed | 3 | 30 | 1 | 1.00 GiB | 1.00 GiB | - | 1 | 1 | 0 | 0 | - |
+
+**How deep a chain a key needs**
+
+*Built from: Chunk (the chain of title offsets behind each key, at the run's VICTORY_RE_CHAIN_DEPTH).*
+
+| Area | Chain length (m) | Keys sharing its chain cut to depth 1 (d) | Depth 2 (d) | Depth 3 (d) | Depth 4 (d) | Depth 5 (d) | Shallowest depth that still separates it (d) |
+|---|---|---|---|---|---|---|---|
+| 0000000000000033 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| 0000000000000077 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| 0000000000000022 | 2 | 1 | 1 | 1 | 1 | 1 | 1 |
+| 0000000000000011 (streamed textures) | 2 | 1 | 1 | 1 | 1 | 1 | 1 |
+| 0000000000000044 | 3 | 2 | 2 | 1 | 1 | 1 | 3 |
+| 0000000000000055 | 3 | 2 | 2 | 1 | 1 | 1 | 3 |
+| 0000000000000066 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+
+## 3. What should live on the card
+
+**Each area's class**
+
+*Built from: the classifier over Chunk, View, Access, Map, ReadFault, AccessSample; 2 sessions.*
+
+| Area | Class (d) | What decided it (m) | What would have to be true for a stronger class | Sessions that hold it (m) | Sessions agree alone (d) |
+|---|---|---|---|---|---|
+| 0000000000000011 (streamed textures) | 1 (card-only) | the card reads it (1000000 bytes asked, 400000 sent, 2 views) | no card read and no view of it (then: not read by the card) | 2 | yes |
+| 0000000000000066 | 1 (card-only) | the card reads it (0 bytes asked, 0 sent, 1 views) | no card read and no view of it (then: not read by the card) | 1 | yes |
+| 0000000000000022 | 2 (CPU writes, card reads) | the card reads it (1600000 bytes asked, 400000 sent, 0 views); the processor wrote it after creation (400000 bytes, 0 write faults, 40 store samples) | no processor write after the frame of creation (then: card-only) | 1 | yes |
+| 0000000000000044 | 4 (shader writes or card reads, CPU reads at few sites) | the card reads it (0 bytes asked, 0 sent, 1 views); shaders declared 8192 bytes of writes; the processor read it (1 read faults, 0 load samples, 1 sites) | no shader write and no processor read (then: card-only) | 1 | yes |
+| 0000000000000033 | 5 (not read by the card) | pages were mapped into it after creation (3 calls) | nothing stronger: it need not be on the card | 1 | yes |
+| 0000000000000077 | 5 (not read by the card) | nothing rules it out: the card was not seen to read it | nothing stronger: it need not be on the card | 1 | yes |
+| 0000000000000055 | 6 (mixed) | the card reads it (0 bytes asked, 10000 sent, 0 views); the processor wrote it after creation (10000 bytes, 0 write faults, 0 store samples); the processor read it (1 read faults, 0 load samples, 1 sites) | no processor read (then: CPU writes, card reads), or no processor write (then: class 4) | 1 | yes |
+
+**Keys the read watch could not confirm**
+
+*Built from: ReadUnconfirmed (a read-watch session, VICTORY_RE_READ): code outside the title's image touched the key's memory, so its chunk was given back unwatched.*
+
+| Area | Class (d) | Chunks given back (m) | Sessions (m) | First frame (m) | What that leaves open |
+|---|---|---|---|---|---|
+| 0000000000000011 (streamed textures) | 1 (card-only) | 1 | 1 | 3 | its class rests on no processor read being seen, and the watch did not look: a session with VICTORY_RE_READ_FORCE=1 on this key, or a perf mem join, confirms it |
+
+## 4. What the card could do that the processor does now
+
+**Bytes the processor handles a frame, by mechanism**
+
+*Built from: Access, Texture (detiled), OwnWork (compares, clamps) over 14 frames.*
+
+| Mechanism | Bytes a frame (m) | The card-side alternative in the tree |
+|---|---|---|
+| copied from title memory into our CPU-side copies (refresh) | 69.75 KiB | none yet: a placement (classes 1 to 3) removes the copy |
+| sent to card copies | 56.50 KiB | none yet: a placement writes them into card memory once |
+| fetched from the card and landed in title memory | 877 B | a deferred read-back (class 4): only when the title reads |
+| detiled on the processor | 4.57 KiB | VICTORY_GPU_DETILE: the detile runs as dispatches on the card |
+| indirect arguments clamped (passes, not bytes) | 0.1 passes | the clamp is already a card pass; producer evidence removes it (section 12) |
+
+The framelog's texture_ms (detile and hashing) is 5.000 ms a row, the mean of 2 rows.
+
+## 5. Processor load by area
+
+**Discovery against bytes moved, by area**
+
+*Built from: Access over 14 frames; ranked by discovery time per byte actually moved.*
+
+| Area | Class (d) | Askings a frame (m) | Bytes asked a frame (m) | Bytes copied a frame (m) | Copied over asked (the filter's ratio) (d) | Guard blocks a frame (m) | Bytes sent a frame (m) | Bytes fetched a frame (m) | Discovery time a frame (m) | All mechanisms a frame (d) | Discovery nanoseconds per byte moved (d) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0000000000000022 | 2 (CPU writes, card reads) | 0.29 | 111.61 KiB | 27.90 KiB | 0.25 | 0.00 | 27.90 KiB | 0 B | 0.286 ms | 0.429 ms | 5.00 |
+| 0000000000000011 (streamed textures) | 1 (card-only) | 0.14 | 69.75 KiB | 41.85 KiB | 0.60 | 0.07 | 27.90 KiB | 0 B | 0.214 ms | 0.277 ms | 3.00 |
+| 0000000000000044 | 4 (shader writes or card reads, CPU reads at few sites) | 0.00 | 0 B | 0 B | n/a | 0.00 | 0 B | 438 B | 0.000 ms | 0.043 ms | 0.00 |
+| 0000000000000055 | 6 (mixed) | 0.00 | 0 B | 0 B | n/a | 0.00 | 714 B | 0 B | 0.000 ms | 0.007 ms | 0.00 |
+
+## 6. The title's own frame thread
+
+Thread 7: the sampled thread with the most samples whose innermost frame is in the title's code. Processor time in the profile's window: 900 ms (m). Samples: 1000 (m). In a system call under our code (a fence wait, a fault of ours): 300 samples, 30.0% (d). Read-watch faults recorded in these sessions: 2 (m).
+
+**Its top frames**
+
+*Built from: the sampling profiler's stacks (VICTORY_PROFILE), innermost frame, as module+offset.*
+
+| Frame | Samples (m) | Share of the thread (d) |
+|---|---|---|
+| title+0x1234 | 600 | 0.60 |
+| ntdll+0x50 | 300 | 0.30 |
+| victory+0x3000 | 100 | 0.10 |
+
+## 7. Card memory: the bill for each placement
+
+**Bytes on the card by class: today's placement and the recommended one**
+
+*Built from: the memory ledger (HostCopy, Chunk) and the classifier.*
+
+| Class (d) | Areas (m) | On the card today (m) | On the card as recommended (d) | Difference (d) |
+|---|---|---|---|---|
+| 0 (unknown) | 1 | 1.50 GiB | 1.50 GiB | 0 B |
+| 1 (card-only) | 2 | 11.00 GiB | 9.00 GiB | -2.00 GiB |
+| 2 (CPU writes, card reads) | 1 | 2.00 GiB | 2.00 GiB | 0 B |
+| 4 (shader writes or card reads, CPU reads at few sites) | 1 | 1.00 GiB | 1.00 GiB | 0 B |
+| 5 (not read by the card) | 1 | 4.00 GiB | 0 B | -4.00 GiB |
+| 6 (mixed) | 1 | 1.00 GiB | 1.00 GiB | 0 B |
+
+**Against each card**
+
+*Built from: the memory ledger; budgets as section "The memory ledger" states them (the framelog's VRAM columns where given).*
+
+| View | Budget | Today (m) | Over or under today (d) | As recommended (d) | Over or under as recommended (d) | Areas that do not fit today (d) |
+|---|---|---|---|---|---|---|
+| 32 GB card | 30.00 GiB (m) | 20.50 GiB | 9.50 GiB under | 14.50 GiB | 15.50 GiB under | 0 |
+| 16 GB card | 16.00 GiB (d) | 20.50 GiB | 4.50 GiB over | 14.50 GiB | 1.50 GiB under | 2 |
+
+The framelog's own columns: vram_used_mb at most 20992, vram_budget_mb 30720 (the driver's figures, 2 rows).
+
+**Areas that hold card memory but were never read by the card**
+
+*Built from: HostCopy (card places), and the absence of any Access card read or View for the key.*
+
+| Area | Class (d) | Card memory (m) |
+|---|---|---|
+| 0000000000000033 | 5 (not read by the card) | 4.00 GiB |
+
+## 8. Assets: storage to screen
+
+**Delays from storage to screen**
+
+*Built from: Storage (per request) and Texture (per chunk, the first of each event); 1 textures.*
+
+| Hop | Seen (m) | Median (m) | 95th percentile (m) | Longest (m) |
+|---|---|---|---|---|
+| storage request submitted to finished | 1 | 8.000 ms | 8.000 ms | 8.000 ms |
+| storage finished to slot due | 1 | 1.000 ms | 1.000 ms | 1.000 ms |
+| slot due to detiled | 1 | 12.000 ms | 12.000 ms | 12.000 ms |
+| detiled to uploaded | 1 | 3.000 ms | 3.000 ms | 3.000 ms |
+| uploaded to shown | 1 | 15.000 ms | 15.000 ms | 15.000 ms |
+| slot due to shown (the whole way on our side) | 1 | 30.000 ms | 30.000 ms | 30.000 ms |
+
+The worst hop by its 95th percentile: uploaded to shown (15.000 ms).
+
+## 9. Read-backs
+
+**Areas shaders write and the processor reads**
+
+*Built from: ReadBack, Access (shader writes, fetched bytes), ReadFault and AccessSample (who reads); 14 frames.*
+
+| Area | Class (d) | Read-backs (m) | Bytes a frame (m) | Pieces (m) | Relay / texture back / sync (m) | Shader writes declared a frame (m) | Reading sites (m) | Median time from landing to the first read (m) | Seen consumed (m) |
+|---|---|---|---|---|---|---|---|---|---|
+| 0000000000000044 | 4 (shader writes or card reads, CPU reads at few sites) | 2 | 438 B | 3 | 2 / 0 / 0 | 585 B | 1 | 2.000 ms | yes |
+
+## 10. The frame's structure
+
+2 recorded frames in 1 sessions. 2 of them have the first recorded frame's passes in the same order (d): the structure is stable across what was recorded.
+
+**Passes of the first recorded frame, in order**
+
+*Built from: Pass, Command.*
+
+| Order | Pass name | Queue | Commands (m) | Programs it runs, all frames (m) | Recorded frames it is in (m) |
+|---|---|---|---|---|---|
+| 0 | 000000000000a1a1 | 0 | 3 | 2 | 2 |
+| 1 | 000000000000b2b2 | 0 | 2 | 1 | 2 |
+
+## 11. Barriers and waits
+
+**Barriers by pass**
+
+*Built from: Barrier (2 recorded frames); needed and redundant from the hazard interpreter where it ran.*
+
+| Pass | Title barriers (m) | Ours (m) | Title: needed / redundant (d) | Ours: needed / redundant (d) | A hazard that makes one needed |
+|---|---|---|---|---|---|
+| 000000000000a1a1 | 2 | 0 | not judged | not judged | - |
+| 000000000000b2b2 | 0 | 2 | 0 / 0 | 0 / 2 | none: nothing before it writes what the draw reads |
+
+## 12. Indirect arguments
+
+**Per producer program**
+
+*Built from: IndirectArgs.*
+
+| Producer program | Executions (m) | Ran with a host pipeline (m) | Always ran so (d) | Producer not found (m) | Clamp result known (m) | Clamp changed a value (m) | The clamp can go (d) |
+|---|---|---|---|---|---|---|---|
+| 0000000000000d15 | 2 | 2 | yes | 0 | 2 | 0 | yes on this evidence: never changed |
+
+## 13. Overlap and dead work
+
+**Dispatch runs that could run beside the draws around them**
+
+*Built from: the hazard interpreter over Command and Touch (2 recorded frames).*
+
+**Absent.** the interpreter found no run of dispatches that shares no resource with the draws around it
+
+**Work nothing reads**
+
+*Built from: the hazard interpreter over Command and Touch.*
+
+**Absent.** the interpreter found no command whose every written range is never read
+
+## 14. Contradictions
+
+**Accesses the table did not predict**
+
+*Built from: Contradiction (check mode, VICTORY_RE_TABLE); the table lists 7 keys of build abababababababababababababababab.*
+
+| Area | The table's class | Rule broken | Times (m) | First frame (m) | Detail of the first |
+|---|---|---|---|---|---|
+| 0000000000000011 (streamed textures) | 1 (card-only) | 2: the processor read it | 1 | 2 | 4096 |
+
+## 15. Totals and ranked recommendations
+
+**Each candidate change and what it moves**
+
+*Built from: the memory ledger, the processor ledger, the GPU ledger, Access sums (14 frames), the classifier; ordered by the share of the end-state gap closed.*
+
+| Rank | Change | Card memory freed (d) | PC memory freed (d) | Processor time removed a frame (d) | Card work of ours removed | Link bytes a frame, to the card (d) | Link bytes a frame, back (d) | Evidence (m) | Still unproved | Gap closed: the four resources' shares, summed (d) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | place area 0000000000000011 (streamed textures) as class 1 (card-only) | 2.00 GiB | 16.00 GiB | 0.277 ms | its sends, compares and alias copies | 27.62 KiB | 0 B | 2 instances, 2 chunk-frames, 2 of 2 sessions | a read-watch on this key (no fault or sample names it); seen in 2 of the 4 sessions a trusted key asks for | 2.45 |
+| 2 | place area 0000000000000022 as class 2 (CPU writes, card reads) | 0 B | 5.00 GiB | 0.429 ms | its sends, compares and alias copies | 0 B | 0 B | 1 instances, 4 chunk-frames, 1 of 2 sessions | seen in 1 of the 4 sessions a trusted key asks for | 0.83 |
+| 3 | place area 0000000000000033 as class 5 (not read by the card) | 4.00 GiB | 0 B | 0.000 ms | its card copy and the sends that fill it | 0 B | 0 B | 1 instances, 0 chunk-frames, 1 of 2 sessions | a read-watch on this key (no fault or sample names it); seen in 1 of the 4 sessions a trusted key asks for | 0.67 |
+| 4 | place area 0000000000000044 as class 4 (shader writes or card reads, CPU reads at few sites) | 0 B | 1.00 GiB | 0.000 ms | its sends and compares | 0 B | 0 B | 1 instances, 2 chunk-frames, 1 of 2 sessions | seen in 1 of the 4 sessions a trusted key asks for | 0.05 |
+| 5 | drop our redundant waits and transitions in pass 000000000000b2b2 | 0 B | 0 B | 0.000 ms | 2 waits and transitions of ours | 0 B | 0 B | the hazard interpreter over 2 recorded frames | the replay proof (--prune-check) on a captured frame | 0.00 |
+| 6 | drop the clamps for producer program 0000000000000d15 | 0 B | 0 B | 0.000 ms | 2 clamp passes | 0 B | 0 B | 2 executions, the clamp changed no value in 2 | that the producer's values are bounded in every scene | 0.00 |
+
+Totals over every step: card memory 6.00 GiB, PC memory 22.00 GiB, processor time 0.705 ms a frame, link bytes 27.62 KiB to the card and 0 B back a frame (of 56.50 KiB and 438 B today). These are quantities the records support: bytes, counts, card memory. Nothing here predicts a frame rate.
+
+## 16. Open questions for the static pass
+
+**Offsets to look at next**
+
+*Built from: ReadFault and AccessSample (sites), Chunk (chains), the classifier's reasons.*
+
+| Image offset | About area | Seen (m) | The question the trace could not answer |
+|---|---|---|---|
+| +0x5200 | 0000000000000022 | 40 | does this write go through a pointer that could be card memory (write-only, no read-modify-write)? |
+| +0x5000 | 0000000000000044 | 1 | does this read need the bytes this frame, or can it wait for a deferred read-back? |
+| +0x5100 | 0000000000000055 | 1 | is this read on a path the title really takes each frame, and does it need the bytes the card also reads? |
+| +0x4000 | 0000000000000055 | 1 | the allocation's caller: the area is mixed (the card reads it (0 bytes asked, 10000 sent, 0 views); the processor wrote it after creation (10000 bytes, 0 write faults, 0 store samples); the processor read it (1 read faults, 0 load samples, 1 sites)); is it one structure, or several that could be split? |
