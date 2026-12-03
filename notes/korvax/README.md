@@ -6,6 +6,6 @@ https://github.com/korvaxblack/victory-linux-nvidia (not to BoyfriendOfMandy's r
 **Every agent: read `Contributors/CRITICAL-INFORMATION-CONTRIBUTORS.md` first, and push a note there when you finish.**
 Read `AGENT-ROADMAP.md` first (measurement contract, §0a), then the newest `AGENT-HANDOFF-*.md`.
 
-- `../../Contributors/` (read `CRITICAL-INFORMATION-CONTRIBUTORS.md` first): per-contributor session notes, named `<username>-YYYY-MM-DD-HHMM.md`. Agents push theirs there. Newest: `korvaxblack-2026-12-03-0025.md` (scan-owned pages and scan_split: fifth run, no fps gain; the guard path, not the alias churn, is the wall; the per-block scan hook is the next step).
+- `../../Contributors/` (read `CRITICAL-INFORMATION-CONTRIBUTORS.md` first): per-contributor session notes, named `<username>-YYYY-MM-DD-HHMM.md`. Agents push theirs there. Newest: `korvaxblack-2026-12-03-0115.md` (scan answers the soft ranges at their other views: runs six and seven, no gain; the guard path is not the wall — stop tuning the memory watch on this basis).
 - `AGENT-HANDOFF-2026-12-02-masks.md`: thread-mask A/B, rejected (+0.29 fps, 3+3).
 - `ab-run.sh`: the stand-still A/B runner (arms none|wide|thin3); `ab-masks-summary.txt`: its rows.
