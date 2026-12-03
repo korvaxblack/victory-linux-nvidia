@@ -100,7 +100,8 @@ mod re_check;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod re_frame;
 #[cfg(all(windows, feature = "diagnostics"))]
-mod re_mem;
+#[doc(hidden)]
+pub mod re_mem;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod re_read;
 #[cfg(windows)]
