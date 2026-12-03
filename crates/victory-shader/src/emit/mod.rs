@@ -53,6 +53,10 @@
 //! * **Texture atomics** use a scalar integer UAV. The host binds R32_UINT
 //!   for 32-bit operations and R32G32_UINT for 64-bit operations. The latter
 //!   require SM 6.6 atomic support on typed and descriptor-heap resources.
+//! * **Cube arrays** (fork review 2026-12-02): a cube read whose face
+//!   operand or face count shows a cube array, or that shares its view with
+//!   one, declares a `TextureCubeArray` (`VICTORY_CUBE_ARRAYS`, on); the host's
+//!   view at that index is one, as the title's view description says.
 //!
 //! Entry points: [`translate`] (container bytes as the title passes them
 //! at pipeline creation → [`HostShader`]), [`emit`] (the same with the
@@ -84,6 +88,8 @@ mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
 mod crosslane_tests;
+#[cfg(all(test, windows))]
+mod cube_array_gpu_tests;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]

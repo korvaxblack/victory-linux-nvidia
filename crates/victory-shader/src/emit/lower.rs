@@ -48,8 +48,13 @@ use int_edges::{cvt_saturate, lshl_add_scc};
 mod float_rewrites;
 // Resource handles, raw twins and their bias (moved out whole for the per-file size limit).
 mod handles;
+/// Cube arrays told from cubes and decoded (`VICTORY_CUBE_ARRAYS`), a child module.
+mod cube_array;
 #[cfg(test)]
 pub(super) use float_rewrites::TEST_FLOAT_REWRITES;
+/// Loops whose trip count the program fixes run it past the stage's cap (`VICTORY_LOOP_TRIPS`),
+/// a child module so it shares the emitter's state.
+mod trips;
 
 type Why = &'static str;
 
@@ -596,6 +601,8 @@ struct Lower<'a> {
     def_block: HashMap<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
+    /// Cube sites lowered as `TextureCubeArray` ([`cube_array::cube_arrays`]).
+    cube_arrays: HashSet<Site>,
     /// Whole-wave sections by block and start index.
     sections: HashMap<usize, HashMap<usize, super::wave::Section>>,
     /// Values written in a section that code outside it reads.
@@ -607,6 +614,9 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Loop headers whose trip count the program fixes, with that count
+    /// ([`trips::constant_trip`]): above the stage's cap, it is theirs.
+    trips: HashMap<usize, u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// This shader meets the two halves of each console wave on their own.
@@ -2999,11 +3009,13 @@ impl<'a> Lower<'a> {
                 })
                 .collect(),
             cur_ir: 0,
+            cube_arrays: cube_array::cube_arrays_here(p, x.res),
             sections: HashMap::new(),
             section_out: HashSet::new(),
             mode16: round16::Mode::Default,
             code_table: None,
             counters: HashMap::new(),
+            trips: HashMap::new(),
             abort: None,
             half_meet,
             meet_base,
@@ -3739,6 +3751,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.find_trips();
         self.cur = self.s.entry;
         self.hoist_lds_inits();
         self.find_sections();
@@ -13885,12 +13898,12 @@ impl<'a> Lower<'a> {
             1 => (2, 2),
             2 => (4, 3),
             // Sampled (face coordinates and face, see `cube_direction`) or
-            // sized only.
+            // sized only; a cube array (kind 9) where `cube_array` finds one.
             3 if name.starts_with("image_sample")
                 || name.starts_with("image_gather")
                 || name == "image_get_resinfo" =>
             {
-                (5, 3)
+                (self.cube_kind(site), 3)
             }
             4 => (6, 2),
             5 => (7, 3),
@@ -14205,6 +14218,7 @@ impl<'a> Lower<'a> {
                 } else {
                     self.s.m.extract(c, d, ch)
                 };
+                let x = self.cube_size(kind, ch, c, x);
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -14259,7 +14273,7 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if matches!(kind, 5 | 9) { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -14280,7 +14294,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if matches!(kind, 5 | 9) && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // CalculateLOD takes spatial coordinates only. Array samples
@@ -14293,6 +14307,8 @@ impl<'a> Lower<'a> {
             if kind == 5 {
                 let dir = self.cube_direction(cs[0], cs[1], cs[2]);
                 cs[..3].copy_from_slice(&dir);
+            } else if kind == 9 {
+                self.cube_array_direction(&mut cs);
             }
             if *unorm {
                 // Texel coordinates: divided by the size of level 0.
@@ -14337,7 +14353,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if matches!(kind, 5 | 9) {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -14481,7 +14497,7 @@ impl<'a> Lower<'a> {
                         call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                     }
                 }
-                63 if kind == 5 => {
+                63 if matches!(kind, 5 | 9) => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -14788,9 +14804,8 @@ impl<'a> Lower<'a> {
     /// The direction a cube sample's face coordinates stand for: the
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
-    /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
+    /// host's cube sampling turns back into the same texel. (A cube array's
+    /// face operand adds 8 × the slice: `cube_array_direction`.)
     fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
@@ -15988,12 +16003,9 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
+        // A loop whose trip count the program fixes runs that count instead
+        // (`trips.rs`, `VICTORY_LOOP_TRIPS`).
+        let limit = self.loop_cap(to);
         let limit = self.s.m.i32(limit);
         self.counters
             .get_mut(&to)

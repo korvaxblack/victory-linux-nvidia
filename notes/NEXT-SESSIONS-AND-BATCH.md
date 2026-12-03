@@ -51,6 +51,34 @@ it changes one and a deliberately broken variant the model must catch. None chan
 
 ---
 
+# The translator batch, part 1 (built 2026-12-02; from `FORK-SWEEP-2026-12-02.md` items 10 and 11)
+
+Two fixes of wrong translations, ported from giangero1's VIctory-RTX3070-8GB (GPL-3.0). Each is on in the code with an
+`=0` that translates exactly as before, and each is in the shader key: **the session after this merges needs a
+preload** (it makes again only the pipelines whose programs these change, if the exe stays in its folder).
+
+| Switch | Default | What | Source | Undo run |
+|---|---|---|---|---|
+| `VICTORY_LOOP_TRIPS` | on | a loop whose trip count the program fixes (one back edge; an SGPR counter starting from a constant, stepping by constants, compared with a constant) runs that count, up to 65,536, where the stage cap was lower (pixel 128, vertex and mesh 256, compute 4,096). The environment lighting's 256 and 512 were cut at 128: wrong specular light and reflections, and a lead for the checkered windows | a0f6abf `lower/trips.rs` | `notrips` |
+| `VICTORY_CUBE_ARRAYS` | on | a cube site whose face operand is 8 × slice + face, or whose `resinfo` reads the face count, or that shares a view with such a site, is a `TextureCubeArray`: face = operand % 8 of slice = operand / 8; the face count is 6 × the host's cube count. Reflection probes and sky and light probes were read from the wrong face and slice | 39785ac `lower/cube_array.rs` | `cubearr0` |
+
+**Proof:**
+- **Undo is exact:**
+  - `trips`: the old cap kept as `old_loop_cap`; same DXIL and caps for hand-built and 300 seeded programs.
+  - `cube_array`: `Lower::image` is too large for an `old_` copy, so the DXIL digests of 16 hand-built and 300 seeded programs were recorded on main at `c01dd6df` (re-record them if another change alters these programs' lowering).
+- **The fixes change only what they claim:** a loop bounded by data keeps the cap, and a plain cube is byte-identical.
+- **Tests:** victory-shader 386 passed on the merged tree. The cube arrays' WARP test runs in Windows CI.
+
+**Not proven:** in the game. Loops tested at the top keep the cap. A cube array read only at slice 0 with a constant
+face looks like a cube and stays one.
+
+**Its session:**
+- The preload, then base, `notrips`, `cubearr0`, base2.
+- The picture: specular light, reflections, the checkered windows, the sky and light probes.
+- With session I part 2's `gputiming` ranking, the next translator work goes to the programs that take the card's time.
+
+---
+
 # Session I's batch (built 2026-12-02 while session H runs; from `FORK-SWEEP-2026-12-02.md`)
 
 Every item is tested against a copy of the code before it. The fixes are on, each with an `=0` that restores the old
