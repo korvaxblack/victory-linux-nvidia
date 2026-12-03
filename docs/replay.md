@@ -62,6 +62,7 @@ with the presented one.
 | `--skip-hash-passes` | no compare/rehash passes over card buffers |
 | `--no-barriers` | no unordered-access barriers |
 | `--merge-barriers` | joins barrier calls with no work between them |
+| `--prune-check` | the reverse-engineering harness's proof (`docs/reverse-engineering.md`): every barrier judged needed or redundant from what the commands touch, the frame played without the redundant ones, and everything it writes compared with two plain runs |
 | `--buffers vram` / `sysmem` | all buffers in the card's / the PC's memory |
 | `--only-buffers <what>` | with `--buffers`: only the buffers all of these match: `name=<text>`, `min=<bytes>`, `max=<bytes>`, `seen=No`, `Cached` or `Combined`, `id=<a>..<b>`, or `!` and one of them (repeatable) |
 | `--listing 3..7` | only writes the frame's buffers and those lists' commands |

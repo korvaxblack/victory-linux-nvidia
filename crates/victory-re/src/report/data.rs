@@ -1,0 +1,599 @@
+//! What a report is built from (sessions, side files, the optional table, framelog, profile and roles), and the
+//! per-area figures every section shares: the classifier's verdicts and the memory held at the reference frame.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::classify::{Class, Verdict, Verdicts, classify};
+use crate::format::File;
+use crate::table::Table;
+use crate::{ContextKey, CopyEvent, CopyPlace, Record};
+
+/// One recorded session.
+#[derive(Clone, Debug, Default)]
+pub struct Session {
+    /// The record file's name.
+    pub name: String,
+    pub file: File,
+    /// The spot and scene labels of the session's `session.toml`, where it has one.
+    pub spot: String,
+    pub scene: String,
+}
+
+/// A framelog (`play.sh`'s per-interval CSV): each column's mean and largest value over its rows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Framelog {
+    pub rows: usize,
+    pub columns: BTreeMap<String, (f64, f64)>,
+}
+
+impl Framelog {
+    /// Reads a framelog's text: a header line naming the columns, then rows of numbers. Fields that are not
+    /// numbers are passed over.
+    pub fn parse(text: &str) -> Framelog {
+        let mut lines = text
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'));
+        let names: Vec<&str> = lines
+            .next()
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .collect();
+        let mut sums: Vec<(f64, f64, usize)> = vec![(0.0, f64::MIN, 0); names.len()];
+        let mut rows = 0;
+        for line in lines {
+            rows += 1;
+            for (field, sum) in line.split(',').zip(&mut sums) {
+                if let Ok(v) = field.trim().parse::<f64>() {
+                    *sum = (sum.0 + v, sum.1.max(v), sum.2 + 1);
+                }
+            }
+        }
+        let columns = names
+            .iter()
+            .zip(sums)
+            .filter(|(_, s)| s.2 > 0)
+            .map(|(name, s)| ((*name).to_owned(), (s.0 / s.2 as f64, s.1)))
+            .collect();
+        Framelog { rows, columns }
+    }
+
+    /// A column's mean over the rows that hold a number in it.
+    pub fn mean(&self, column: &str) -> Option<f64> {
+        self.columns.get(column).map(|c| c.0)
+    }
+
+    /// A column's largest value.
+    pub fn max(&self, column: &str) -> Option<f64> {
+        self.columns.get(column).map(|c| c.1)
+    }
+}
+
+/// The sampling profiler's output (`VICTORY_PROFILE`): threads, and counted stacks of `module+offset` frames,
+/// innermost first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Profile {
+    /// Thread id, processor milliseconds, samples.
+    pub threads: Vec<(u64, u64, u64)>,
+    /// Thread id, count, frames.
+    pub stacks: Vec<(u64, u64, Vec<String>)>,
+}
+
+impl Profile {
+    /// Reads the profiler's text: `thread <id> <start> <cpu ms> <samples> <name>` and
+    /// `stack <thread> <phase> <count> <frame>;<frame>;...` lines; others are passed over.
+    pub fn parse(text: &str) -> Profile {
+        let mut profile = Profile::default();
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            match fields.as_slice() {
+                ["thread", id, _start, cpu, samples, ..] => {
+                    if let (Ok(id), Ok(cpu), Ok(samples)) =
+                        (id.parse(), cpu.parse(), samples.parse())
+                    {
+                        profile.threads.push((id, cpu, samples));
+                    }
+                }
+                ["stack", id, _phase, count, frames] => {
+                    if let (Ok(id), Ok(count)) = (id.parse(), count.parse()) {
+                        let frames = frames
+                            .split(';')
+                            .filter(|f| !f.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        profile.stacks.push((id, count, frames));
+                    }
+                }
+                _ => {}
+            }
+        }
+        profile
+    }
+}
+
+/// The hazard interpreter's verdicts (component D's `victory_re::hazard`), in the shape the reports show them.
+/// The command line fills it from the interpreter; without it the sections that need it say so.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hazards {
+    /// The recorded frames the interpreter judged.
+    pub frames: u32,
+    /// Recorded frames it could not judge: they hold commands but no Touch record (a run's own records do
+    /// not say what draws touch; a capture's do, `victory replay --prune-check`).
+    pub unjudged: u32,
+    pub passes: Vec<PassVerdicts>,
+    pub overlap: Vec<OverlapRun>,
+    pub dead: Vec<DeadWork>,
+}
+
+/// One pass's barriers and waits, judged.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PassVerdicts {
+    pub pass: u64,
+    pub title_needed: u32,
+    pub title_redundant: u32,
+    pub ours_needed: u32,
+    pub ours_redundant: u32,
+    /// The hazard that makes one of them needed (a pair of commands), in words.
+    pub example: String,
+}
+
+/// A run of dispatches that touches nothing the draws around it touch.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverlapRun {
+    pub pass: u64,
+    pub first_command: u32,
+    pub dispatches: u32,
+}
+
+/// A command whose every written range is never read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeadWork {
+    pub pass: u64,
+    pub command: u32,
+    pub program: u64,
+    pub why: String,
+}
+
+/// Everything `victory re report` is given.
+#[derive(Clone, Debug, Default)]
+pub struct Inputs {
+    pub sessions: Vec<Session>,
+    /// Records of side files (access samples, thread rows).
+    pub side: Vec<Record>,
+    /// The placement table a check-mode session ran with.
+    pub table: Option<Table>,
+    /// The console profile to budget against; `None`: the first session's header says.
+    pub console: Option<u8>,
+    pub framelog: Option<Framelog>,
+    pub profile: Option<Profile>,
+    /// Our own role words by key (a local `roles.tsv`).
+    pub roles: BTreeMap<u64, String>,
+    pub hazards: Option<Hazards>,
+}
+
+/// `roles.tsv`: a key (16 hex characters), a tab, our word for the area.
+pub fn parse_roles(text: &str) -> BTreeMap<u64, String> {
+    text.lines()
+        .filter_map(|line| {
+            let (key, role) = line.split_once('\t')?;
+            Some((
+                u64::from_str_radix(key.trim(), 16).ok()?,
+                role.trim().to_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// Whether a host copy of this kind is card memory (the others are PC memory).
+pub fn on_card(place: CopyPlace) -> bool {
+    match place {
+        CopyPlace::CpuSide
+        | CopyPlace::Staging
+        | CopyPlace::UploadScratch
+        | CopyPlace::ReadBackBuffer
+        | CopyPlace::Snapshot => false,
+        CopyPlace::CardCopy
+        | CopyPlace::BarWindow
+        | CopyPlace::HostTexture
+        | CopyPlace::PoolPiece
+        | CopyPlace::TargetOwnMemory
+        | CopyPlace::TargetSharedPages
+        | CopyPlace::Twin => true,
+    }
+}
+
+/// The places, in the order of their numbers.
+pub const PLACES: [CopyPlace; 12] = [
+    CopyPlace::CpuSide,
+    CopyPlace::CardCopy,
+    CopyPlace::BarWindow,
+    CopyPlace::Staging,
+    CopyPlace::HostTexture,
+    CopyPlace::PoolPiece,
+    CopyPlace::TargetOwnMemory,
+    CopyPlace::TargetSharedPages,
+    CopyPlace::Twin,
+    CopyPlace::UploadScratch,
+    CopyPlace::ReadBackBuffer,
+    CopyPlace::Snapshot,
+];
+
+/// One chunk of one session.
+#[derive(Clone, Copy, Debug)]
+pub struct ChunkInfo {
+    pub key: ContextKey,
+    pub frame: u32,
+    pub size: u64,
+    pub parent: u32,
+    /// The frame it ended in.
+    pub end: Option<u32>,
+    pub chain: [u32; 6],
+    pub chain_len: u8,
+    /// The page protection the title asked for (0: the entry point takes none).
+    pub protection: u32,
+}
+
+/// The write-combined bit of a page protection, as the title passes it.
+pub const WRITE_COMBINED: u32 = 0x400;
+
+/// A session's chunks by id.
+pub fn chunks_of(records: &[Record]) -> HashMap<u32, ChunkInfo> {
+    let mut chunks = HashMap::new();
+    for record in records {
+        match *record {
+            Record::Chunk {
+                id,
+                frame,
+                key,
+                size,
+                parent,
+                chain,
+                chain_len,
+                protection,
+                ..
+            } => {
+                chunks.entry(id.0).or_insert(ChunkInfo {
+                    key,
+                    frame,
+                    size,
+                    parent: parent.0,
+                    end: None,
+                    chain,
+                    chain_len,
+                    protection,
+                });
+            }
+            Record::ChunkEnd { id, frame, .. } => {
+                if let Some(chunk) = chunks.get_mut(&id.0) {
+                    chunk.end.get_or_insert(frame);
+                }
+            }
+            _ => {}
+        }
+    }
+    chunks
+}
+
+/// What one area holds at the reference frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    /// The area as the title allocated it: every live instance, and those that lie in no other chunk.
+    pub title: u64,
+    pub title_root: u64,
+    /// Host copies by place (index: the place's number).
+    pub place: [u64; 13],
+    /// Bytes by which host copies in a wider host format exceed the same content in the title's layout.
+    pub expanded: u64,
+}
+
+impl Held {
+    pub fn pc_copies(&self) -> u64 {
+        PLACES
+            .iter()
+            .filter(|p| !on_card(**p))
+            .map(|p| self.place[*p as usize])
+            .sum()
+    }
+    pub fn card(&self) -> u64 {
+        PLACES
+            .iter()
+            .filter(|p| on_card(**p))
+            .map(|p| self.place[*p as usize])
+            .sum()
+    }
+}
+
+/// An area: a context key (`None`: host objects that belong to no title chunk).
+pub type AreaKey = Option<ContextKey>;
+
+/// The memory held at the reference frame of the reference session.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    /// The index of the session it is taken from, and the frame.
+    pub session: usize,
+    pub frame: u32,
+    pub held: BTreeMap<AreaKey, Held>,
+}
+
+/// The frame at whose end a session holds the most bytes (title chunks that lie in no other, and host copies),
+/// and how many.
+fn peak(records: &[Record]) -> (u32, i128) {
+    let mut events: Vec<(u32, i128)> = Vec::new();
+    let chunks = chunks_of(records);
+    for chunk in chunks.values().filter(|c| c.parent == 0) {
+        events.push((chunk.frame, i128::from(chunk.size)));
+        if let Some(end) = chunk.end {
+            events.push((end, -i128::from(chunk.size)));
+        }
+    }
+    for record in records {
+        if let Record::HostCopy {
+            frame,
+            event,
+            bytes,
+            ..
+        } = *record
+        {
+            events.push((
+                frame,
+                if event == CopyEvent::Made {
+                    i128::from(bytes)
+                } else {
+                    -i128::from(bytes)
+                },
+            ));
+        }
+    }
+    events.sort_by_key(|e| e.0);
+    let (mut best, mut sum) = ((0, 0), 0i128);
+    let mut i = 0;
+    while i < events.len() {
+        let frame = events[i].0;
+        while i < events.len() && events[i].0 == frame {
+            sum += events[i].1;
+            i += 1;
+        }
+        if sum > best.1 {
+            best = (frame, sum);
+        }
+    }
+    best
+}
+
+/// What each area holds at the end of `frame` of a session.
+fn held_at(records: &[Record], frame: u32) -> BTreeMap<AreaKey, Held> {
+    let chunks = chunks_of(records);
+    let mut held: BTreeMap<AreaKey, Held> = BTreeMap::new();
+    for chunk in chunks.values() {
+        if chunk.frame <= frame && chunk.end.is_none_or(|end| end > frame) {
+            let h = held.entry(Some(chunk.key)).or_default();
+            h.title += chunk.size;
+            if chunk.parent == 0 {
+                h.title_root += chunk.size;
+            }
+        }
+    }
+    // Made minus dropped, by area and place; what is dropped more than made counts as nothing.
+    let mut copies: BTreeMap<(AreaKey, u8), (i128, i128)> = BTreeMap::new();
+    for record in records {
+        if let Record::HostCopy {
+            chunk,
+            frame: at,
+            event,
+            place,
+            bytes,
+            title_format,
+            host_format,
+            title_bytes,
+        } = *record
+            && at <= frame
+        {
+            let area = chunks.get(&chunk.0).map(|c| c.key);
+            let sign = if event == CopyEvent::Made { 1 } else { -1 };
+            let wider = if title_format != host_format && title_bytes > 0 && bytes > title_bytes {
+                i128::from(bytes - title_bytes)
+            } else {
+                0
+            };
+            let sums = copies.entry((area, place as u8)).or_default();
+            sums.0 += sign * i128::from(bytes);
+            sums.1 += sign * wider;
+        }
+    }
+    for ((area, place), (bytes, wider)) in copies {
+        let h = held.entry(area).or_default();
+        h.place[usize::from(place)] = bytes.max(0) as u64;
+        h.expanded += wider.max(0) as u64;
+    }
+    held.retain(|_, h| *h != Held::default());
+    held
+}
+
+/// The inputs with what every section shares worked out once.
+pub struct Data<'a> {
+    pub inputs: &'a Inputs,
+    pub verdicts: Verdicts,
+    pub snapshot: Snapshot,
+    /// Frame records over every session, or (where there are none) the frame numbers the records span.
+    pub frames: u64,
+    /// Whether `frames` is a count of Frame records.
+    pub frames_measured: bool,
+    /// Every session's chunks by id.
+    pub chunks: Vec<HashMap<u32, ChunkInfo>>,
+}
+
+impl<'a> Data<'a> {
+    pub fn new(inputs: &'a Inputs) -> Data<'a> {
+        let mut sets: Vec<&[Record]> = inputs
+            .sessions
+            .iter()
+            .map(|s| s.file.records.as_slice())
+            .collect();
+        sets.push(&inputs.side);
+        let verdicts = classify(&sets);
+        let mut snapshot = Snapshot::default();
+        let mut most = -1;
+        for (i, session) in inputs.sessions.iter().enumerate() {
+            let (frame, bytes) = peak(&session.file.records);
+            if bytes > most {
+                most = bytes;
+                snapshot = Snapshot {
+                    session: i,
+                    frame,
+                    held: BTreeMap::new(),
+                };
+            }
+        }
+        if let Some(session) = inputs.sessions.get(snapshot.session) {
+            snapshot.held = held_at(&session.file.records, snapshot.frame);
+        }
+        let counted: u64 = inputs
+            .sessions
+            .iter()
+            .map(|s| {
+                s.file
+                    .records
+                    .iter()
+                    .filter(|r| matches!(r, Record::Frame { .. }))
+                    .count() as u64
+            })
+            .sum();
+        let spanned: u64 = inputs.sessions.iter().map(|s| span(&s.file.records)).sum();
+        let chunks = inputs
+            .sessions
+            .iter()
+            .map(|s| chunks_of(&s.file.records))
+            .collect();
+        Data {
+            inputs,
+            verdicts,
+            snapshot,
+            frames: if counted > 0 { counted } else { spanned.max(1) },
+            frames_measured: counted > 0,
+            chunks,
+        }
+    }
+
+    /// Every record of every session with its session's index.
+    pub fn records(&self) -> impl Iterator<Item = (usize, &Record)> {
+        self.inputs
+            .sessions
+            .iter()
+            .enumerate()
+            .flat_map(|(i, s)| s.file.records.iter().map(move |r| (i, r)))
+    }
+
+    /// The key of a session's chunk.
+    pub fn key_of(&self, session: usize, chunk: u32) -> AreaKey {
+        self.chunks.get(session)?.get(&chunk).map(|c| c.key)
+    }
+
+    pub fn class(&self, area: AreaKey) -> Class {
+        area.map_or(Class::Unknown, |key| self.verdicts.class(key))
+    }
+
+    pub fn verdict(&self, area: AreaKey) -> Option<&Verdict> {
+        self.verdicts.keys.get(&area?)
+    }
+
+    /// How the reports name an area: its key, and our role word where the knowledge base has one.
+    pub fn name(&self, area: AreaKey) -> String {
+        match area {
+            None => "host-only objects".into(),
+            Some(ContextKey(0)) => "0000000000000000 (no title frame)".into(),
+            Some(key) => match self.inputs.roles.get(&key.0) {
+                Some(role) => format!("{:016x} ({role})", key.0),
+                None => format!("{:016x}", key.0),
+            },
+        }
+    }
+
+    /// "n sessions" for the tables' source lines.
+    pub fn sessions(&self) -> String {
+        let n = self.inputs.sessions.len();
+        format!("{n} session{}", if n == 1 { "" } else { "s" })
+    }
+
+    /// Whether any session holds a record `is` accepts.
+    pub fn any(&self, is: impl Fn(&Record) -> bool) -> bool {
+        self.records().any(|(_, r)| is(r)) || self.inputs.side.iter().any(is)
+    }
+}
+
+/// The frames a session's records span, where it has no Frame records: the largest frame number named, plus one.
+fn span(records: &[Record]) -> u64 {
+    records
+        .iter()
+        .filter_map(|r| match *r {
+            Record::Access(a) => Some(a.frame),
+            Record::Chunk { frame, .. }
+            | Record::Command { frame, .. }
+            | Record::OwnWork { frame, .. } => Some(frame),
+            _ => None,
+        })
+        .max()
+        .map_or(0, |last| u64::from(last) + 1)
+}
+
+/// The entry point's name for the reports.
+pub fn entry_name(entry: u16) -> &'static str {
+    match entry {
+        1 => "virtual alloc",
+        2 => "physical pages",
+        3 => "map",
+        4 => "scatter map",
+        5 => "alias",
+        6 => "page-mapping copy",
+        7 => "heap",
+        8 => "committed",
+        9 => "placed",
+        10 => "storage destination",
+        11 => "reader",
+        _ => "?",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_inputs_are_read() {
+        let log = Framelog::parse(
+            "at_s,frames,ask_ms,vram_budget_mb,note\n1.0,50,2,30720,x\n2.0,50,4,30720,\n",
+        );
+        assert_eq!(log.rows, 2);
+        assert_eq!(
+            (
+                log.mean("ask_ms"),
+                log.max("ask_ms"),
+                log.mean("vram_budget_mb")
+            ),
+            (Some(3.0), Some(4.0), Some(30720.0))
+        );
+        assert_eq!(log.mean("note"), None);
+        let profile = Profile::parse(
+            "rounds 10\nthread 7 0x1 900 800 main\nstack 7 1 500 app+0x10;victory+0x20;\nstack 7 1 300 ntdll+0x5;victory+0x9;app+0x30;\n",
+        );
+        assert_eq!(profile.threads, [(7, 900, 800)]);
+        assert_eq!(
+            profile.stacks[1],
+            (
+                7,
+                300,
+                vec![
+                    "ntdll+0x5".to_owned(),
+                    "victory+0x9".into(),
+                    "app+0x30".into()
+                ]
+            )
+        );
+        assert_eq!(
+            parse_roles("00000000000000ff\tstreaming pool\nbad line\n"),
+            BTreeMap::from([(0xFF, "streaming pool".to_owned())])
+        );
+        // Every place is on one side, and the sides are the ledger's columns.
+        assert_eq!(PLACES.iter().filter(|p| on_card(**p)).count(), 7);
+        assert!(PLACES.iter().enumerate().all(|(i, p)| *p as usize == i + 1));
+    }
+}

@@ -1904,6 +1904,26 @@ fn a_frame_is_recorded_and_replayed() {
     assert_eq!(both.len(), 2);
     assert!(both.iter().all(|(_, r)| r.picture.unwrap().1));
     assert!(folder.join("replay.png").exists() && folder.join("replay-unchanged.png").exists());
+
+    // The reverse-engineering harness's replay proof on this capture (`victory replay --prune-check`): the
+    // barriers the hazard interpreter calls redundant are taken out, and everything the frame writes is the
+    // same as in two plain runs.
+    let proof = victory_gpu::replay::prune::check(dir.path(), &plain).unwrap();
+    println!("{}", proof.text());
+    for line in victory_gpu::replay::prune::verdict_lines(&proof.plan) {
+        println!("{line}");
+    }
+    assert!(proof.compared > 0, "the frame writes resources to compare");
+    assert!(
+        proof.plan.needed + proof.plan.redundant > 0,
+        "the scene's barriers were judged"
+    );
+    assert!(proof.folder.join("frame.bin").exists());
+    assert!(
+        proof.identical(),
+        "without the barriers found redundant the frame differs: {:?}",
+        proof.differing
+    );
     if debug {
         let q = device.cast::<ID3D12InfoQueue>().unwrap();
         // SAFETY: plain queries; messages read into buffers of their size.
