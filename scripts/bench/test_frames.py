@@ -627,7 +627,8 @@ class Playtest(unittest.TestCase):
                                           "WINEESYNC=0", "WINENTSYNC=0", "VICTORY_ALIAS_CAST=0",
                                           "VICTORY_ALIAS_DIRECT=0", "VICTORY_PAIRED_FOR=", "VICTORY_HEAP=",
                                           "VICTORY_FRAME_INTERVAL_US=33333", "VICTORY_CONSTANTS_ONCE=0",
-                                          "VICTORY_TWIN_BIAS=0", "VICTORY_HOST_FLOAT=0", "VICTORY_DIGEST_AES=0"])
+                                          "VICTORY_TWIN_BIAS=0", "VICTORY_HOST_FLOAT=0", "VICTORY_DIGEST_AES=0",
+                                          "VICTORY_INDIRECT_WIDE_NV=0"])
         linux = frames.linux_defaults(os.path.join(here, "..", "linux", "play.sh"))
         for switch in runs["before"][:4] + runs["before"][8:]:
             key, value = switch.split("=", 1)
@@ -648,7 +649,10 @@ class Playtest(unittest.TestCase):
                      ("VICTORY_TWIN_BIAS", "1", "twinbias", "twinbias0", "0"),
                      ("VICTORY_HOST_FLOAT", "1", "hostfloat", "hostfloat0", "0"),
                      ("VICTORY_DIGEST_AES", "1", "digestaes", "digestaes0", "0"))
-        for key, value, gone, undo, off in session_g + session_h:
+        # Session I's winner (2026-12-02, the same rule): wide indirect dispatches on NVIDIA, the bottom of the
+        # picture clean.
+        session_i_won = (("VICTORY_INDIRECT_WIDE_NV", "1", "widenv", "widenv0", "0"),)
+        for key, value, gone, undo, off in session_g + session_h + session_i_won:
             self.assertEqual(linux[key], value, key)
             self.assertNotIn(gone, runs)
             self.assertEqual(runs[undo], [f"{key}={off}"], undo)
@@ -729,7 +733,7 @@ class Playtest(unittest.TestCase):
         # turns it off; the other switches are off, each with a run that turns it on. Each is read by the layer.
         session_i = {"noticerev0": ["VICTORY_NOTICE_REVISIT=0"], "noticeheap0": ["VICTORY_NOTICE_PER_HEAP=0"],
                      "texlook0": ["VICTORY_TEXTURE_LOOK_MS=0"], "texretry0": ["VICTORY_TEXTURE_RETRY=0"],
-                     "opaquegrey": ["VICTORY_STANDIN_OPAQUE=1"], "widenv": ["VICTORY_INDIRECT_WIDE_NV=1"],
+                     "opaquegrey": ["VICTORY_STANDIN_OPAQUE=1"],
                      "planes": ["VICTORY_PLANE_LOCKLESS=1"], "smallcopy": ["VICTORY_SMALL_COPY=1"],
                      "noquery": ["VICTORY_FAULT_NO_QUERY=1"], "pageask": ["VICTORY_PAGE_ASK=1"]}
         # Session I's second part: switches turned on and off inside one run (VICTORY_AB, ab.rs; each read through

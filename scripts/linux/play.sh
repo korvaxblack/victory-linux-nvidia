@@ -207,6 +207,12 @@ default __GL_SHADER_DISK_CACHE_SKIP_CLEANUP "1"
 #      (Every title buffer on the card, VICTORY_CARD_ALL=1, gave +1.1 %, within the noise,
 #      and its lower RAM peak was too: RAM peaks of two identical bases differed by 8.4 GB
 #      in session E. It is left off, so as not to spend card memory a 16 GB card lacks.)
+#    - Session I, 2026-12-02 (build c01dd6d, RTX 5090 PC; notes/PLAYTEST-2026-11-30-5090.md):
+#      - Indirect dispatches on NVIDIA as wide as the title asks, up to what the device says
+#        (VICTORY_INDIRECT_WIDE_NV=1; 2,147,483,647 groups on the RTX 5090): at 65,535 the
+#        title's tile list of 67,440 lost its last 1,905 tiles, the lowest of the picture,
+#        where every run without it showed a smear over the boat. +8.0 % and +8.5 %, the
+#        bottom of the picture clean.
 #    VICTORY_WINE_MAP maps each block of title pages it shows, 50,000 and more in the
 #    world: where the kernel's limit on a process's mappings is lower than 262,144
 #    (some distributions keep 65,530), the three stay off and the run says how to
@@ -224,6 +230,7 @@ default VICTORY_CONSTANTS_ONCE "1"
 default VICTORY_TWIN_BIAS "1"
 default VICTORY_HOST_FLOAT "1"
 default VICTORY_DIGEST_AES "1"
+default VICTORY_INDIRECT_WIDE_NV "1"
 # The diag build's walk of the whole address space for the memory line, every sixth
 # such line, takes Wine's memory lock that guards, faults and write-watch asks wait
 # for: left out of play as playtest.sh leaves it out of every measured run (and as
