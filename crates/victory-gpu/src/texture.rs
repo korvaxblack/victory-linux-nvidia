@@ -1245,6 +1245,8 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
 pub(crate) fn upload(list: &HostList, resource: This, _texture: &ID3D12Resource) {
+    #[cfg(feature = "diagnostics")]
+    crate::re_mem::texture_uploaded(resource as usize);
     upload_from(list, resource, 0);
 }
 

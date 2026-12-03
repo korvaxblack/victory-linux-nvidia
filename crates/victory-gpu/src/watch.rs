@@ -1485,6 +1485,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             written?
         }
     };
+    #[cfg(feature = "diagnostics")]
+    crate::re_mem::writes_found(first, last, &pages, guards_asked);
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
         let j = journal();

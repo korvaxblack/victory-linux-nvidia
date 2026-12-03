@@ -994,6 +994,8 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::re_mem::presented(frame);
     // (For `VICTORY_JOIN_PARTS_DRAWS`: how many draws this frame ran.)
     #[cfg(windows)]
     crate::host::frame_drew(crate::draw::drawn());

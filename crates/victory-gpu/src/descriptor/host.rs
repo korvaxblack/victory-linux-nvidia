@@ -3935,6 +3935,8 @@ impl HostHeap {
                 let was = shown;
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
+                #[cfg(feature = "diagnostics")]
+                crate::re_mem::texture_shown(&view);
                 self.keep(f.index, kept);
                 self.note_cast_serial(f.index, cast_serial);
                 #[cfg(feature = "diagnostics")]
