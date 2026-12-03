@@ -2150,6 +2150,13 @@ pub(crate) mod tests {
             )
         } as usize;
         assert_ne!(at, 0);
+        // Every 4 KiB page written once now, so the watch's answers are the test's writes alone. Windows
+        // (CI, 2026-12-03) answered a range of fresh pages as all written after a refresh had only read them,
+        // where Wine answered none: a refresh's first reading of the memory then counted as writes.
+        for piece in (at..at + len).step_by(4096) {
+            // SAFETY: inside the allocation just made.
+            unsafe { (piece as *mut u8).write_volatile(0) };
+        }
         at
     }
 
