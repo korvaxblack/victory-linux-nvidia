@@ -156,6 +156,9 @@ pub fn run(
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
+    // The reverse-engineering harness's file header names the build by the first 16 bytes of this hash.
+    #[cfg(feature = "diagnostics")]
+    let re_build: [u8; 16] = prepared.original_hash.as_bytes()[..16].try_into().expect("16 of 32 bytes");
     let build = victory_game::identify(&hash);
     match build {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -238,8 +241,24 @@ pub fn run(
     drop(prepared);
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
-    // The reverse-engineering harness's records name title code by offsets into this image (VICTORY_RE).
-    victory_re::set_image(image.base() as u64, image.info().size_of_image);
+    // The reverse-engineering harness (VICTORY_RE=<dir>, diagnostics builds; docs/reverse-engineering.md): its
+    // records name title code by offsets into this image, and its file header by the build and the profile. Its
+    // writer thread stays off the frame's cores. A release build records nothing.
+    #[cfg(feature = "diagnostics")]
+    {
+        let profile = match console {
+            Console::SeriesS => victory_re::format::PROFILE_SERIES_S,
+            _ => victory_re::format::PROFILE_SERIES_X,
+        };
+        victory_re::set_build(re_build, profile, true);
+        #[cfg(windows)]
+        victory_re::on_writer_thread(victory_hle::keep_off_the_frames_cores);
+        victory_re::set_image(image.base() as u64, image.info().size_of_image);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    if std::env::var_os("VICTORY_RE").is_some_and(|d| !d.is_empty()) {
+        println!("VICTORY_RE: ignored, this is a release build (the harness records in the diagnostics build)");
+    }
     victory_hle::runtime::set_image_path(image.base(), exe);
     println!(
         "mapped at      {:#x} (preferred {:#x})",
@@ -414,6 +433,11 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
+    // The harness's last records (up to a second's) written out.
+    #[cfg(feature = "diagnostics")]
+    if let Err(error) = victory_re::finish() {
+        eprintln!("VICTORY_RE: the record file could not be finished: {error}");
+    }
     Ok(())
 }
 

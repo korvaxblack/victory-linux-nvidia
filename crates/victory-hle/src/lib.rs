@@ -34,6 +34,9 @@ pub use victory_gpu::streamline;
 pub use victory_gpu::save_share;
 #[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
+/// A thread of ours kept off the frame's cores (the reverse-engineering harness's writer).
+#[cfg(windows)]
+pub use victory_gpu::keep_off_the_frames_cores;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 
