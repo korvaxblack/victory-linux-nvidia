@@ -196,10 +196,11 @@ class PlaySh(unittest.TestCase):
                     VL_HOME=os.path.join(d, "vl"))
         z = "Z:" + d.replace("/", "\\")
         env = clean_env(VICTORY_DATA_DIR=os.path.join(d, "saves", "street"), VICTORY_CACHE_DIR=os.path.join(d, "c"),
-                        **base)
+                        VICTORY_RECORD=os.path.join(d, "captures"), **base)
         lines = set(run(["bash", play, "--dry-run"], env, 0).stdout.splitlines())
         self.assertIn(f"VICTORY_DATA_DIR={z}\\saves\\street", lines)
         self.assertIn(f"VICTORY_CACHE_DIR={z}\\c", lines)
+        self.assertIn(f"VICTORY_RECORD={z}\\captures", lines)  # the frame recorder's folder, for the prune proof
         # A Windows path is left as it was.
         env = clean_env(VICTORY_DATA_DIR="D:\\saves", **base)
         lines = set(run(["bash", play, "--dry-run"], env, 0).stdout.splitlines())
@@ -207,6 +208,64 @@ class PlaySh(unittest.TestCase):
         # Not given: not set (the launcher's own default stands).
         lines = run(["bash", play, "--dry-run"], clean_env(**base), 0).stdout.splitlines()
         self.assertFalse([line for line in lines if line.startswith(("VICTORY_DATA_DIR=", "VICTORY_CACHE_DIR="))])
+
+
+# -- victory.sh ----------------------------------------------------------------------------------------------------
+
+VICTORY_SH = os.path.join(HERE, "victory.sh")
+
+
+class VictorySh(unittest.TestCase):
+    def setUp(self):
+        self.d = tmpdir(self)
+        self.exe = os.path.join(self.d, "build", "victory.exe")
+        self.env = clean_env(PROTON=os.path.join(self.d, "proton"), VL_HOME=os.path.join(self.d, "vl"),
+                             VICTORY_EXE=self.exe)
+
+    def command(self, *args):
+        done = run(["bash", VICTORY_SH, "--dry-run", *args], self.env, 0)
+        prefix, command = done.stdout.splitlines()
+        self.assertEqual(prefix, f"prefix   {self.d}/vl/prefix-unknown/pfx")  # play.sh's prefix for this Proton
+        return command
+
+    def test_linux_paths_are_handed_to_wine_and_nothing_else_is_changed(self):
+        z = "Z:" + self.d.replace("/", "\\")
+        a, out = os.path.join(self.d, "s", "re-1.vre"), os.path.join(self.d, "reports", "first")
+        self.assertEqual(
+            self.command("re", "report", a, "--table", "t.toml", "--console", "s", "-o", out),
+            f"command  {self.d}/proton/files/bin/wine {self.exe} re report {z}\\s\\re-1.vre --table t.toml "
+            f"--console s -o {z}\\reports\\first")
+        self.assertEqual(
+            self.command("replay", os.path.join(self.d, "captures"), "--prune-check"),
+            f"command  {self.d}/proton/files/bin/wine {self.exe} replay {z}\\captures --prune-check")
+        self.assertEqual(self.command("re", "hazards", "C:\\s\\a.vre", "--frame", "300"),
+                         f"command  {self.d}/proton/files/bin/wine {self.exe} re hazards C:\\s\\a.vre --frame 300")
+
+    def test_only_subcommands_that_need_no_title_are_run(self):
+        for args in ([], ["run", "/some/title.exe"], ["play"], ["--execute"]):
+            with self.subTest(args=args):
+                done = run(["bash", VICTORY_SH, "--dry-run", *args], self.env, 2)
+                self.assertIn("re or replay", done.stderr)
+        env = dict(self.env)
+        del env["PROTON"]
+        self.assertNotEqual(run(["bash", VICTORY_SH, "--dry-run", "re", "info", "a.vre"], env).returncode, 0)
+
+    def test_a_run_needs_wine_the_program_and_the_prefix(self):
+        # Nothing is started without them, and each failure says what is missing.
+        done = run(["bash", VICTORY_SH, "re", "info", "a.vre"], self.env, 1)
+        self.assertIn("is PROTON a Proton folder?", done.stderr)
+        wine = write(os.path.join(self.d, "proton", "files", "bin"), "wine", "#!/bin/sh\nexit 7\n")
+        os.chmod(wine, 0o755)
+        self.assertIn("no victory.exe", run(["bash", VICTORY_SH, "re", "info", "a.vre"], self.env, 1).stderr)
+        write(os.path.dirname(self.exe), "victory.exe", "")
+        self.assertIn("play.sh makes it", run(["bash", VICTORY_SH, "re", "info", "a.vre"], self.env, 1).stderr)
+        # With all three, Wine is started with the command (NET=1: as it is, no namespace of its own).
+        seen = os.path.join(self.d, "seen")
+        write(os.path.join(self.d, "proton", "files", "bin"), "wine", f"#!/bin/sh\necho \"$@\" > {seen}\nexit 7\n")
+        os.makedirs(os.path.join(self.d, "vl", "prefix-unknown", "pfx"))
+        run(["bash", VICTORY_SH, "re", "info", "a.vre"], dict(self.env, NET="1"), 7)
+        with open(seen) as f:
+            self.assertEqual(f.read(), f"{self.exe} re info a.vre\n")
 
 
 # -- kb-init.sh ----------------------------------------------------------------------------------------------------
