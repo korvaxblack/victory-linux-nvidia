@@ -1049,6 +1049,9 @@ mod tests {
 
     #[test]
     fn a_read_from_a_known_site_is_recorded_with_its_offset() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         let _s = Session::new(&[KEY], 50, false);
         let m = Memory::new(2, true, 1);
         let id = m.watch(0, m.len);
@@ -1080,6 +1083,9 @@ mod tests {
 
     #[test]
     fn a_write_is_flagged_as_a_write() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         let _s = Session::new(&[KEY], 50, false);
         let m = Memory::new(2, true, 3);
         let id = m.watch(0, m.len);
@@ -1094,6 +1100,9 @@ mod tests {
 
     #[test]
     fn the_page_is_closed_again_after_the_open_time() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         let _s = Session::new(&[KEY], 30, false);
         let m = Memory::new(1, true, 4);
         let id = m.watch(0, m.len);
@@ -1128,17 +1137,26 @@ mod tests {
 
     #[test]
     fn a_second_read_after_the_open_time_is_seen() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         assert!(second_read_is_seen(true));
     }
 
     /// The negative control: with the closing again turned off, the test above fails.
     #[test]
     fn without_closing_again_the_second_read_is_not_seen() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         assert!(!second_read_is_seen(false));
     }
 
     #[test]
     fn the_watched_bytes_are_unchanged() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         let _s = Session::new(&[KEY], 5, false);
         let m = Memory::new(4, true, 6);
         let id = m.watch(0, m.len);
@@ -1165,6 +1183,9 @@ mod tests {
 
     #[test]
     fn a_chunk_that_ends_gives_back_the_pages_no_other_chunk_holds() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         let _s = Session::new(&[KEY], 50, false);
         let m = Memory::new(3, true, 7);
         let a = m.watch(0, 2 * PAGE);
@@ -1213,6 +1234,9 @@ mod tests {
 
     #[test]
     fn a_touch_goes_to_the_innermost_chunk() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         assert!(attributes_as_it_should(|chunks, at| whose(
             chunks.iter(),
             at
@@ -1247,6 +1271,9 @@ mod tests {
 
     #[test]
     fn pages_the_layer_guards_are_left_alone_unless_forced() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         for force in [false, true] {
             let _s = Session::new(&[KEY], 50, force);
             let m = Memory::new(3, true, 9);
@@ -1266,6 +1293,9 @@ mod tests {
 
     #[test]
     fn a_touch_from_outside_the_title_gives_the_chunk_back_unless_forced() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         for force in [false, true] {
             let _s = Session::new(&[KEY], 20, force);
             // The title's image, as far as the watch knows, is a page with none of the test's code.
@@ -1302,6 +1332,9 @@ mod tests {
 
     #[test]
     fn pages_committed_after_the_chunk_are_closed_by_the_sweep() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         let _s = Session::new(&[KEY], 50, false);
         let m = Memory::new(2, false, 0);
         let id = m.watch(0, m.len);
@@ -1316,6 +1349,9 @@ mod tests {
 
     #[test]
     fn a_kernel_write_into_watched_pages_lands_after_kernel_writing() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         use std::io::{Read, Seek, Write};
         let _s = Session::new(&[KEY], 50, false);
         let m = Memory::new(2, true, 11);
@@ -1341,6 +1377,9 @@ mod tests {
     /// and `crate::watch::writing`) open the watched pages of the range, and no others.
     #[test]
     fn the_watchs_calls_before_a_kernel_write_open_the_watched_pages() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         let _s = Session::new(&[KEY], 50, false);
         let m = Memory::new(3, true, 12);
         let id = m.watch(0, m.len);
@@ -1369,6 +1408,9 @@ mod tests {
     /// before it runs) its pages are the title's again.
     #[test]
     fn chunks_of_the_memory_hooks_are_watched_and_given_back() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         use crate::re_mem::tests::{allocated_with_key, recorded, telling_the_read_watch};
         let _s = Session::new(&[KEY], 50, false);
         let (m, other) = (Memory::new(2, true, 21), Memory::new(1, true, 22));
@@ -1408,6 +1450,9 @@ mod tests {
     /// once a chunk: what the reports list.
     #[test]
     fn a_chunk_given_back_is_recorded_as_not_confirmed() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         let _s = Session::new(&[KEY], 50, false);
         let m = Memory::new(2, true, 24);
         let id = m.watch(0, m.len);
@@ -1586,6 +1631,9 @@ mod tests {
 
     #[test]
     fn faults_outside_the_watched_ranges_reach_the_old_handler_untouched() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         let _s = Session::new(&[KEY], 50, false);
         let m = Memory::new(5, true, 12);
         m.watch(PAGE, PAGE);
@@ -1626,6 +1674,9 @@ mod tests {
 
     #[test]
     fn with_the_switch_off_the_handler_is_the_old_one() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         let _s = Session::new(&[KEY], 50, false);
         let m = Memory::new(3, true, 13);
         m.watch(PAGE, PAGE);
@@ -1663,6 +1714,9 @@ mod tests {
 
     #[test]
     fn a_real_fault_outside_the_watched_ranges_goes_on_to_the_handlers_after() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         let _s = Session::new(&[KEY], 50, false);
         let watched = Memory::new(1, true, 14);
         let id = watched.watch(0, PAGE);

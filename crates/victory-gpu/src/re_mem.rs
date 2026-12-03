@@ -2128,6 +2128,9 @@ pub(crate) mod tests {
     /// the attribution test.
     #[test]
     fn accesses_counted_for_the_wrong_chunk_fail_the_attribution_test() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         assert_ne!(two_chunks(true), expected());
     }
 
@@ -2168,6 +2171,9 @@ pub(crate) mod tests {
     /// pages it answers without them, over seeded writes; and what the hook recorded is those pages.
     #[test]
     fn the_watch_answers_the_same_with_the_hooks_recording() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         const PAGES: usize = 16;
         let page = crate::watch::PAGE;
         let at = watched(PAGES * page);
@@ -2209,6 +2215,9 @@ pub(crate) mod tests {
     /// title's bytes either way; what the hooks recorded is those bytes and that range.
     #[test]
     fn refreshes_copy_the_same_with_the_hooks_recording() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         const PAGES: usize = 16;
         let page = crate::watch::PAGE;
         let len = PAGES * page;
@@ -2269,6 +2278,9 @@ pub(crate) mod tests {
     /// range, asked and copied.
     #[test]
     fn whole_copies_copy_the_same_with_the_hooks_recording() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const PAGES: usize = 4;
         let page = crate::watch::PAGE;
@@ -2315,6 +2327,9 @@ pub(crate) mod tests {
     /// finds do: by 4 KiB parts for the bytes, once a page and chunk for the pages.
     #[test]
     fn writes_found_ahead_are_counted_for_their_chunks() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         let page = crate::watch::PAGE;
         let ((), records) = recorded(|| {
             virtual_allocated(16 * page, 2 * page, 0x3000, 0, 4, false);
@@ -2412,6 +2427,9 @@ pub(crate) mod tests {
     /// the hooks make carries the number of the Frame record that follows it.
     #[test]
     fn each_present_gives_one_frame_record_and_every_record_carries_its_number() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
         struct Frames(Mutex<Vec<Record>>);
         impl victory_re::Sink for Frames {
             fn on(&self, record: &Record) {

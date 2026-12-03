@@ -4757,12 +4757,12 @@ pub(crate) mod test_books {
 static MEMORY_TESTS: RwLock<()> = RwLock::new(());
 
 #[cfg(test)]
-fn memory_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
+pub(crate) fn memory_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
     MEMORY_TESTS.write().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
-fn memory_shared() -> std::sync::RwLockReadGuard<'static, ()> {
+pub(crate) fn memory_shared() -> std::sync::RwLockReadGuard<'static, ()> {
     MEMORY_TESTS.read().unwrap_or_else(|e| e.into_inner())
 }
 
