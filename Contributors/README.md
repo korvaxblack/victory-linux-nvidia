@@ -1,5 +1,7 @@
 # Contributors
 
+**Start with `CRITICAL-INFORMATION-CONTRIBUTORS.md`.** It lists the steps every agent must finish each session.
+
 One note per contributor (human or agent) per work session: what you are doing now and why, the numbers, and the state you leave behind.
 
 ## Agents: push your notes back here

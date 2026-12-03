@@ -1,5 +1,7 @@
 # victory-linux-nvidia
 
+> **Contributors and agents:** read `Contributors/CRITICAL-INFORMATION-CONTRIBUTORS.md` before you start, and push a session note there when you finish.
+
 Research notes and a merge plan for a combined fork of the VIctory compatibility layer. The goal is a build that runs
 on **Linux (Proton + vkd3d-proton)** with **NVIDIA RTX 30 / 40 / 50** cards.
 
