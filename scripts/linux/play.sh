@@ -247,7 +247,7 @@ if [ "${FRAMES:-0}" = 1 ]; then
     default VICTORY_FRAMELOG "$LOG_DIR/play-$STAMP.framelog.csv"
     default VICTORY_WINE_COUNT "1"
 fi
-for var in VICTORY_FRAMETIME VICTORY_FRAMELOG; do
+for var in VICTORY_FRAMETIME VICTORY_FRAMELOG VICTORY_RE VICTORY_RE_READ VICTORY_RE_TABLE; do
     case "${!var:-}" in /*) export "$var=$(winpath "${!var}")" ;; esac
 done
 
