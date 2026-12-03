@@ -126,9 +126,7 @@ mod tests {
         static RECORDED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
 
-    const ENTRIES: usize = size_of::<ID3D12GraphicsCommandList_Vtbl>() / 8;
-
-    /// A stand-in for a host list: an object with a method table as long as a list's.
+    /// A stand-in for a host list: an object with a method table as long as `hook::install` reads.
     #[repr(C)]
     struct List {
         table: *const usize,
@@ -188,11 +186,15 @@ mod tests {
         RECORDED.with(|r| r.borrow_mut().extend(wire(n, all)));
     }
 
+    /// The stand-in's method table: `hook::install` copies `PRE` words before a table and `SLOTS` from its
+    /// start, which a host list's table in its DLL has behind it. All of them lie in this one allocation. (A
+    /// table only a list long had the copy read the heap blocks beside it, and overlap the new shim where the
+    /// allocator put it there: `copy_nonoverlapping`'s check ended the test on Windows CI, 2026-12-03.)
     fn table() -> &'static [usize] {
-        let mut t = vec![0usize; ENTRIES];
-        t[BARRIER] = list_barrier as *const () as usize;
-        t[RESET] = list_reset as *const () as usize;
-        Vec::leak(t)
+        let mut t = vec![0usize; hook::PRE + hook::SLOTS];
+        t[hook::PRE + BARRIER] = list_barrier as *const () as usize;
+        t[hook::PRE + RESET] = list_reset as *const () as usize;
+        &Vec::leak(t)[hook::PRE..]
     }
 
     fn new_list() -> &'static mut List {

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// interface's private methods may follow its public ones).
 pub(super) const SLOTS: usize = 512;
 /// Entries copied from before the table (type information).
-const PRE: usize = 4;
+pub(super) const PRE: usize = 4;
 
 /// A copied method table. Objects point at `table`; what we keep for them
 /// lies before it. Never freed: an object may still use it while it dies.

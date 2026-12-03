@@ -1,3 +1,27 @@
+# What session I decided, and session J (2026-12-03)
+
+Session I's results are in `PLAYTEST-2026-11-30-5090.md` ("Session I").
+- **Adopted:** `VICTORY_INDIRECT_WIDE_NV=1`, a play.sh default. It beat both bases (+8.0 %, +8.5 %) and cleared the
+  smear at the bottom of the picture. `widenv0` turns it off again.
+- **Stay on:** the stand-in fixes (`NOTICE_PER_HEAP`, `TEXTURE_LOOK_MS`, `TEXTURE_RETRY`). `noticeheap0` beat both
+  bases with more of our work done, not less: no cause, so the fix stays.
+- **Stay off:** `STANDIN_OPAQUE` (the trees still flicker), `FAULT_NO_QUERY`, `PAGE_ASK`, `GUARD_BATCH`,
+  `REFUSED_KEEP`.
+- **Again, longer:** `SMALL_COPY` and `RANGE_MEMO` (`abcopy`). Each is adopted if faster in at least three quarters of
+  at least 20 cycles, with the picture fine.
+- **Fixed:** play.sh's thread sampler and the harness's process lookup find the title by its command line, past
+  `start.exe` (Wine names the title's process `main`).
+
+## Session J (main with #71, #72, #73 and session I's PR; the diag build; a preload first)
+
+The translator batch (#71) changes translated programs, so the preload makes them again.
+1. `abcopy`, 15 minutes on the boat: the copy switches.
+2. `gputiming`: the card's time by program, the heaviest first. The reverse-engineering reports do not rank them.
+3. The reverse-engineering harness, `docs/reverse-engineering.md` "First use": step 1 once, then step 2's memory
+   sessions. The harness places nothing; its reports say what each piece of memory is and what it costs.
+
+---
+
 # The ReVIctory picture batch (built 2026-12-02/03 while session I runs; ReVIctory at 925ac0a3)
 
 The second look at ReTerryDavis/ReVIctory (97 commits since our review at 2a9cb3f4), for the picture faults of the

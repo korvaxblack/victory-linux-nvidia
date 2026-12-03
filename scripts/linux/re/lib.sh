@@ -28,17 +28,21 @@ re_outside_checkout() {
 # A label of ours: lower-case letters, digits and dashes, 1 to 32 of them, starting with a letter or digit.
 re_label_ok() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; }
 
-# The title's process: the one whose command line holds `victory.exe run`. Not its name: Wine names the
-# process `main`, so a name match finds nothing or the wrong one. Exactly one, else it says what it found and
-# fails. (VL_PROC: where /proc is, for the tests.)
+# The title's process: the one whose command line holds `victory.exe run`, other than start.exe. Not its name:
+# Wine names the process `main`, so a name match finds nothing or the wrong one; and start.exe, which Wine runs
+# the title through, holds the same command line and waits for it (session I, GE-Proton11-15). Exactly one,
+# else it says what it found and fails. (VL_PROC: where /proc is, for the tests.)
 re_title_pid() {
-    local proc="${VL_PROC:-/proc}" pattern='victory\.exe run' dir line
+    local proc="${VL_PROC:-/proc}" pattern='victory\.exe run' dir line comm
     local -a found=() args
     for dir in "$proc"/[0-9]*; do
         [ -r "$dir/cmdline" ] || continue
         mapfile -d '' -t args < "$dir/cmdline" 2>/dev/null || continue
         line="${args[*]}"
-        if [[ "$line" =~ $pattern ]]; then found+=("${dir##*/}"); fi
+        [[ "$line" =~ $pattern ]] || continue
+        { IFS= read -r comm < "$dir/comm"; } 2>/dev/null || comm=""
+        [ "${comm,,}" != start.exe ] || continue
+        found+=("${dir##*/}")
     done
     case ${#found[@]} in
         1) echo "${found[0]}" ;;
