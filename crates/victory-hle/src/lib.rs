@@ -37,6 +37,9 @@ pub use victory_gpu::reserve_upload_space;
 /// A thread of ours kept off the frame's cores (the reverse-engineering harness's writer).
 #[cfg(windows)]
 pub use victory_gpu::keep_off_the_frames_cores;
+/// The harness's check mode (`VICTORY_RE_TABLE` with `VICTORY_RE_CHECK=1`): started once by the launcher.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use victory_gpu::re_check::start as start_re_check;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 

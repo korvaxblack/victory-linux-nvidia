@@ -254,6 +254,10 @@ pub fn run(
         #[cfg(windows)]
         victory_re::on_writer_thread(victory_hle::keep_off_the_frames_cores);
         victory_re::set_image(image.base() as u64, image.info().size_of_image);
+        // Check mode (VICTORY_RE_TABLE with VICTORY_RE_CHECK=1): the run's records tested against a placement
+        // table. It places nothing.
+        #[cfg(windows)]
+        victory_hle::start_re_check();
     }
     #[cfg(not(feature = "diagnostics"))]
     if std::env::var_os("VICTORY_RE").is_some_and(|d| !d.is_empty()) {

@@ -96,7 +96,8 @@ pub mod replay;
 // The reverse-engineering harness's hooks (VICTORY_RE, diagnostics builds; docs/reverse-engineering.md): memory
 // (B), the read watch (C), frame structure (D), check mode (E).
 #[cfg(all(windows, feature = "diagnostics"))]
-mod re_check;
+#[doc(hidden)]
+pub mod re_check;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod re_frame;
 #[cfg(all(windows, feature = "diagnostics"))]
