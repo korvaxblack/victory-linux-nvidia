@@ -68,6 +68,14 @@ LINE_COLUMNS = (
     "line_busy_ms", "line_busy_direct_ms", "line_busy_compute_ms", "line_busy_copy_ms", "line_unfold_ms",
     "line_wait_lists_ms", "title_room_ms", "title_present_ms", "thin_calls", "thin_ms",
 )
+# The grey stand-in (standin.rs, ReVIctory review 2026-12-02): title slots draws read through tables while
+# they showed it, a frame, by reason; the longest a slot had shown it in a window; the slots showing it at
+# a window's end, by reason (a level, not per frame).
+STANDIN_REASONS = ("waits", "away", "room", "upload", "lists", "refused", "stale")
+STANDIN_COLUMNS = (
+    ("standin_read_n",) + tuple(f"standin_read_{why}_n" for why in STANDIN_REASONS)
+    + ("standin_longest_ms", "standin_slots") + tuple(f"standin_slots_{why}" for why in STANDIN_REASONS)
+)
 # Wine's wait settings (Proton's own launcher sets all three; play.sh none).
 WINE_SYNC = re.compile(r"(WINEFSYNC|WINEESYNC|WINENTSYNC)=(.*)$")
 
@@ -376,6 +384,19 @@ def report(path, defaults):
             f"title: the known build ({scrub(title.group(1), 80)}): its patches, the stall watchdog's among them "
             "(VICTORY_KEEP_WATCHDOG keeps the watchdog)"
         )
+    # The loader's glass patch (glass_ssr.rs, VICTORY_GLASS_SSR): whether it took. A build before it logs nothing.
+    glass = last("glass SSR: ")
+    if glass:
+        said = glass.split("glass SSR: ", 1)[1]
+        if said.startswith("off,"):
+            state = "off"
+        elif "pre-pass mask patched" in said:
+            state = "patched: glass takes the screen-space pre-pass"
+        elif "another build" in said:
+            state = "not patched: the title's bytes there are not the ones expected (another build?)"
+        else:
+            state = scrub(said, 200)
+        out.append("glass reflections (VICTORY_GLASS_SSR): " + state)
     sync = sorted(f"{m.group(1)}={m.group(2)}" for m in map(WINE_SYNC.match, head) if m)
     out.append("wine wait settings: " + (" ".join(sync) if sync else "none set"))
     switches = []
@@ -488,6 +509,15 @@ def report(path, defaults):
     if cast:
         out.append("alias cast per frame (the last): " + scrub(cast.split("aliased views per frame (VICTORY_ALIAS_CAST=1): ", 1)[1], 200))
     out.extend(card_by_command(messages))
+    # The heap timing fixes (ReVIctory review 2026-12-02): who carried the heap's buffer refreshes
+    # (aside.rs, VICTORY_SWEEP_FIRST), and the texture passes rounds of the heaps' records asked for
+    # (descriptor/host.rs, VICTORY_TEXTURES_AT_ONCE). Logged only while they did something.
+    swept = last("the heap's buffers, per frame (VICTORY_SWEEP_FIRST): ")
+    if swept:
+        out.append("heap buffers per frame (the last): " + scrub(swept.split("(VICTORY_SWEEP_FIRST): ", 1)[1], 300))
+    asked = last("texture passes asked for as slots were written (VICTORY_TEXTURES_AT_ONCE), per frame: ")
+    if asked:
+        out.append("texture passes asked for per frame (the last): " + scrub(asked.split(", per frame: ", 1)[1], 300))
 
     by_address = last("title memory by address:", "copies in all")
     m = by_address and re.search(r"(\d+) copies in all; per frame ([\d.]+) dispatches that read", by_address)
@@ -601,6 +631,24 @@ def submitting_lines(means, span):
     return out
 
 
+def standin_lines(rows, means, span):
+    """The report's line on the grey stand-in, from a framelog's rows in the span and their means: the
+    slots draws read while they showed it, a frame (the means, by reason); the longest a slot had shown
+    it (the most of any window); the slots that showed it at the span's last window (by reason). None of
+    a build before these columns."""
+    if not rows or any(name not in rows[0] for name in STANDIN_COLUMNS):
+        return []
+    last = max(rows, key=lambda row: row["at_s"])
+    longest = max(row["standin_longest_ms"] for row in rows)
+    reads = ", ".join(f"{why} {means[f'standin_read_{why}_n']:.1f}" for why in STANDIN_REASONS)
+    slots = ", ".join(f"{why} {last[f'standin_slots_{why}']:.0f}" for why in STANDIN_REASONS)
+    return [
+        f"the grey stand-in ({span}): {means['standin_read_n']:.1f} title slots a frame read through tables while "
+        f"they showed it ({reads}); the longest a slot had shown it {longest:.0f} ms; "
+        f"{last['standin_slots']:.0f} slots showed it at the span's end ({slots})"
+    ]
+
+
 # The span of the report's lines per frame: the minute a playtest run ends with.
 REPORT_LAST_S = 60.0
 
@@ -639,6 +687,7 @@ def per_frame(log_path, skip_s=10.0, seconds=60.0, last=REPORT_LAST_S, end_skip=
     if waits:
         out.append(f"ms per frame ({span}): " + ", ".join(waits))
     out.extend(submitting_lines(means, span))
+    out.extend(standin_lines(rows, means, span))
     return out
 
 
