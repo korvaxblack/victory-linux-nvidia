@@ -11,6 +11,7 @@
 5. **No Unguided Pivots:** Do not switch branches, forks, or unrelated subsystems unless explicitly instructed. Present the bottleneck numbers and wait for confirmation before writing multi-file fixes.
 6. **Use Release Builds for Real FPS Checks:** `--diag` builds call `GetThreadTimes` on every submission (slow under Wine). Use `--diag` only when collecting internal counters, and verify real player-facing FPS gains on a clean release build in normal desktop conditions.
 7. **Keep Hard Safety Gates:** Never commit or push code changes to `korvax/main` without the owner's explicit approval, and never store decompiled game code or raw addresses in the repository.
+8. **No Personal Paths in Anything You Write:** In the repo's notes, handoffs, scripts and this file, use repo-relative paths (`Contributors/`, `notes/korvax/`) or the placeholders `$PROJECT`, `$RUN_HOME`, `$ARTIFACTS` (defined in `notes/korvax/README.md`). Never write `/home/<name>/`, `/media/...`, drive letters or usernames. Paths in this file are relative to the repo root.
 
 ## Contributors Folder (Check First)
 - Before starting, read the newest notes in `Contributors/`. They hold other contributors' and agents' latest findings, open items and decisions. Do not redo or contradict them without saying why.

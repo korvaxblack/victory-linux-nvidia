@@ -35,12 +35,12 @@ Consequences:
 ## Evidence checked
 
 - Git: `$PROJECT/victory-run/korvax-tree` branch `korvax/main` = `d2e77a65`; chain `fd22dd6a` → `febc98ed` → `0c204006` (revert; `git diff fd22dd6a..0c204006` empty) → `8e009a9f` → `d2e77a65`. The last two touch only `crates/victory-gpu/src/watch.rs` diagnostics; the fork vs `34916a3f` is one line in `crates/victory-gpu/src/draw.rs` plus five lines in `scripts/linux/play.sh` (`VICTORY_ALIAS_TARGETS` default 1; `PRELOAD=shaders|warm`). Worktree clean.
-- Reports/CSVs: `/home/montel/vl-main/logs/play-playtest-<stamp>-*.report.txt` and `.frametime.csv` for all eight runs; the report's `ms per frame` line and my last-60-s CSV re-cut agree within 0.1–0.2 fps.
-- Build: `/media/montel/Extreme SSD/Games/pt-artifact/victory-diag-korvax2/victory.build` = `diag (diagnostics mimalloc) 8e009a9f (+ uncommitted changes) 2026-12-02T00:01:23-06:00`; exe sha256 `fe5ef118ad1f80529ce0f4d5597bb53c37f8167570396a2ccfae201de8b728fb`; the 004920 report says `8e009a9f`. The handoff says `d2e77a65`; the binary does contain the d2e77a65 submit-thread code (the log has the line), but the stamp is the build truth.
-- Perf capture: `/home/montel/vl-main/handoff/profile/run1.data`, `run1.script.txt`, `run1.submit.txt`; 255,415 samples, 60 s at 499 Hz, PID 728298, maps show victory.exe code at anonymous `6ffffc911000–6ffffd56a000`. The 42% off-CPU figure (17,310/29,940 on-CPU) is valid. Symbolization is correct for code (victory code is anonymous r-xp; data carries the exe path); 297/11,077 first in-window frames (2.7%) are rw-p data symbolized as globals (`HOST`, `OWNED`, …), so filter by r-xp for function lists. No first in-window frame landed in another module despite the 32 MB window.
-- Preload: `/home/montel/vl-main/logs/preload-korvax2-console.txt` — `88735 pipelines known ... 88735 to make`, `9066 of 9069 in the pipeline library in 2030 s`; the handoff's 88,735 / 9,066/9,069 is accurate.
+- Reports/CSVs: `$RUN_HOME/logs/play-playtest-<stamp>-*.report.txt` and `.frametime.csv` for all eight runs; the report's `ms per frame` line and my last-60-s CSV re-cut agree within 0.1–0.2 fps.
+- Build: `$ARTIFACTS/victory-diag-korvax2/victory.build` = `diag (diagnostics mimalloc) 8e009a9f (+ uncommitted changes) 2026-12-02T00:01:23-06:00`; exe sha256 `fe5ef118ad1f80529ce0f4d5597bb53c37f8167570396a2ccfae201de8b728fb`; the 004920 report says `8e009a9f`. The handoff says `d2e77a65`; the binary does contain the d2e77a65 submit-thread code (the log has the line), but the stamp is the build truth.
+- Perf capture: `$RUN_HOME/handoff/profile/run1.data`, `run1.script.txt`, `run1.submit.txt`; 255,415 samples, 60 s at 499 Hz, PID 728298, maps show victory.exe code at anonymous `6ffffc911000–6ffffd56a000`. The 42% off-CPU figure (17,310/29,940 on-CPU) is valid. Symbolization is correct for code (victory code is anonymous r-xp; data carries the exe path); 297/11,077 first in-window frames (2.7%) are rw-p data symbolized as globals (`HOST`, `OWNED`, …), so filter by r-xp for function lists. No first in-window frame landed in another module despite the 32 MB window.
+- Preload: `$RUN_HOME/logs/preload-korvax2-console.txt` — `88735 pipelines known ... 88735 to make`, `9066 of 9069 in the pipeline library in 2030 s`; the handoff's 88,735 / 9,066/9,069 is accurate.
 - Box/tools: `lscpu` = i5-10400, 6c/12t; `perf 7.2.15`; `kernel.perf_event_paranoid=1`, `kernel.kptr_restrict=0` active but **not persisted** in `/etc/sysctl.d`; ntsync active (`/dev/ntsync`, `WINENTSYNC=1`).
-- 11-15: `/home/montel/vl-main/handoff/run-11-15.sh` carries the `WINEDLLOVERRIDES` wineopenxr fix; `probe-11-15-noxr.log` passes; the warm run reaches "host D3D12 device ready". The root-cause write-up is in `vl-main/handoff/README.md`.
+- 11-15: `$RUN_HOME/handoff/run-11-15.sh` carries the `WINEDLLOVERRIDES` wineopenxr fix; `probe-11-15-noxr.log` passes; the warm run reaches "host D3D12 device ready". The root-cause write-up is in `vl-main/handoff/README.md`.
 
 ---
 
@@ -116,8 +116,8 @@ The reviewer asked whether the errors indicate intent. I cannot establish intent
 - `AGENT-ROADMAP.md` — measurement/scope/handoff contract (new).
 - `AGENT-HANDOFF-2026-12-01-perf.md` — the audited handoff; table needs correction.
 - `AGENT-HANDOFF-2026-11-30.md` — box/paths/earlier history.
-- Run artifacts: `/home/montel/vl-main/logs/play-playtest-<stamp>-*.{log,report.txt,frametime.csv,framelog.csv}`.
-- Perf: `/home/montel/vl-main/handoff/profile/run1.*`.
-- Build: `/media/montel/Extreme SSD/Games/pt-artifact/victory-diag-korvax2/`.
+- Run artifacts: `$RUN_HOME/logs/play-playtest-<stamp>-*.{log,report.txt,frametime.csv,framelog.csv}`.
+- Perf: `$RUN_HOME/handoff/profile/run1.*`.
+- Build: `$ARTIFACTS/victory-diag-korvax2/`.
 - Tree: `$PROJECT/victory-run/korvax-tree`.
-- Run wrapper: `/home/montel/vl-main/handoff/run-11-15.sh`, `run-korvax.sh`.
+- Run wrapper: `$RUN_HOME/handoff/run-11-15.sh`, `run-korvax.sh`.

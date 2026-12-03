@@ -5,11 +5,11 @@ Verdict: **REJECTED.** Widening every victory.exe thread's CPU mask to 0-11 give
 ## 1. State
 - Tree: `$PROJECT/victory-run/korvax-tree`, korvax/main `d2e77a65`, clean. No code changed.
 - Build: `pt-artifact/victory-diag-korvax2/victory.exe`, sha256 `fe5ef118ad1f8052…` (full: fe5ef118ad1f80529ce0f4d5597bb53c37f8167570396a2ccfae201de8b728fb), stamp `8e009a9f (+uncommitted)` = d2e77a65 code.
-- Runner: GE-Proton11-15, prefix /home/montel/vl-main/prefix-GE-Proton11-15, cache-korvax. Defaults unchanged.
+- Runner: GE-Proton11-15, prefix $RUN_HOME/prefix-GE-Proton11-15, cache-korvax. Defaults unchanged.
 - CPU: i5-10400, 6 cores / 12 threads; logical CPU n and n+6 are SMT siblings.
 
 ## 2. Commands
-- One run per call: `/home/montel/vl-main/handoff/profile/ab-run.sh none|wide` (it launches `run-korvax.sh base` itself, in the background with stdin not a tty).
+- One run per call: `$RUN_HOME/handoff/profile/ab-run.sh none|wide` (it launches `run-korvax.sh base` itself, in the background with stdin not a tty).
   - `none`: leaves the title's masks untouched. `wide`: `taskset -a -pc 0-11 <game pid>` once in world. Wine processes are untouched in both arms; no perf.
   - In world = 6 frame lines in a row with ≥ `MIN_DRAWS` (4000) draws. Then SETTLE 45 s, HOLD 60 s, kill the exact game pid.
   - Under Wine the game's process comm is `main`, not `victory.exe`. The script finds it by command line (`victory\.exe run`, excluding `start.exe`) and requires exactly one.
@@ -33,7 +33,7 @@ VRAM: not in the report; not recorded.
 Valid runs only: none 12.47 / 13.18 / 13.07, mean **12.91** (sd 0.38, 77.5 ms). wide 13.53 / 13.16 / 12.89, mean **13.19** (sd 0.32, 75.8 ms). Δ **+0.29 fps** (−1.7 ms). Tails are the same: p99 130-141 vs 132-135. Order was A/B/A/B interleaved; both invalid runs were re-run in the same arm.
 
 ## 4. Evidence
-- Logs: `/home/montel/vl-main/logs/play-playtest-20261202-<stamp>-base.{log,report.txt,frametime.csv,framelog.csv}` for each stamp above.
+- Logs: `$RUN_HOME/logs/play-playtest-20261202-<stamp>-base.{log,report.txt,frametime.csv,framelog.csv}` for each stamp above.
 - Per-run artifacts and summary: `$PROJECT/victory-run/profile/ab-masks/` (`<tag>.masks-before/-after`, `.run.txt`, `.report.txt`, `.vmstat`, `.system-at-window` from 042105 on, `ab-summary.txt`).
 
 ## 5. Solid

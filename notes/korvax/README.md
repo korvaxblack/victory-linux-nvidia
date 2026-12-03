@@ -1,7 +1,7 @@
 # korvax fork notes
 
 Results from the RTX 5060 Ti 16 GB / i5-10400 box go here, on branch `korvax/main` of
-`$PROJECT` = the local project folder (the run box keeps these notes and the run tree there).
+Paths in these notes are placeholders, never a person's real paths: `$PROJECT` = the local project folder that holds this tree at `$PROJECT/victory-run/korvax-tree`; `$RUN_HOME` = the folder with the run box's `logs/` and `handoff/`; `$ARTIFACTS` = the folder with built `victory.exe` copies. Set them in your shell; `ab-run.sh` refuses to start without them.
 https://github.com/korvaxblack/victory-linux-nvidia (not to BoyfriendOfMandy's repo, and not using its CI builds).
 **Every agent: read `Contributors/CRITICAL-INFORMATION-CONTRIBUTORS.md` first, and push a note there when you finish.**
 Read `AGENT-ROADMAP.md` first (measurement contract, §0a), then the newest `AGENT-HANDOFF-*.md`.

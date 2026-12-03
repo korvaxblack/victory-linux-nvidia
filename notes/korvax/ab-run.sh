@@ -10,10 +10,10 @@
 set -u
 ARM="${1:-}"; case "$ARM" in none|wide) ;; thin3) export VICTORY_THIN_THREADS=3 ;; *) echo "usage: $0 none|wide|thin3" >&2; exit 2 ;; esac
 SETTLE="${SETTLE:-45}"; HOLD="${HOLD:-60}"
-PROJECT="${PROJECT:?set PROJECT to the local project folder}"
+: "${PROJECT:?set PROJECT to the local project folder}" "${RUN_HOME:?set RUN_HOME to the run folder (logs/, handoff/)}" "${ARTIFACTS:?set ARTIFACTS to the folder with the built victory.exe}"
 OUTDIR="$PROJECT/victory-run/profile/ab-masks"
 TREE="$PROJECT/victory-run/korvax-tree"
-mkdir -p "$OUTDIR"; cd /home/montel/vl-main/handoff || exit 1
+mkdir -p "$OUTDIR"; cd "$RUN_HOME/handoff" || exit 1
 gamepids() { for p in $(pgrep -f 'victory\.exe run'); do [ "$(cat /proc/$p/comm 2>/dev/null)" != start.exe ] && [ "$p" != $$ ] && echo "$p"; done; }
 [ -n "$(gamepids)" ] && { echo "a victory.exe is already running; close it first" >&2; exit 1; }
 TAG="$(date +%Y%m%d-%H%M%S)-$ARM"; O="$OUTDIR/$TAG"
@@ -23,7 +23,7 @@ say() { echo "$(date +%T) $*" | tee -a "$O.run.txt"; }
 ./run-korvax.sh base > "$O.console" 2>&1 &
 GAME=$!
 say "arm $ARM; game launched (wrapper pid $GAME); load the save, then do not touch anything"
-until LOG=$(find /home/montel/vl-main/logs -maxdepth 1 -name 'play-playtest-*.log' -newer "$MARK" | head -1); [ -n "$LOG" ]; do
+until LOG=$(find "$RUN_HOME/logs" -maxdepth 1 -name 'play-playtest-*.log' -newer "$MARK" | head -1); [ -n "$LOG" ]; do
   kill -0 "$GAME" 2>/dev/null || { say "game exited before writing a log"; exit 1; }; sleep 2
 done
 say "log $LOG"; echo "$LOG" > "$O.log-path"
@@ -51,7 +51,7 @@ cp "$REPORT" "$O.report.txt" 2>/dev/null || say "no report"
 rm -f "$MARK"
 
 python3 - "$ARM" "$LOG" "$O" "$TREE" >> "$O.run.txt" <<'PY'
-import csv, hashlib, re, subprocess, sys, collections
+import os, csv, hashlib, re, subprocess, sys, collections
 arm, log, o, tree = sys.argv[1:]
 base = log[:-4]
 rep = open(base + ".report.txt").read()
@@ -65,7 +65,7 @@ fl = [r for r in csv.DictReader(open(base + ".framelog.csv")) if end / 1e6 - 60 
 draws = sum(float(r["draws"]) * int(r["frames"]) for r in fl) / max(1, sum(int(r["frames"]) for r in fl))
 def dist(f):
     c = collections.Counter(l.split("\t")[2].strip() for l in open(f)); return dict(c)
-sha = hashlib.sha256(open("/media/montel/Extreme SSD/Games/pt-artifact/victory-diag-korvax2/victory.exe", "rb").read()).hexdigest()[:16]
+sha = hashlib.sha256(open(os.environ["ARTIFACTS"] + "/victory-diag-korvax2/victory.exe", "rb").read()).hexdigest()[:16]
 commit = subprocess.run(["git", "-C", tree, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
 row = dict(arm=arm, stamp=base.split("play-")[-1], ms=ms, fps=round(1000 / ms, 2), draws=round(draws),
            p50=q(.5), p95=q(.95), p99=q(.99), max=w[-1] / 1e3, over150=sum(f > 150e3 for f in w),
