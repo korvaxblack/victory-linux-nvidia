@@ -334,14 +334,14 @@ HZ = os.sysconf("SC_CLK_TCK")
 PID = 4242
 
 
-def make_proc(root, pid, tasks, cmdline=None):
-    """A synthetic /proc/<pid>: its command line (NUL-separated) and its tasks as (tid, name, ticks, run ns,
-    wait ns), schedstat left out where run is None."""
+def make_proc(root, pid, tasks, cmdline=None, comm="main"):
+    """A synthetic /proc/<pid>: its command line (NUL-separated), its name (`main`, as Wine names the title's
+    process) and its tasks as (tid, name, ticks, run ns, wait ns), schedstat left out where run is None."""
     base = os.path.join(root, str(pid))
     os.makedirs(os.path.join(base, "task"), exist_ok=True)
     if cmdline is not None:
         write(base, "cmdline", "\0".join(cmdline) + "\0")
-        write(base, "comm", "main\n")  # as Wine names it
+        write(base, "comm", comm + "\n")
     for tid, name, ticks, run_ns, wait_ns in tasks:
         task = os.path.join(base, "task", str(tid))
         os.makedirs(task)
@@ -500,10 +500,15 @@ class Threads(unittest.TestCase):
     def test_the_process_is_found_by_its_command_line_exactly_once(self):
         d, start, end = self.trees()
         env = clean_env(VL_PROC=start, VL_PROC_END=end, VL_RE=os.path.join(d, "kb"))
+        # start.exe, which Wine runs the title through, holds the same command line and waits: not the title.
+        make_proc(start, PID - 1, [], ["C:\\windows\\system32\\start.exe", "/exec", "Z:\\v\\victory.exe", "run",
+                                       "Z:\\t\\title.exe"], comm="start.exe")
+        run(["bash", os.path.join(HERE, "threads.sh"), "--dir", os.path.join(d, "s"), "--seconds", "0"], env, 0)
         make_proc(start, 5000, [], ["/proton/files/bin/wine", "Z:\\v\\victory.exe", "run", "Z:\\other.exe"])
         done = run(["bash", os.path.join(HERE, "threads.sh"), "--dir", os.path.join(d, "s"), "--seconds", "0"],
                    env, 1)
         self.assertIn("2 processes", done.stderr)
+        self.assertNotIn(str(PID - 1), done.stderr)
         empty = os.path.join(d, "empty")
         make_proc(empty, 1, [], ["/sbin/init"])
         done = run(["bash", os.path.join(HERE, "threads.sh"), "--dir", os.path.join(d, "s"), "--seconds", "0"],
