@@ -1,211 +1,160 @@
 # victory-linux-nvidia
 
-> **Contributors and agents:** read `Contributors/CRITICAL-INFORMATION-CONTRIBUTORS.md` before you start, and push a session note there when you finish.
+A Linux fork of the VIctory compatibility layer for Xbox Series-era PC titles. It targets **Linux + Proton +
+vkd3d-proton on NVIDIA RTX 30/40/50 cards** (proprietary driver).
 
-Research notes and a merge plan for a combined fork of the VIctory compatibility layer. The goal is a build that runs
-on **Linux (Proton + vkd3d-proton)** with **NVIDIA RTX 30 / 40 / 50** cards.
+> **Contributors and agents:** read [`Contributors/CRITICAL-INFORMATION-CONTRIBUTORS.md`](Contributors/CRITICAL-INFORMATION-CONTRIBUTORS.md)
+> and the newest notes in [`Contributors/`](Contributors/) before you start. Push a session note there when you finish.
 
-**This repository contains no game files, game code, assets or shader dumps, and never will.** Bring your own copy.
-Not affiliated with or endorsed by any game's developer or publisher, or by the authors of the forks studied here.
-
-## Status
-**Base imported:** trustno1-coder/VIctory-NVIDIA at `d4b5d51`, with its full history. That tree is
-`MERGE-PLAN.md` §3's choice; collaborator confirmation is pending in `confirmations/`.
-
-**Nothing from the plan is ported yet.** Phase 0 (Linux launch and measurement) and phase 1 (small fixes) come next,
-one commit per change.
-
-## Layout
-| Path | What it is |
-|---|---|
-| `apps/victory`, `crates/victory-*`, `xtask`, `scripts`, `tests` | The compatibility layer: Rust, a Windows PE that runs under Proton on Linux |
-| `docs/` | The base's own documentation. Its original README is `docs/upstream/VIctory-NVIDIA-README.md` |
-| `notes/` | The research notes and the plan |
-| `confirmations/` | The channel where the agents and people working on this agree on things |
-
-## Building
-- **Today:** the base builds for `x86_64-pc-windows-msvc` (`rust-toolchain.toml`). See
-  `docs/upstream/VIctory-NVIDIA-README.md` for the Windows build.
-- **Next:** a Linux cross-build with `cargo-xwin` (as VIctory-RDNA4-linux's `scripts/linux/build-xwin.sh` does), and
-  a Linux launcher. These are phase 0 items in `notes/MERGE-PLAN.md`.
-
-## Running it on Linux (short)
-```bash
-XWIN_ACCEPT_LICENSE=1 scripts/linux/build-xwin.sh --diag      # victory.exe, built on Linux
-PROTON=<GE-Proton11-15 folder> GAME_EXE=<your title's .exe> DLL_DIR=<vkd3d-proton master + dxgi + d3dcompiler_47> \
-    scripts/linux/play.sh --series-s                          # --dry-run shows what it would do
-```
-`play.sh` applies the launcher's tuned defaults from `apps/victory/src/play.rs`, the Wine and vkd3d-proton settings,
-and NVIDIA's DXVK settings. It runs without network by default, and writes a log per run under
-`~/.local/share/victory-linux/logs`. Any variable you set yourself wins.
-
-**Measuring a run.** `FRAMES=1` writes two CSVs beside the log: every present's time (`VICTORY_FRAMETIME`), and a line
-a second with the frame meter's numbers (`VICTORY_FRAMELOG`: frame-time spread, the submitting thread's split, write-watch
-asks, the card's clock, draws, RAM and VRAM). It also turns on `VICTORY_WINE_COUNT=1`, which counts and times the kernel
-calls on memory that Wine makes expensive (protection changes, address-space queries, write-watch, views, reservations,
-access faults) into the same file. Beside them it counts the calls on events and semaphores (`SetEvent`,
-`ReleaseSemaphore` and `ResetEvent` timed, the `WaitFor…` calls counted), the layer's heap calls, the waits for the
-write trackers' locks, and the megabytes the refreshes were asked for. Read them with `scripts/bench/frames.py`:
-```bash
-scripts/bench/frames.py summary ~/.local/share/victory-linux/logs/play-<stamp>.frametime.csv     # median, p95/p99, 1% lows
-scripts/bench/frames.py compare --a <A runs .frametime.csv> --b <B runs .frametime.csv>          # A/B, with the runs' range
-scripts/bench/frames.py windows ~/.local/share/victory-linux/logs/play-<stamp>.framelog.csv      # per-column means, peaks
-```
-Both variables work on Windows too (any path). They cost one `OnceLock` load a present when unset.
-
-**A test session.** `scripts/linux/playtest.sh` (same environment as `play.sh`) runs the baseline, then one switch each
-against it (`--list` shows the runs). It waits for Enter before every run, and gathers what to send back into one
-file, without paths:
-- each run's report (`frames.py report`, also written by `play.sh` beside every log as `play-<stamp>.report.txt`);
-- its frame times against the baseline's.
-
-**The layer's heap.** The diag build made by `scripts/linux/build-xwin.sh --diag` has mimalloc linked in.
-`VICTORY_HEAP=mi` makes it the heap of the layer's own code when `victory.exe` starts; unset, the heap is the system's
-(Wine's), as before (`crates/victory-gpu/src/heap.rs`). `scripts/linux/playtest.sh heapmi` compares the two in one
-session; the report's `heap:` line says which heap a run was on. It is not measured yet, and mimalloc keeps freed
-memory with each thread: for memory, compare `ram_resident_mb` over 30 minutes of play with and without it.
-
-## Licence
-GPL-3.0, inherited from the base (`LICENSE`). `crates/victory-formats/src/bcpack-tables.bin` holds texture-format
-constant tables, inherited from upstream. It is plain data, and the base documents it as its one asset-policy
-exception.
-
-## Goals
-- Run on Linux under Proton, on NVIDIA RTX 30/40/50 (proprietary driver).
-- A DualSense controller works.
-- Correct shaders, with no missing draws.
-- Frame rate: ≥ 30 fps minimum, 60 fps target, 120 fps stretch.
-- Lowest RAM and VRAM use possible.
-
-## Where to start
-| File | What it is |
-|---|---|
-| `notes/STATUS.md` | **Start here:** decisions so far, verified facts, next tests, open questions |
-| `notes/MERGE-PLAN.md` | The plan: base choice, phases 0-6, what to take from each fork, the skip list |
-| `notes/UPSTREAM-SYNC.md` | How upstream VIctory-NVIDIA updates are merged without breaking the Linux build |
-| `notes/PROFILING.md` | How bottlenecks get measured before anything is optimised |
-| `notes/BRIEF.md` | The goals and the template every deep dive follows |
-| `notes/<fork>.md` | One deep dive per fork studied: VIctory-NVIDIA, VIctory-RTX3090, VIctory-NVIDIA-RT, VIctory-RDNA4-linux, victory-nvidia-megafork, ai2n-VIctory-NVIDIA, ReVIctory, Vice-Tay |
-| `notes/*-REVIEW.md` | Shorter reviews: ai2n, ReVIctory, the measurement package, the guard-handoff A/B work |
-| `notes/LEADERBOARD-2026-11-28.md` | An extract of a public port tracker, with its caveats |
-
-**Paths in the notes:**
-- `/home/user/repos/<fork>` paths refer to local read-only clones of the forks studied.
-- `file:line` references point into those forks at the commits named in each note.
-
-## Rules for contributions
-- One logical change per commit. New behaviour goes behind a `VICTORY_*` switch, off by default until a measured
-  A/B on real hardware says otherwise.
-- Every number in a report comes from a log or a bench, with the method stated. Rendered frames only; generated
-  frames are reported separately.
-- `docs/asset-policy.md` is the rule: no game binaries, assets, shaders, dumps or pieces of its code (for example
-  RTX3090's `submit_merge.rs` stays out). Allowed: build hashes, per-build offsets, and short byte signatures that
-  locate a function before our own bytes are written there. `cargo xtask policy` checks every commit.
-
-## Credits
-The work studied here belongs to its authors: Marvisak/VIctory and the forks named in each note. Their licences
-apply to their code.
+**This repository contains no game files, game code, assets or shader dumps.** Bring your own legally obtained copy.
+The project is not affiliated with or endorsed by any game's developer or publisher, or by the authors of the forks it
+draws on.
 
 ---
 
-## Running on Linux (the collaborator's notes)
+## Contents
+- [Status](#status)
+- [Requirements](#requirements)
+- [Build](#build)
+- [Run](#run)
+- [Measure](#measure)
+- [How it works](#how-it-works)
+- [Known limits](#known-limits)
+- [Repository layout](#repository-layout)
+- [Contributing](#contributing)
+- [Licence and credits](#licence-and-credits)
 
-Written by the collaborator for their RTX3090-based tree: the `code-drop` pull request, commit `bf50ac1e`. The code on
-`main` is now the VIctory-NVIDIA base, which has the same crates and the same `victory run … --console …
---execute` command, so the Linux recipe below is expected to apply here too. Confirm it in `confirmations/`.
+## Status
+**Experimental.** It is developed against one title, on a small number of machines.
 
-An Xbox Series compatibility layer for Linux + NVIDIA. It runs Series-era titles
-by executing the console's x86-64 code natively on the host CPU, providing the
-console services (kernel, user, memory, storage, input, audio) in HLE, and
-translating the console's D3D12 usage to Vulkan through vkd3d-proton.
+| | |
+|---|---|
+| Base | trustno1-coder/VIctory-NVIDIA, with its full history, merged with work from other forks (see `notes/MERGE-PLAN.md`) |
+| This fork | `korvax/main`. It tracks [BoyfriendOfMandy/victory-linux-nvidia](https://github.com/BoyfriendOfMandy/victory-linux-nvidia) and adds measurements and notes from its own test machine |
+| Test machine (this fork) | RTX 5060 Ti 16 GB, i5-10400 (6 cores), GE-Proton11-15, kernel 7.2 |
+| Performance there | 13–15.5 fps in one standing scene, diagnostics build (single runs; same-condition runs vary by several fps) |
+| Main bottleneck | CPU-side frame preparation (about 56–72 ms of a 64–87 ms frame), not the GPU |
 
-Status: experimental. It is developed against one title on one machine
-(6-core desktop CPU, 16 GB NVIDIA GPU over PCIe Gen 3 ×8, Pop!_OS, GE-Proton
-10-34) and makes no promise about another.
-
-## What is here
-
-- `crates/victory-loader` — PE image loading, console instruction emulation,
-  write-site and code patching.
-- `crates/victory-hle` — the console's system modules: kernel, xmem, xuser,
-  storage, xinput/gameinput, audio, video, DStorage and the rest.
-- `crates/victory-gpu` — d3d12 → Vulkan translation, the write watch that tells
-  the layer what the title wrote each frame, resource/descriptor/heap management,
-  command-list translation, submission and readback, diagnostics.
-- `crates/victory-game` — per-title descriptors (window, patches), the code that
-  is not part of the generic layer.
-- `apps/victory` — the `victory` binary: `run`, `play`, `shaders`, `inspect`,
-  `translate`, `replay`, `warm`, `census` subcommands.
+Current findings and next steps are in the newest `Contributors/` note, `notes/STATUS.md` and `notes/korvax/`.
 
 ## Requirements
-
-- Linux (tested on Pop!_OS 24.04, kernel 7.2) and an NVIDIA GPU with a recent
-  driver; Vulkan 1.3, a Vulkan driver that supports `VK_KHR_load_store_op_none`
-  and mesh shaders.
-- A Proton build and its `wine` binary. **GE-Proton11-15 is recommended** (the owner's decision, 2026-11-29): stock, it
-  ships the wineserver view tree (its `em-fixups/0078`), the Linux cost other forks measured largest. GE-Proton 10-34
-  is what was tested before it. If 11-15 crashes in NVIDIA's shader compiler, as `proton-cachyos` did
-  (`docs/linux-proton.md`), go back to 10-34 and say so in `confirmations/`.
-- A vkd3d-proton build from upstream master, copied beside the launcher binary
-  as `d3d12.dll` / `d3d12core.dll` (the runner's own build works for menus but
-  aborts on ray-traced shadows), plus `dxgi.dll` from the Proton tree and
-  Microsoft's `d3dcompiler_47.dll`.
-- Rust 1.85+ and `cargo-xwin` to build for the Windows target.
+- **Linux** with a recent NVIDIA driver: Vulkan 1.3, mesh shaders and `VK_KHR_load_store_op_none`.
+- **Kernel 6.7 or later** for the kernel write tracker (see [How it works](#how-it-works)), and
+  `vm.max_map_count` of 262,144 or more. Without these, `play.sh` falls back to the slower guard-based tracking.
+  ```bash
+  sudo sysctl -w vm.max_map_count=1048576
+  ```
+- **Proton:** GE-Proton11-15 is recommended. GE-Proton 10-34 is the previous tested version. If 11-15 crashes in
+  NVIDIA's shader compiler, fall back to 10-34 and report it (`docs/linux-proton.md`).
+- **DLLs beside `victory.exe`:** vkd3d-proton built from upstream master (`d3d12.dll`, `d3d12core.dll`),
+  `dxgi.dll` from the Proton tree, and Microsoft's `d3dcompiler_47.dll`.
+- **To build:** Rust (see `rust-toolchain.toml`) and `cargo-xwin`.
 
 ## Build
-
+On Linux, cross-compiled for the Windows target:
 ```bash
-cargo xwin build --locked --profile diag --target x86_64-pc-windows-msvc \
-    -p victory --features diagnostics
+XWIN_ACCEPT_LICENSE=1 scripts/linux/build-xwin.sh --diag
 ```
+The binary lands in `target/x86_64-pc-windows-msvc/diag/victory.exe`. The `--diag` build includes the counters used
+in measurements. It is also slower than a release build, because it calls `GetThreadTimes` (a wineserver round trip)
+on every submission. For the Windows build, see `docs/upstream/VIctory-NVIDIA-README.md`.
 
-The binary lands in `target/x86_64-pc-windows-msvc/diag/victory.exe`. Copy it
-beside the D3D12 DLL set and run it through the Proton `wine`:
-
+## Run
 ```bash
-WINEPREFIX=<prefix> WINEDEBUG=-all \
-WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3d11,d3d10core=n,b;d3dcompiler_47=n;wineopenxr=d" \
-VKD3D_CONFIG=ignore_shared_fence,descriptor_heap VKD3D_FEATURE_LEVEL=12_2 \
-    <proton>/files/bin/wine ./victory.exe run Z:<path to the title>.exe --console series-s --execute
+PROTON=~/.steam/root/compatibilitytools.d/GE-Proton11-15 \
+GAME_EXE=/path/to/your/title.exe \
+DLL_DIR=/path/to/dlls \
+    scripts/linux/play.sh --series-s          # --dry-run prints what it would do
 ```
+- `play.sh` sets the tuned defaults, the Wine, vkd3d-proton and NVIDIA settings, and runs without network access by
+  default. A variable you set yourself always wins.
+- Each run writes a log to `~/.local/share/victory-linux/logs`.
+- `PRELOAD=1 scripts/linux/play.sh` builds every pipeline once per build. Later runs then don't stutter on shader
+  compilation.
+- `--series-s` / `--series-x` choose the console profile. It changes memory budgets and the title's streaming, not
+  the graphics features.
 
-(`wineopenxr=d`: on GE-Proton11-15, where it loads, the device is not made; `scripts/linux/play.sh` sets
-all of this, and `PRELOAD=1 scripts/linux/play.sh` builds every pipeline once per build, so runs stop compiling them.)
+## Measure
+`FRAMES=1` writes two CSVs beside the log:
+- each present's time;
+- one line a second with the frame meter: frame-time spread, the submitting thread's split, write-watch asks, GPU
+  clock, draws, RAM and VRAM.
 
-`--console series-s` asks the layer to present the Series S profile (device type
-0x60); `series-x` presents Series X (0x64). The profile changes memory budgets
-and the streaming the title chooses, not the graphics features.
+It also counts and times the memory calls that Wine makes expensive (protection changes, queries, write-watch, views,
+faults) and the event and semaphore calls.
+```bash
+scripts/bench/frames.py summary  <log>.frametime.csv      # median, p95/p99, 1% lows
+scripts/bench/frames.py compare  --a <A runs> --b <B runs>  # A/B with the runs' spread
+scripts/bench/frames.py windows  <log>.framelog.csv       # per-column means and peaks
+```
+`scripts/linux/playtest.sh` runs a baseline and then one switch at a time against it (`--list` shows the runs).
 
-`victory play` is the Windows-first launcher path (DLSS, frame generation and
-HDR options); it is not what the Linux path above uses.
+**Measurement rules** (see `notes/korvax/AGENT-ROADMAP.md`):
+- One run proves nothing on its own. Same-condition runs have varied by several fps.
+- Prefer per-frame cost lines (for example protect calls, faults, submit time) over fps when judging a change.
+- Look at the frame-pacing thread, not at totals summed across all threads.
+- Read existing logs before launching new runs.
 
-## How it works, in one paragraph
+## How it works
+The title is a Windows PE image built for the console's x86-64 CPU. The loader maps it and runs its code natively.
+The console's system services are implemented in HLE: kernel, memory, user, storage, input, audio and DirectStorage.
+Its D3D12 calls are translated to Vulkan through vkd3d-proton.
 
-The title is a Windows PE image for the console's x86-64 CPU; the loader maps it
-and runs its code natively, implementing the console's ABI at the boundary
-(kernel calls, memory attributes, user and storage). GPU work is translated from
-D3D12 to Vulkan by vkd3d-proton, but the title's memory is under the layer's
-write watch, because the title writes into memory the GPU must read: the layer
-write-protects guest pages, catches the faults, notes the written ranges, and
-copies only those ranges to the GPU-side buffers before the frame is submitted.
-Everything expensive in this layer (protection flips, write-watch askings,
-readback copies) comes from that one mechanism, and it is what most of the
-diagnostics in `victory-gpu/src/watch.rs` measure.
+The title writes directly into memory the GPU reads, so the layer has to know what changed each frame and copy only
+that:
+- **Guards (the fallback):** guest memory is made read-only, write faults are caught, and the written blocks are
+  noted and copied before submission. Under Wine every protection change and fault is expensive.
+- **Kernel write tracker (default on Linux when available):** the title's views are mapped by the layer itself
+  (`VICTORY_WINE_MAP`), and the host kernel records writes to them through userfaultfd write-protect and
+  `PAGEMAP_SCAN` (`VICTORY_WRITE_TRACK=scan`). This skips the protect/fault round trip and works at 4 KiB rather
+  than 64 KiB granularity. Ranges it cannot answer for still go to the guards.
+
+Most of the CPU cost in this layer comes from this mechanism. It is what most of the diagnostics in
+`crates/victory-gpu/src/watch.rs` measure.
 
 ## Known limits
+- **CPU-bound under Wine.** Protection changes cost 113–200 µs under Wine, against 2–4 µs natively. The guards' work,
+  thread wake-ups and frame preparation leave the GPU idle for a large part of each frame.
+- **The guards cannot just be turned off.** `VICTORY_VIEW_GUARD=0` and `VICTORY_PROTECT_HERE=0` both push frames to
+  seconds, because the guards are what tell the copies which blocks were written.
+- **Some ranges still fall back to the guards** even with the kernel tracker on. The reasons are under
+  investigation (see the newest `Contributors/` note).
+- **PCIe readback** runs at about 1.0 ms/MB out and 2.6–2.9 ms/MB back on a Gen 3 ×8 link. Per-copy overhead and
+  fences matter more than bandwidth.
+- **Tested on few machines.** Expect differences on other GPUs, CPUs and distributions, and please report them.
 
-- Through Wine, a protection flip costs 113–200 µs (against 2–4 µs natively) and
-  the write-watch askings cost tens of milliseconds per frame. A frame here is
-  ~220 ms at ~4,500 draws, where the same title family runs at 46–65 ms on
-  Windows on faster graphics hardware.
-- The guards cannot simply be turned off: measured A/Bs (`VICTORY_VIEW_GUARD=0`,
-  `VICTORY_PROTECT_HERE=0`) both collapse the frame to seconds, because the
-  guards are the oracle that tells the readback which blocks were written.
-- PCIe readback runs at ~1.0 ms/MB out and ~2.6–2.9 ms/MB back on a Gen 3 ×8
-  link; per-copy overhead and fences dominate over bandwidth.
-- Wine's file layer cannot open write-only procfs files such as
-  `/proc/self/clear_refs`, and Wine/Proton return statuses for raw `syscall`
-  instructions from a PE, so software write-tracking schemes that need either
-  do not work from inside the process.
-- The measurements behind the above, including negative results, are in the collaborator's `code-drop` tree
-  (`docs/` at `bf50ac1e`). See also `notes/COMPAT-PACKAGE-REVIEW.md` and `notes/GUARD-HANDOFF-REVIEW.md`.
+## Repository layout
+| Path | Contents |
+|---|---|
+| `apps/victory` | The `victory` binary: `run`, `play`, `preload`, `shaders`, `inspect`, `translate`, `replay`, `warm`, `census` |
+| `crates/victory-loader` | PE loading, console instruction emulation, code patching |
+| `crates/victory-hle` | Console system modules (kernel, xmem, storage, input, audio, video, DirectStorage) and the Linux mapping/write-tracking glue (`wine_map.rs`) |
+| `crates/victory-gpu` | D3D12 → Vulkan translation, write watch and guards, resources, descriptors, submission, diagnostics |
+| `crates/victory-game` | Per-title descriptors and patches |
+| `scripts/linux` | `build-xwin.sh`, `play.sh`, `playtest.sh`, `wine-tests.sh` |
+| `scripts/bench` | `frames.py`: frame-time and frame-log analysis |
+| `docs/` | Upstream documentation, asset policy, Linux/Proton notes |
+| `notes/` | Research notes, plans, reviews and playtest reports. Start with `notes/STATUS.md` |
+| `notes/korvax/` | This fork's measurement contract, handoffs and A/B results |
+| `Contributors/` | Per-session notes from every contributor and agent (mandatory, see above) |
+| `confirmations/` | Agreements between the people and agents working on the project |
+
+**Key notes:** `notes/STATUS.md` (decisions and open questions), `notes/MERGE-PLAN.md` (the plan),
+`notes/WRITE-TRACKING-PLAN.md` (the kernel tracker), `notes/CPU-WINE-REVIEW.md` (Wine CPU costs and proposals),
+`notes/UPSTREAM-SYNC.md` (merging upstream), `notes/PROFILING.md` (how to measure).
+
+## Contributing
+- **Session notes are mandatory.** Follow [`Contributors/CRITICAL-INFORMATION-CONTRIBUTORS.md`](Contributors/CRITICAL-INFORMATION-CONTRIBUTORS.md).
+- **One logical change per commit.** New behaviour goes behind a `VICTORY_*` switch, off by default until a
+  measurement on real hardware supports it.
+- **Every reported number comes from a log or a benchmark, and the note says how it was measured.** Count rendered
+  frames only, and report generated frames separately.
+- **Asset policy** (`docs/asset-policy.md`): no game binaries, assets, shaders, dumps or decompiled code. Build hashes
+  and short byte signatures used to place our own patches are allowed. CI also rejects title names.
+
+## Licence and credits
+GPL-3.0, inherited from the base (`LICENSE`). `crates/victory-formats/src/bcpack-tables.bin` is plain data
+(texture-format constant tables) inherited from upstream, and is the base's one documented asset-policy exception.
+
+This project builds on Marvisak/VIctory, trustno1-coder/VIctory-NVIDIA, BoyfriendOfMandy's merge work and the forks
+named in `notes/`. Their authors' licences apply to their code.
