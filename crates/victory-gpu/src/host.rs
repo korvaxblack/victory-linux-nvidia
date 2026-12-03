@@ -11161,6 +11161,7 @@ fn submit_split_line(frames: f64) -> ([f64; 16], f64) {
         );
     }
     aside::log(frames);
+    crate::descriptor::host::at_once_log(frames);
     (ms, after)
 }
 

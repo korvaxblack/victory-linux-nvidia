@@ -1624,6 +1624,147 @@ fn host_texture_left_out() {
     });
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`textures_at_once`], for its thread only.
+    static TEST_TEXTURES_AT_ONCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a round of the heaps' records that wrote slots whose textures
+/// wait for the pass over textures picked by index asks for a pass as it
+/// ends, run by the next list that picks views of the heap
+/// (`VICTORY_TEXTURES_AT_ONCE`, on; `0`: the slots wait for the next pass of
+/// the frame's, as before).
+///
+/// The pass runs twice a frame (and before bakes): early, at the frame's
+/// first draw (`VICTORY_EARLY_TEXTURES_MS`), and with the first list that
+/// picks views of the heap (`crate::draw` `heap_buffers`). A slot the title
+/// wrote after both is queued and waits for the next frame's: its texture
+/// is made, staged and uploaded a frame or more late, while the frame's
+/// lists read whatever the slot shows meanwhile (the grey stand-in, or a
+/// host texture without its bytes). The title fills a small texture's
+/// memory, writes its view into a slot and draws with it in the same frame.
+/// ReVIctory counted 23,703 such slots in a recording, written about 40 %
+/// into a frame and shown 26 ms later in the mean. Here there is no thread
+/// of its own for the pass (ReVIctory's uploads go by the copy queue
+/// ahead): the pass is run, with a budget of its own ([`AT_ONCE_BUDGET`]),
+/// in the next list that picks views of the heap, whose upload stands
+/// before its draws. A list submitted ahead of that one reads the slot as
+/// it reads one a frame's pass made: the host texture before its upload.
+///
+/// What it costs: a pass more for each round that wrote such slots after
+/// the frame's passes, all those asked before it begins taken by one, on
+/// the recording thread of the list that runs it. What a pass does for a
+/// slot is done once either way, only sooner; the more is what a pass does
+/// before its slots (the queue's census, the slots flipped and remade).
+///
+/// Ported from ReTerryDavis/ReVIctory dddc21cb (zeex64, GPL-3.0), merged as
+/// 7d5239e6. ReVIctory review 2026-12-02.
+pub(crate) fn textures_at_once() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TEXTURES_AT_ONCE.get() {
+        return on;
+    }
+    crate::toggled!("VICTORY_TEXTURES_AT_ONCE")
+}
+
+/// The milliseconds and bytes a pass asked for by a round
+/// ([`textures_at_once`]) may take: the newest slots are taken first, and
+/// a round writes some tens of them; a backlog goes on with the frame's
+/// passes, as before.
+pub(crate) const AT_ONCE_BUDGET: (u64, u64) = (4, 32 << 20);
+
+/// Slots written that wait for a texture pass since the last round of the
+/// heaps' records ended, the rounds that asked for a pass for such slots,
+/// and the last of those a pass has begun since ([`textures_at_once`]).
+pub(crate) struct AtOnce {
+    fresh: std::sync::atomic::AtomicU64,
+    asked: std::sync::atomic::AtomicU64,
+    served: std::sync::atomic::AtomicU64,
+}
+
+impl AtOnce {
+    pub(crate) const fn new() -> Self {
+        AtOnce {
+            fresh: std::sync::atomic::AtomicU64::new(0),
+            asked: std::sync::atomic::AtomicU64::new(0),
+            served: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// A slot was written that waits for the next texture pass.
+    pub(crate) fn written(&self) {
+        self.fresh
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A round is over: it asks for a pass if slots were written that wait
+    /// since the last one ended (`on`); how many. What was written with the
+    /// switch off is not asked for when it is on again.
+    pub(crate) fn round_over(&self, on: bool) -> Option<u64> {
+        let n = self.fresh.swap(0, std::sync::atomic::Ordering::AcqRel);
+        (on && n > 0).then(|| {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            n
+        })
+    }
+
+    /// A texture pass begins: it takes every slot due, those asked for so
+    /// far among them.
+    pub(crate) fn pass_begins(&self) {
+        let asked = self.asked.load(std::sync::atomic::Ordering::Acquire);
+        self.served
+            .fetch_max(asked, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Whether a pass was asked for that none has begun since: true for one
+    /// caller, which runs it.
+    pub(crate) fn claim(&self) -> bool {
+        let asked = self.asked.load(std::sync::atomic::Ordering::Acquire);
+        self.served
+            .fetch_max(asked, std::sync::atomic::Ordering::AcqRel)
+            < asked
+    }
+}
+
+/// [`AtOnce`] of the view heaps.
+pub(crate) static AT_ONCE: AtOnce = AtOnce::new();
+
+/// Since the last frame line: rounds that asked for a pass, the slots they
+/// asked for, and the passes run for them ([`textures_at_once`]).
+pub(crate) static AT_ONCE_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether a write of a slot leaves it waiting for the next texture pass:
+/// a texture view the queue keeps (`keeps`), written (not made by a draw
+/// or a pass: `seen`), due at once (`due` 0: not a table's lately).
+fn waits_for_pass(keeps: bool, seen: bool, due: u64) -> bool {
+    keeps && !seen && due == 0
+}
+
+/// A round of the heaps' records is over (`super::sync_heaps`): where slots
+/// were written that wait for a texture pass, one is asked for
+/// ([`textures_at_once`]).
+pub(crate) fn round_over() {
+    if let Some(n) = AT_ONCE.round_over(textures_at_once()) {
+        AT_ONCE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        AT_ONCE_STATS[1].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// For the frame-rate line.
+pub(crate) fn at_once_log(frames: f64) {
+    let [rounds, slots, passes] = AT_ONCE_STATS
+        .each_ref()
+        .map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if rounds > 0.0 {
+        tracing::info!(
+            "texture passes asked for as slots were written (VICTORY_TEXTURES_AT_ONCE), per frame: {rounds:.2} rounds of the heaps' \
+             records asked for {slots:.1} slots, {passes:.2} passes run for them"
+        );
+    }
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -2180,6 +2321,10 @@ impl QueueBatch {
             match op {
                 QueueOp::Write { index, frame, due, seen } => {
                     textures.written(index, frame, due, seen);
+                    // (Counted as it is in the queue: [`textures_at_once`].)
+                    if waits_for_pass(true, seen, due) {
+                        AT_ONCE.written();
+                    }
                 }
                 QueueOp::RemoveIf { index, write } => {
                     textures.done(index, write);
@@ -4233,6 +4378,9 @@ impl HostHeap {
                 0
             };
             textures.written(index, frame, due, seen);
+            if waits_for_pass(keeps, seen, due) {
+                AT_ONCE.written();
+            }
         } else {
             textures.remove(index);
         }
@@ -10440,5 +10588,534 @@ mod standin_tests {
         assert!(standin_opaque());
         assert_eq!(neutral_row(standin_opaque()), new);
         TEST_STANDIN_OPAQUE.set(None);
+    }
+}
+
+/// `VICTORY_TEXTURES_AT_ONCE` ([`textures_at_once`]; ReVIctory dddc21cb,
+/// ReVIctory review 2026-12-02): when a slot written into the view heap has
+/// its texture made and uploaded, and which frame's submission first sees
+/// it, before and now. The queue is the code's ([`TextureQueue`]), and so
+/// are the asks ([`AtOnce`]) and what is counted ([`waits_for_pass`]); what
+/// the model does around them is what `State::early_textures`,
+/// `State::heap_buffers`, `State::heap_textures` and `super::sync_heaps` do,
+/// step by step.
+#[cfg(test)]
+mod textures_at_once_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A seeded xorshift.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// `QueueBatch::apply` before (the count of [`AtOnce`] added since).
+    fn old_apply(batch: &mut QueueBatch, textures: &mut TextureQueue) {
+        batch.seen_bits = 0;
+        for op in batch.ops.drain(..) {
+            match op {
+                QueueOp::Write {
+                    index,
+                    frame,
+                    due,
+                    seen,
+                } => {
+                    textures.written(index, frame, due, seen);
+                }
+                QueueOp::RemoveIf { index, write } => {
+                    textures.done(index, write);
+                }
+            }
+        }
+    }
+
+    /// A batch of writes and removals puts into the queue what it did
+    /// before: the same slots due, with the same writes, in the same order,
+    /// and the same census, over 3,000 random batches.
+    #[test]
+    fn a_batch_puts_in_the_queue_what_it_did_before() {
+        let mut rng = Rng(0x0DDC_21CB_7D52_39E6);
+        for case in 0..3000 {
+            let (mut old, mut now) = (TextureQueue::default(), TextureQueue::default());
+            for _ in 0..1 + rng.below(4) {
+                let ops: Vec<QueueOp> = (0..1 + rng.below(40))
+                    .map(|_| {
+                        let index = rng.below(16) as u32;
+                        if rng.below(4) == 0 {
+                            let write = rng.below(48);
+                            QueueOp::RemoveIf { index, write }
+                        } else {
+                            let frame = rng.below(8);
+                            let due = [0, 0, 0, frame + 5][rng.below(4) as usize];
+                            let seen = rng.below(3) == 0;
+                            QueueOp::Write { index, frame, due, seen }
+                        }
+                    })
+                    .collect();
+                old_apply(&mut QueueBatch { ops: ops.clone(), seen_bits: !0 }, &mut old);
+                QueueBatch { ops, seen_bits: !0 }.apply(&mut now);
+            }
+            for frame in [0, 4, 9, u64::MAX] {
+                assert_eq!(now.due(frame, usize::MAX), old.due(frame, usize::MAX), "case {case}");
+                assert_eq!(now.census(frame), old.census(frame), "case {case}");
+            }
+        }
+    }
+
+    /// A round asks for one pass however many slots it wrote, none where it
+    /// wrote none, and none for what was written with the switch off; a
+    /// pass asked for is run once, and not after a pass begun since; what
+    /// is counted is a texture slot written and due at once.
+    #[test]
+    fn a_round_that_wrote_waiting_slots_asks_for_one_pass() {
+        let at_once = AtOnce::new();
+        assert_eq!(at_once.round_over(true), None);
+        assert!(!at_once.claim());
+        (0..17).for_each(|_| at_once.written());
+        assert_eq!(at_once.round_over(true), Some(17));
+        assert_eq!(at_once.round_over(true), None);
+        assert!(at_once.claim());
+        assert!(!at_once.claim());
+        // Asked twice before a pass: one pass.
+        at_once.written();
+        assert_eq!(at_once.round_over(true), Some(1));
+        at_once.written();
+        assert_eq!(at_once.round_over(true), Some(1));
+        assert!(at_once.claim() && !at_once.claim());
+        // A pass of the frame's began after the ask: none more.
+        at_once.written();
+        assert_eq!(at_once.round_over(true), Some(1));
+        at_once.pass_begins();
+        assert!(!at_once.claim());
+        // Off: not asked, then or after.
+        (0..3).for_each(|_| at_once.written());
+        assert_eq!(at_once.round_over(false), None);
+        assert_eq!(at_once.round_over(true), None);
+        assert!(!at_once.claim());
+        // Kept, written, due at once: waits; a table's (due later), one a
+        // draw or pass made, one leaving the queue: does not.
+        assert!(waits_for_pass(true, false, 0));
+        assert!(!waits_for_pass(true, false, 7));
+        assert!(!waits_for_pass(true, true, 0));
+        assert!(!waits_for_pass(false, false, 0));
+        TEST_TEXTURES_AT_ONCE.set(Some(false));
+        assert!(!textures_at_once());
+        TEST_TEXTURES_AT_ONCE.set(Some(true));
+        assert!(textures_at_once());
+        TEST_TEXTURES_AT_ONCE.set(None);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Ev {
+        /// A round of the heaps' records that writes this many slots, never
+        /// written before, with views of textures that wait.
+        Round(u32),
+        /// A draw of a list with the view heap set (`State::early_textures`).
+        Draw(usize),
+        /// A list's first shader that picks views of the heap
+        /// (`State::heap_buffers`).
+        Pick(usize),
+        Submit(usize),
+        /// A frame begins (`crate::frame::current`).
+        Frame,
+    }
+
+    /// The code the model runs: before; now, the switch off or on; and two
+    /// that are broken on purpose (the negative controls): the frame's
+    /// passes do not take what was asked for, and a round asks before what
+    /// it writes is counted.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Way {
+        Old,
+        Now(bool),
+        NoServe,
+        AskFirst,
+    }
+
+    #[derive(Default, Debug, PartialEq)]
+    struct Trace {
+        /// After every event: the queue's slots due, with their writes.
+        due: Vec<Vec<(u32, u64)>>,
+        /// By slot: the event at which a pass took it, and the list whose
+        /// steps upload it.
+        served: HashMap<u32, (usize, usize)>,
+        /// By slot: the frame of the first submission that sees its texture.
+        seen: HashMap<u32, u64>,
+    }
+
+    struct Model {
+        way: Way,
+        q: TextureQueue,
+        at_once: AtOnce,
+        frame: u64,
+        /// `State::early_textures`' frame, and `HostHeap::buffer_frame`.
+        early_frame: u64,
+        buffer_frame: u64,
+        next_slot: u32,
+        /// Slots uploaded in each list not submitted yet.
+        uploads: HashMap<usize, Vec<u32>>,
+        trace: Trace,
+        /// The rounds: their event and slots.
+        rounds: Vec<(usize, Vec<u32>)>,
+        asks: usize,
+        asked_passes: usize,
+        /// Passes asked for that found nothing due.
+        empty: usize,
+    }
+
+    impl Model {
+        fn new(way: Way) -> Self {
+            Model {
+                way,
+                q: TextureQueue::default(),
+                at_once: AtOnce::new(),
+                frame: 1,
+                early_frame: u64::MAX,
+                buffer_frame: u64::MAX,
+                next_slot: 0,
+                uploads: HashMap::new(),
+                trace: Trace::default(),
+                rounds: Vec::new(),
+                asks: 0,
+                asked_passes: 0,
+                empty: 0,
+            }
+        }
+
+        fn on(&self) -> bool {
+            matches!(self.way, Way::Now(true) | Way::NoServe | Way::AskFirst)
+        }
+
+        /// `State::heap_textures` in list `list`, without budgets: it takes
+        /// every slot due, staged and uploaded in the list.
+        fn pass(&mut self, list: usize, e: usize, asked: bool) {
+            if !matches!(self.way, Way::Old | Way::NoServe) {
+                self.at_once.pass_begins();
+            }
+            let due = self.q.due(self.frame, usize::MAX);
+            if asked && due.is_empty() {
+                self.empty += 1;
+            }
+            for (index, write) in due {
+                self.q.done(index, write);
+                self.trace.served.insert(index, (e, list));
+                self.uploads.entry(list).or_default().push(index);
+            }
+        }
+
+        /// `super::sync_heaps` writing `n` slots (`HostHeap::mirror`, the
+        /// queue's part: `queue_texture_inner`), then [`round_over`].
+        fn round(&mut self, e: usize, n: u32) {
+            let on = self.on();
+            if self.way == Way::AskFirst && self.at_once.round_over(on).is_some() {
+                self.asks += 1;
+            }
+            let slots: Vec<u32> = (0..n).map(|k| self.next_slot + k).collect();
+            self.next_slot += n;
+            for &index in &slots {
+                self.q.written(index, self.frame, 0, false);
+                if self.way != Way::Old && waits_for_pass(true, false, 0) {
+                    self.at_once.written();
+                }
+            }
+            if !matches!(self.way, Way::Old | Way::AskFirst)
+                && self.at_once.round_over(on).is_some()
+            {
+                self.asks += 1;
+            }
+            self.rounds.push((e, slots));
+        }
+
+        /// `State::early_textures`: the early pass at the frame's first draw.
+        fn draw(&mut self, i: usize, e: usize) {
+            if std::mem::replace(&mut self.early_frame, self.frame) != self.frame {
+                self.pass(i, e, false);
+            }
+        }
+
+        /// `State::heap_buffers` before, its texture part: the frame's pass
+        /// in the list that begins the frame's pass over the heap.
+        fn old_heap_buffers(&mut self, i: usize, e: usize) {
+            if std::mem::replace(&mut self.buffer_frame, self.frame) == self.frame {
+                return;
+            }
+            self.pass(i, e, false);
+        }
+
+        /// `State::heap_buffers` now: and in another list, a pass a round
+        /// asked for, if none has begun since.
+        fn heap_buffers(&mut self, i: usize, e: usize) {
+            if std::mem::replace(&mut self.buffer_frame, self.frame) == self.frame {
+                if self.on() && self.at_once.claim() {
+                    self.asked_passes += 1;
+                    self.pass(i, e, true);
+                }
+                return;
+            }
+            self.pass(i, e, false);
+        }
+
+        fn apply(&mut self, e: usize, ev: Ev) {
+            match ev {
+                Ev::Round(n) => self.round(e, n),
+                Ev::Draw(i) => self.draw(i, e),
+                Ev::Pick(i) if self.way == Way::Old => self.old_heap_buffers(i, e),
+                Ev::Pick(i) => self.heap_buffers(i, e),
+                Ev::Submit(i) => {
+                    for index in self.uploads.remove(&i).unwrap_or_default() {
+                        self.trace.seen.entry(index).or_insert(self.frame);
+                    }
+                }
+                Ev::Frame => self.frame += 1,
+            }
+            self.trace.due.push(self.q.due(self.frame, usize::MAX));
+        }
+    }
+
+    fn run(way: Way, events: &[Ev]) -> Model {
+        let mut model = Model::new(way);
+        for (e, &ev) in events.iter().enumerate() {
+            model.apply(e, ev);
+        }
+        model
+    }
+
+    /// Frames of lists: each list draws, picks views of the heap, or both,
+    /// and is submitted in its frame; the lists' threads interleaved at
+    /// random, rounds of the heaps' records between them. A last frame
+    /// whose list draws and picks takes what is left.
+    fn events(seed: u64) -> Vec<Ev> {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0xD1B5_4A32_D192_ED03));
+        let mut out = Vec::new();
+        let mut next = 0;
+        for _ in 0..1 + rng.below(4) {
+            let mut own: Vec<Vec<Ev>> = (0..1 + rng.below(6))
+                .map(|_| {
+                    let i = next;
+                    next += 1;
+                    let mut e = match rng.below(4) {
+                        0 => vec![Ev::Draw(i)],
+                        1 => vec![Ev::Pick(i)],
+                        _ => vec![Ev::Draw(i), Ev::Pick(i)],
+                    };
+                    e.push(Ev::Submit(i));
+                    e.reverse();
+                    e
+                })
+                .collect();
+            let mut rounds = 1 + rng.below(4);
+            while own.iter().any(|e| !e.is_empty()) || rounds > 0 {
+                if rounds > 0 && rng.below(3) == 0 {
+                    rounds -= 1;
+                    out.push(Ev::Round(rng.below(4) as u32));
+                    continue;
+                }
+                let live: Vec<usize> = (0..own.len()).filter(|&k| !own[k].is_empty()).collect();
+                if let Some(&k) = live.get(rng.below(live.len().max(1) as u64) as usize) {
+                    out.extend(own[k].pop());
+                }
+            }
+            out.push(Ev::Frame);
+        }
+        out.extend([Ev::Draw(next), Ev::Pick(next), Ev::Submit(next)]);
+        out
+    }
+
+    /// The first event after `r` where a pass runs: before, a frame's first
+    /// draw or first list that picks views of the heap; now, any list's
+    /// first shader that picks them too.
+    fn first_pass_after(events: &[Ev], r: usize, now: bool) -> Option<usize> {
+        let mut seen = (false, false);
+        for (e, ev) in events.iter().enumerate() {
+            let pass = match ev {
+                Ev::Frame => {
+                    seen = (false, false);
+                    false
+                }
+                Ev::Draw(_) => !std::mem::replace(&mut seen.0, true),
+                Ev::Pick(_) => !std::mem::replace(&mut seen.1, true) || now,
+                _ => false,
+            };
+            if pass && e > r {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    /// Over fixed frames and 4,000 random ones, after every event:
+    /// - off, the queue, which list uploads each slot and which frame's
+    ///   submission first sees it are those before, to the last;
+    /// - before, a slot a round wrote is taken by the next pass of a
+    ///   frame's (its first draw, its first list that picks views of the
+    ///   heap); now by the first list after the round that picks them, if
+    ///   that comes first: then in that list, and seen by a submission of
+    ///   the same frame or an earlier one, never a later (an earlier one
+    ///   for a slot written after the frame's passes), else as before;
+    /// - now, a pass is asked for at most once a round, and every pass
+    ///   asked for finds slots to take;
+    /// - broken on purpose, frame's passes that do not take what was asked
+    ///   for leave passes asked for that find nothing, and a round that
+    ///   asks before what it writes is counted leaves slots for later.
+    #[test]
+    fn slots_written_after_the_frames_passes_are_made_by_the_next_list_that_picks() {
+        use Ev::*;
+        let fixed = vec![
+            // Written after the frame's passes; a list picks after it: the
+            // same frame, not the next.
+            vec![
+                Draw(0),
+                Pick(0),
+                Round(2),
+                Pick(1),
+                Submit(1),
+                Submit(0),
+                Frame,
+                Draw(2),
+                Pick(2),
+                Submit(2),
+            ],
+            // No list picks after it: the next frame's early pass, as before.
+            vec![
+                Draw(0),
+                Pick(0),
+                Round(2),
+                Submit(0),
+                Frame,
+                Draw(1),
+                Pick(1),
+                Submit(1),
+            ],
+            // Written before the frame's passes: as before.
+            vec![
+                Round(3),
+                Draw(0),
+                Pick(1),
+                Pick(0),
+                Submit(0),
+                Submit(1),
+                Frame,
+                Draw(2),
+                Pick(2),
+                Submit(2),
+            ],
+            // Two rounds before the next list that picks: one pass.
+            vec![
+                Pick(0),
+                Round(1),
+                Round(2),
+                Pick(1),
+                Pick(2),
+                Submit(2),
+                Submit(1),
+                Submit(0),
+                Frame,
+                Draw(3),
+                Pick(3),
+                Submit(3),
+            ],
+            // A round that wrote nothing asks for nothing.
+            vec![
+                Pick(0),
+                Round(0),
+                Pick(1),
+                Submit(0),
+                Submit(1),
+                Frame,
+                Draw(2),
+                Pick(2),
+                Submit(2),
+            ],
+        ];
+        let (mut earlier, mut sooner, mut as_before, mut nothing_found, mut later_for_first) =
+            (0, 0, 0, 0, 0);
+        for (case, events) in fixed.into_iter().chain((1..=4000).map(events)).enumerate() {
+            let old = run(Way::Old, &events);
+            let off = run(Way::Now(false), &events);
+            assert!(off.trace == old.trace, "case {case}: off, as before");
+            assert_eq!(
+                off.asks + off.asked_passes,
+                0,
+                "case {case}: off, nothing asked"
+            );
+            let on = run(Way::Now(true), &events);
+            for (r, slots) in &old.rounds {
+                for slot in slots {
+                    let (before, now) = (old.trace.served[slot], on.trace.served[slot]);
+                    assert_eq!(
+                        Some(before.0),
+                        first_pass_after(&events, *r, false),
+                        "case {case}: before, the frame's next pass"
+                    );
+                    assert_eq!(
+                        Some(now.0),
+                        first_pass_after(&events, *r, true),
+                        "case {case}: now, the next list that picks"
+                    );
+                    let (seen_before, seen_now) = (old.trace.seen[slot], on.trace.seen[slot]);
+                    if now == before {
+                        assert_eq!(seen_now, seen_before, "case {case}");
+                        as_before += 1;
+                    } else {
+                        // (Made earlier, in a list of the same frame or of
+                        // one before; never later.)
+                        assert!(
+                            now.0 < before.0 && seen_now <= seen_before,
+                            "case {case}: slot {slot}"
+                        );
+                        if seen_now < seen_before {
+                            earlier += 1;
+                        } else {
+                            sooner += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                on.asked_passes <= on.asks,
+                "case {case}: a pass at most once a round"
+            );
+            assert_eq!(on.empty, 0, "case {case}: every pass asked for finds slots");
+            nothing_found += run(Way::NoServe, &events).empty;
+            let first = run(Way::AskFirst, &events);
+            later_for_first += first
+                .rounds
+                .iter()
+                .flat_map(|(r, slots)| slots.iter().map(move |s| (r, s)))
+                .filter(|&(r, s)| {
+                    Some(first.trace.served[s].0) != first_pass_after(&events, *r, true)
+                })
+                .count();
+            if case == 0 {
+                assert!(
+                    on.trace.seen[&0] < old.trace.seen[&0],
+                    "the first fixed case shows the fault"
+                );
+            }
+        }
+        assert!(
+            earlier > 100 && as_before > 100,
+            "both kinds of slot are met: {earlier} a frame earlier, {sooner} sooner in the frame, {as_before} as before"
+        );
+        assert!(
+            nothing_found > 0,
+            "the negative control (frame's passes take nothing asked) fails"
+        );
+        assert!(
+            later_for_first > 0,
+            "the negative control (asked before counted) fails"
+        );
     }
 }
