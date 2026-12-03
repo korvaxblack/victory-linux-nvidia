@@ -247,7 +247,10 @@ if [ "${FRAMES:-0}" = 1 ]; then
     default VICTORY_FRAMELOG "$LOG_DIR/play-$STAMP.framelog.csv"
     default VICTORY_WINE_COUNT "1"
 fi
-for var in VICTORY_FRAMETIME VICTORY_FRAMELOG VICTORY_RE VICTORY_RE_READ VICTORY_RE_TABLE; do
+# (So are the launcher's own folders when given as Linux paths: VICTORY_DATA_DIR holds the saves, so a test save
+# can be kept apart from your own with VICTORY_DATA_DIR=/some/folder; VICTORY_CACHE_DIR the caches.)
+for var in VICTORY_FRAMETIME VICTORY_FRAMELOG VICTORY_RE VICTORY_RE_READ VICTORY_RE_TABLE \
+           VICTORY_DATA_DIR VICTORY_CACHE_DIR; do
     case "${!var:-}" in /*) export "$var=$(winpath "${!var}")" ;; esac
 done
 

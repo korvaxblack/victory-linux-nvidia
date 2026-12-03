@@ -187,6 +187,27 @@ class PlaySh(unittest.TestCase):
         self.assertIn("VICTORY_RE_TABLE=already\\windows.toml", lines)  # not a Unix path: as it was
         self.assertIn("VICTORY_RE_MEM=1", lines)  # not a path
 
+    def test_the_data_and_cache_folders_are_handed_to_wine(self):
+        # A test save kept apart from the owner's own: VICTORY_DATA_DIR given as a Linux path reaches the
+        # launcher as Wine's name for it, in the same loop; so does VICTORY_CACHE_DIR. Neither is set otherwise.
+        d = tmpdir(self)
+        play = os.path.join(REPO, "scripts", "linux", "play.sh")
+        base = dict(PROTON=os.path.join(d, "proton"), GAME_EXE=os.path.join(d, "game.exe"),
+                    VL_HOME=os.path.join(d, "vl"))
+        z = "Z:" + d.replace("/", "\\")
+        env = clean_env(VICTORY_DATA_DIR=os.path.join(d, "saves", "street"), VICTORY_CACHE_DIR=os.path.join(d, "c"),
+                        **base)
+        lines = set(run(["bash", play, "--dry-run"], env, 0).stdout.splitlines())
+        self.assertIn(f"VICTORY_DATA_DIR={z}\\saves\\street", lines)
+        self.assertIn(f"VICTORY_CACHE_DIR={z}\\c", lines)
+        # A Windows path is left as it was.
+        env = clean_env(VICTORY_DATA_DIR="D:\\saves", **base)
+        lines = set(run(["bash", play, "--dry-run"], env, 0).stdout.splitlines())
+        self.assertIn("VICTORY_DATA_DIR=D:\\saves", lines)
+        # Not given: not set (the launcher's own default stands).
+        lines = run(["bash", play, "--dry-run"], clean_env(**base), 0).stdout.splitlines()
+        self.assertFalse([line for line in lines if line.startswith(("VICTORY_DATA_DIR=", "VICTORY_CACHE_DIR="))])
+
 
 # -- kb-init.sh ----------------------------------------------------------------------------------------------------
 
