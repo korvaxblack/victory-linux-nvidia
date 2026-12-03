@@ -1187,6 +1187,16 @@ impl Lanes {
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        #[cfg(feature = "diagnostics")]
+        victory_gpu::re_mem::storage_finished(
+            job.seq,
+            job.request.options,
+            job.request.destination as usize,
+            job.request.page_offset,
+            job.request.destination_size,
+            job.request.source_size,
+            result.is_ok(),
+        );
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
@@ -1230,6 +1240,15 @@ impl Lanes {
             match command {
                 Command::Read(mut read) => {
                     read.note.submitted(&read.request, early);
+                    #[cfg(feature = "diagnostics")]
+                    victory_gpu::re_mem::storage_submitted(
+                        seq,
+                        read.request.options,
+                        read.request.destination as usize,
+                        read.request.page_offset,
+                        read.request.destination_size,
+                        read.request.source_size,
+                    );
                     lane.reads.push_back((seq, read));
                 }
                 Command::Status(status) => lane.statuses.push_back((seq, Notice::Status(status))),

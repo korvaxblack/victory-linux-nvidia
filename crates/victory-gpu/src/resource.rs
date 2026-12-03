@@ -1200,6 +1200,8 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::re_mem::memory_freed(self.ptr.as_ptr() as u64);
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
             // SAFETY: allocated in `new` with this layout.
@@ -1247,6 +1249,14 @@ pub(crate) extern "system" fn create_heap(
         desc,
         memory,
     });
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::re_mem::heap_made(
+        std::ptr::from_ref::<Heap>(&heap) as usize,
+        heap.memory.ptr.as_ptr() as u64,
+        desc.size,
+        desc.properties.kind,
+        desc.flags,
+    );
     object::hand_out(HEAP, heap, iid, &HEAP_IIDS, out)
 }
 
@@ -4407,12 +4417,41 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if crate::re_mem::on() {
+        let heap_of = match resource.backing {
+            Backing::Placed { heap, .. } => heap as usize,
+            _ => 0,
+        };
+        let size = footprint(&desc).map_or(desc.width, |info| info.size);
+        let words = [
+            desc.dimension,
+            desc.format,
+            desc.flags,
+            desc.width as u32,
+            desc.height,
+            u32::from(desc.depth_or_array_size),
+            u32::from(desc.mip_levels),
+            heap.kind,
+            state,
+        ];
+        crate::re_mem::resource_made(
+            std::ptr::from_ref::<Resource>(&resource) as usize,
+            resource.data() as u64,
+            heap_of,
+            matches!(resource.backing, Backing::Committed(_)),
+            size,
+            words,
+        );
+    }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
 
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        crate::re_mem::resource_gone(std::ptr::from_ref::<Resource>(self) as usize);
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
