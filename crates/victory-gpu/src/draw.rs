@@ -3020,15 +3020,33 @@ impl State {
         // frame (2026-11-24, run 11).
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
+        // Its refreshes go to the first list of the frame submitted that
+        // picks views of the heap, whichever began the pass
+        // (`VICTORY_SWEEP_FIRST`, `crate::host::aside::sweep_first`): the
+        // frame's lists see what the title wrote up to that list's
+        // submission. Before, those submitted ahead of the list that began
+        // the pass saw what it wrote up to the frame before's.
         let frame = crate::frame::current();
+        let first = crate::host::aside::on() && crate::host::aside::sweep_first();
         if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
+            if first {
+                list.picks_from(std::ptr::from_ref(heap) as usize, frame);
+            }
+            // Slots written since the frame's passes whose textures wait:
+            // made and uploaded here, ahead of this list's draws
+            // (`VICTORY_TEXTURES_AT_ONCE`).
+            if crate::descriptor::host::textures_at_once()
+                && crate::descriptor::host::AT_ONCE.claim()
+            {
+                self.textures_asked(list, heap, host);
+            }
             return Some(gpu);
         }
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
-            list.refreshes_coming(move || {
+            let work = move || {
                 crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
@@ -3036,7 +3054,12 @@ impl State {
                 })
                     .flatten()
                     .unwrap_or_default()
-            });
+            };
+            if first {
+                list.sweep_coming(at, frame, work);
+            } else {
+                list.refreshes_coming(work);
+            }
         } else {
             for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
                 shadow.refresh(list, from, to - from);
@@ -3574,6 +3597,24 @@ impl State {
         PASS_BUDGET.set(None);
     }
 
+    /// The texture pass a round of the heaps' records asked for, in `list`,
+    /// which picks views of the heap and did not begin the frame's pass
+    /// over it (`crate::descriptor::host::textures_at_once`): as an early
+    /// one, within `AT_ONCE_BUDGET`, the uploads ahead of the list's draws.
+    fn textures_asked(
+        &self,
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+    ) {
+        let (ms, bytes) = crate::descriptor::host::AT_ONCE_BUDGET;
+        crate::descriptor::host::AT_ONCE_STATS[2].fetch_add(1, Ordering::Relaxed);
+        let _asked = crate::timeline::span("the heap pass: textures a round asked for");
+        PASS_BUDGET.set(Some((ms, bytes, false)));
+        let _ = self.heap_textures(list, heap, host, None);
+        PASS_BUDGET.set(None);
+    }
+
     /// The queue's side of the card accounting line
     /// (`crate::resource::card_accounting`, which says what the line
     /// holds): the slots that are due, by what their texture has on the
@@ -3674,6 +3715,9 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return true;
         }
+        // What rounds of the heaps' records asked for so far is this pass's
+        // (`VICTORY_TEXTURES_AT_ONCE`).
+        crate::descriptor::host::AT_ONCE.pass_begins();
         /// Marks this thread as the pass's while it runs
         /// (`crate::descriptor::IN_TEXTURE_PASS`).
         struct InPass(bool);

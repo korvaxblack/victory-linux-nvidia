@@ -721,6 +721,9 @@ pub(crate) fn sync_heaps() {
         count.fetch_add(n, Relaxed);
     }
     SYNC_SHORT.fetch_add(short, Relaxed);
+    // Slots written since the last round whose textures wait for a pass:
+    // one is asked for now (`VICTORY_TEXTURES_AT_ONCE`).
+    host::round_over();
 }
 
 /// Pages [`sync_heaps`] read in place of which a part could not be read
