@@ -51,6 +51,9 @@ pub fn pass_name(programs: &[u64]) -> u64 {
 pub enum Verdict {
     Needed,
     Redundant,
+    /// Not judged: its frame's records hold commands but no Touch at all (a run's own records, which cannot
+    /// say what draws touch; a capture's can, `victory replay --prune-check`). Nothing can be said of it.
+    Unknown,
 }
 
 /// What was judged: a recorded barrier, or a wait on a queue.
@@ -149,13 +152,16 @@ pub struct Analysis {
     pub dead_commands: Vec<DeadCommand>,
     /// Empty unless [`Options::leave_out`] names programs.
     pub dead_passes: Vec<DeadPass>,
+    /// Frames that hold commands but no Touch: their sync points are [`Verdict::Unknown`], and no overlap or
+    /// dead work is reported for them.
+    pub unjudged_frames: Vec<u32>,
 }
 
 impl Analysis {
     /// How many sync points were found needed and redundant.
     pub fn counts(&self) -> (usize, usize) {
-        let needed = self.barriers.iter().filter(|b| b.verdict == Verdict::Needed).count();
-        (needed, self.barriers.len() - needed)
+        let count = |verdict| self.barriers.iter().filter(|b| b.verdict == verdict).count();
+        (count(Verdict::Needed), count(Verdict::Redundant))
     }
 }
 
@@ -371,9 +377,14 @@ fn run(records: &[Record], options: &Options, model: Model) -> Analysis {
     let mut analysis = Analysis::default();
     for (number, mut frame) in frames {
         frame.prepare();
-        frame.judge(model);
-        frame.overlaps(number, &mut analysis.overlaps);
-        frame.dead(number, options, &mut analysis);
+        if frame.resources.is_empty() && !frame.commands.is_empty() {
+            frame.syncs.iter_mut().for_each(|sync| sync.verdict.verdict = Verdict::Unknown);
+            analysis.unjudged_frames.push(number);
+        } else {
+            frame.judge(model);
+            frame.overlaps(number, &mut analysis.overlaps);
+            frame.dead(number, options, &mut analysis);
+        }
         analysis.barriers.extend(frame.syncs.iter().map(|sync| sync.verdict));
     }
     analysis.barriers.sort_by_key(|b| b.record);
@@ -1209,6 +1220,19 @@ mod tests {
         let analysis = analyse(&frame);
         assert_eq!(analysis.barriers[0].frame, 1);
         assert_eq!(analysis.barriers[0].verdict, Verdict::Redundant);
+    }
+
+    /// A frame whose records hold no Touch (a run's own records) is not judged: no barrier of it is called
+    /// redundant for want of knowing what its commands touch.
+    #[test]
+    fn a_frame_without_touches_is_not_judged() {
+        let frame = [command(0, 0), transition(1, 0, 1), command(1, 0)];
+        let analysis = analyse(&frame);
+        assert_eq!(analysis.barriers[0].verdict, Verdict::Unknown);
+        assert_eq!(analysis.unjudged_frames, [0]);
+        assert_eq!(analysis.counts(), (0, 0));
+        assert_eq!(pruned(&frame, &analysis).len(), frame.len(), "nothing is pruned on no evidence");
+        assert!(analysis.overlaps.is_empty() && analysis.dead_commands.is_empty());
     }
 
     #[test]

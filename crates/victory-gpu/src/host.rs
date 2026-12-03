@@ -8524,6 +8524,8 @@ impl Host {
             let preluding = std::time::Instant::now();
             let uploads = list.prelude_uploads(&mut batch);
             let prelude = list.prelude(&uploads, this_submission);
+            #[cfg(feature = "diagnostics")]
+            crate::re_frame::prelude(prelude.as_ref(), uploads.len());
             FINER[PRELUDE].fetch_add(preluding.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if let Some(prelude) = prelude {
                 lists.push(Some(prelude));
@@ -8565,6 +8567,8 @@ impl Host {
         }
         let declared = walked(|| declared_writes(runs));
         let card = self.card_before(&declared, &picked, flown);
+        #[cfg(feature = "diagnostics")]
+        crate::re_frame::card(card.as_ref().map(|c| c.check.is_some()));
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
@@ -8599,6 +8603,8 @@ impl Host {
             lists.push(Some(behind));
             firsts.iter_mut().for_each(|first| *first += 1);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::re_frame::sent(&lists);
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         if late {
