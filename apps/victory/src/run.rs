@@ -238,6 +238,8 @@ pub fn run(
     drop(prepared);
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
+    // The reverse-engineering harness's records name title code by offsets into this image (VICTORY_RE).
+    victory_re::set_image(image.base() as u64, image.info().size_of_image);
     victory_hle::runtime::set_image_path(image.base(), exe);
     println!(
         "mapped at      {:#x} (preferred {:#x})",

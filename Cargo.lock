@@ -743,6 +743,7 @@ dependencies = [
  "victory-hle",
  "victory-loader",
  "victory-pe",
+ "victory-re",
  "victory-shader",
  "walkdir",
 ]
@@ -787,6 +788,7 @@ dependencies = [
  "tracing",
  "victory-formats",
  "victory-pipeline",
+ "victory-re",
  "victory-shader",
  "windows",
  "windows-sys",
@@ -806,6 +808,7 @@ dependencies = [
  "victory-gpu",
  "victory-loader",
  "victory-pe",
+ "victory-re",
  "windows",
  "windows-core",
  "windows-sys",
@@ -843,6 +846,13 @@ dependencies = [
  "tempfile",
  "tracing",
  "victory-core",
+]
+
+[[package]]
+name = "victory-re"
+version = "0.1.0"
+dependencies = [
+ "blake3",
 ]
 
 [[package]]
