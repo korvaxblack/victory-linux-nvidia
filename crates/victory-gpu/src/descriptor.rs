@@ -1933,6 +1933,8 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let (resource, desc) = normal_placed(false, resource, desc);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::re_mem::placed_view(false, &desc);
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1945,6 +1947,8 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let (resource, desc) = normal_placed(true, resource, desc);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::re_mem::placed_view(true, &desc);
         record(handle, View::Placed(true, resource, desc));
     }
 }

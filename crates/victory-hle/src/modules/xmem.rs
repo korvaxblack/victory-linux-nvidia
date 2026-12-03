@@ -241,6 +241,8 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && asked == GPU_ONLY_PROTECTION && asked_kind == GPU_ONLY_KIND && flags == GPU_ONLY_FLAGS {
         victory_gpu::title_memory_gpu_only(at as usize, size);
     }
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::re_mem::virtual_allocated(at as usize, size, asked_kind, flags, asked, !constrained);
     note_protection(asked, kind, flags, at as usize, size);
     at
 }
@@ -877,6 +879,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::re_mem::physical_allocated(first, n, flags);
     1
 }
 
@@ -892,6 +896,8 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     }
     // SAFETY: the title passes `n` page numbers.
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) }.to_vec();
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::re_mem::physical_freed(&numbers);
     let mut table = page_table_mut();
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
@@ -1454,6 +1460,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::re_mem::pages_mapped(address as usize, n, pages as usize);
     map_pages(address, n, pages, lazy_views() || soft_views() & SOFT_POOL != 0)
 }
 
@@ -1526,6 +1534,8 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    #[cfg(feature = "diagnostics")]
+    let _re_scatter = victory_gpu::re_mem::scatter_mapped(addresses as usize, n, pages as usize);
     lift_thread();
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
@@ -1562,6 +1572,8 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::re_mem::pages_aliased(to, from, len);
     let _costed = Costed::begin(None);
     alias(to, from, len)
 }
@@ -1738,6 +1750,8 @@ fn alias_runs() -> bool {
 
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::re_mem::pages_aliased_many(ranges);
     let _costed = Costed::begin(None);
     lift_thread();
     if side_by_side() <= 1 {
@@ -3102,6 +3116,8 @@ fn free_in_space(at: usize, size: usize, kind: u32) -> Option<bool> {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::re_mem::virtual_freed(address as usize, size, kind);
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.
     materialize_for(address as usize, size, Touch::TitleCall);

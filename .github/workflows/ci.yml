@@ -76,8 +76,37 @@ jobs:
           VICTORY_HEAP: mi
       # The counting allocator of diagnostics builds (what testers run) over
       # either heap: the allocators' tests alone, the default tests of this
-      # crate do not build its diagnostics code.
-      - name: Tests, the diagnostics allocator on either heap
+      # crate do not build its diagnostics code. With them the hooks of the
+      # reverse-engineering harness (docs/reverse-engineering.md), which are
+      # diagnostics code too: memory, the read watch, frame structure, check
+      # mode, and the replay's prune planner.
+      - name: Tests, the diagnostics allocator on either heap, and the harness's hooks
         # (A block: "heap:: " in a plain YAML value would read as a key.)
         run: |
-          cargo test -p victory-gpu --locked --lib --features diagnostics,mimalloc -- heap:: bigalloc:: copystat:: the_allocators_calls_are_counted
+          cargo test -p victory-gpu --locked --lib --features diagnostics,mimalloc -- heap:: bigalloc:: copystat:: the_allocators_calls_are_counted re_mem:: re_read:: re_frame:: re_check:: replay::prune
+      # The frame recorder and replayer on the runner's adapter, ending with
+      # the harness's replay proof (replay::prune::check): the scene played
+      # without the barriers found redundant makes what the scene makes.
+      - name: Tests, the replay and its prune check on a device
+        run: cargo test -p victory-gpu --locked --features diagnostics --test replay
+
+  # The reverse-engineering harness's parts that run without Windows: the
+  # records, classifier, hazard interpreter, check rules and reports, and the
+  # scripts around a recorded session. Nothing here needs the title.
+  harness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Tests, the harness's records and reports
+        run: cargo test -p victory-re --locked
+      - name: Tests, the harness's scripts
+        working-directory: scripts/linux/re
+        run: python3 -m unittest

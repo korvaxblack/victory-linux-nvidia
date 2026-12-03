@@ -6672,6 +6672,8 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
             }
         }
     }
+    #[cfg(feature = "diagnostics")]
+    crate::re_mem::declared(&back);
     back
 }
 
@@ -6760,7 +6762,11 @@ fn hand_back(back: &[Declared]) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
         for ((shadow, from, to), found) in work.iter().zip(found) {
+            #[cfg(feature = "diagnostics")]
+            let re_started = crate::re_mem::started();
             let written = shadow.copy_back_with(*from, to - from, Some(found));
+            #[cfg(feature = "diagnostics")]
+            crate::re_mem::landed(*from, to - from, written, re_started);
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written);
@@ -6792,7 +6798,11 @@ fn hand_back(back: &[Declared]) {
             }
         }
         for (from, to) in spans {
+            #[cfg(feature = "diagnostics")]
+            let re_started = crate::re_mem::started();
             let written = shadow.copy_back(from, to - from);
+            #[cfg(feature = "diagnostics")]
+            crate::re_mem::landed(from, to - from, written, re_started);
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(from, to - from, written);
@@ -7766,6 +7776,8 @@ impl Host {
                 });
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();
+                #[cfg(feature = "diagnostics")]
+                crate::re_mem::relay_landed(flights.iter().flat_map(|f| f.back.iter()), landing);
                 stage.next("landing: ranges done with");
                 let finishing = std::time::Instant::now();
                 // Only now, and flight by flight: a range another flight
@@ -8569,6 +8581,8 @@ impl Host {
             let preluding = std::time::Instant::now();
             let uploads = list.prelude_uploads(&mut batch);
             let prelude = list.prelude(&uploads, this_submission);
+            #[cfg(feature = "diagnostics")]
+            crate::re_frame::prelude(prelude.as_ref(), uploads.len());
             FINER[PRELUDE].fetch_add(preluding.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if let Some(prelude) = prelude {
                 lists.push(Some(prelude));
@@ -8610,6 +8624,8 @@ impl Host {
         }
         let declared = walked(|| declared_writes(runs));
         let card = self.card_before(&declared, &picked, flown);
+        #[cfg(feature = "diagnostics")]
+        crate::re_frame::card(card.as_ref().map(|c| c.check.is_some()));
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
@@ -8644,6 +8660,8 @@ impl Host {
             lists.push(Some(behind));
             firsts.iter_mut().for_each(|first| *first += 1);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::re_frame::sent(&lists);
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         if late {

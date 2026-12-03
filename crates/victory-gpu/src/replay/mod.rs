@@ -10,6 +10,8 @@ mod edit;
 mod gpu;
 mod hook;
 pub mod play;
+pub mod prune;
+pub(crate) mod prune_tap;
 mod pso;
 pub mod record;
 mod snap;

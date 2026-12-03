@@ -938,6 +938,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
+        #[cfg(feature = "diagnostics")]
+        let _title = crate::re_frame::title_barriers(list);
         if count > 0 {
             with_state(this, |_, state| state.synced());
         }
@@ -1033,6 +1035,8 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
+        #[cfg(feature = "diagnostics")]
+        crate::re_frame::command(list, victory_re::CommandKind::Copy);
         buffer_copy(this, list, to, from, len as usize);
     }
     #[cfg(not(windows))]
@@ -1065,6 +1069,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let Some(list) = host_list(this) else {
             return;
         };
+        #[cfg(feature = "diagnostics")]
+        crate::re_frame::command(list, victory_re::CommandKind::Copy);
         if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -1163,6 +1169,8 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        #[cfg(feature = "diagnostics")]
+        crate::re_frame::command(list, victory_re::CommandKind::Copy);
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
@@ -1440,6 +1448,8 @@ extern "system" fn resolve(
             crate::resource::host_resource(src),
         )
     {
+        #[cfg(feature = "diagnostics")]
+        crate::re_frame::command(list, victory_re::CommandKind::Resolve);
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
@@ -1515,6 +1525,8 @@ extern "system" fn clear_rtv(
         else {
             return;
         };
+        #[cfg(feature = "diagnostics")]
+        crate::re_frame::command(list, victory_re::CommandKind::Clear);
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
@@ -1566,6 +1578,8 @@ extern "system" fn clear_dsv(
         else {
             return;
         };
+        #[cfg(feature = "diagnostics")]
+        crate::re_frame::command(list, victory_re::CommandKind::Clear);
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
@@ -1603,6 +1617,8 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && dst != 0
         && src != 0
     {
+        #[cfg(feature = "diagnostics")]
+        crate::re_frame::command(list, victory_re::CommandKind::Copy);
         let len = len as usize;
         if list.place_copy(dst as usize, src as usize, len) {
             with_state(this, |_, state| state.copied());
@@ -1632,7 +1648,11 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     count_dispatch();
     #[cfg(windows)]
-    with_state(this, |list, s| s.dispatch(list, x, y, z, flags));
+    with_state(this, |list, s| {
+        #[cfg(feature = "diagnostics")]
+        crate::re_frame::command(list, victory_re::CommandKind::Dispatch);
+        s.dispatch(list, x, y, z, flags)
+    });
     #[cfg(not(windows))]
     let _ = (this, x, y, z, flags);
 }
@@ -1987,12 +2007,18 @@ mod state {
     ) {
         super::count_draw();
         with_state(this, |list, s| {
+            #[cfg(feature = "diagnostics")]
+            crate::re_frame::command(list, victory_re::CommandKind::Draw);
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
+        with_state(this, |list, s| {
+            #[cfg(feature = "diagnostics")]
+            crate::re_frame::command(list, victory_re::CommandKind::Dispatch);
+            s.dispatch(list, x, y, z, 0)
+        });
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -2002,7 +2028,11 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| {
+            #[cfg(feature = "diagnostics")]
+            crate::re_frame::command(list, victory_re::CommandKind::Draw);
+            s.dispatch_mesh(list, x)
+        });
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2020,7 +2050,11 @@ mod state {
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| {
+            #[cfg(feature = "diagnostics")]
+            crate::re_frame::command(list, victory_re::CommandKind::Draw);
+            s.dispatch_mesh(list, x)
+        });
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2032,6 +2066,8 @@ mod state {
     ) {
         super::count_draw();
         with_state(this, |list, s| {
+            #[cfg(feature = "diagnostics")]
+            crate::re_frame::command(list, victory_re::CommandKind::Draw);
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -2121,6 +2157,8 @@ extern "system" fn execute_indirect(
         with_state_on(host_list_held(this), this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
+        #[cfg(feature = "diagnostics")]
+        crate::re_frame::indirect(host_list_held(this), kind == DISPATCH, address, offset, u64::from(stride) * u64::from(max), ran);
     } else {
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::pipeline::note_why(format!(
@@ -2488,6 +2526,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         && let Some(list) = host_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        #[cfg(feature = "diagnostics")]
+        let _title = crate::re_frame::title_barriers(list);
         with_state(this, |_, state| state.synced());
         if !group_waits(writes) {
             return;

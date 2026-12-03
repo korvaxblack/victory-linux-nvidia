@@ -945,6 +945,8 @@ fn ask_ahead_in(journal: &RwLock<Journal>, ranges: &[(usize, usize)]) {
         ask_run(&pieces[i..k], &mut asked, &mut written);
     }
     note_hot(&written);
+    #[cfg(feature = "diagnostics")]
+    crate::re_mem::writes_found_ahead(&written);
     let mut j = write_journal(journal);
     j.ahead_asked = next_asking();
     j.ahead.set(asked);
@@ -1291,6 +1293,8 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         }
     }
     note_hot(&written);
+    #[cfg(feature = "diagnostics")]
+    crate::re_mem::writes_found_ahead(&written);
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
     // the two parts another thread may have asked about a range of the
@@ -1485,6 +1489,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             written?
         }
     };
+    #[cfg(feature = "diagnostics")]
+    crate::re_mem::writes_found(first, last, &pages, guards_asked);
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
         let j = journal();
@@ -3807,6 +3813,9 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // (The harness's read watch: its closed pages in the range are opened, or the kernel's write would fail.)
+    #[cfg(feature = "diagnostics")]
+    crate::re_read::kernel_writing(at, len);
     if gpu_only_checked(at, len) {
         gpu_only_check_write(1, at, 0);
     }
@@ -3838,6 +3847,9 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    // (The harness's read watch: its closed pages in the range are opened, or the kernel's write would fail.)
+    #[cfg(feature = "diagnostics")]
+    crate::re_read::kernel_writing(at, len);
     if gpu_only_checked(at, len) {
         gpu_only_check_write(1, at, 0);
     }
@@ -4466,6 +4478,11 @@ pub(crate) fn install() {
         EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: as the system calls it (the harness's read watch first: its closed pages are its own).
+        #[cfg(feature = "diagnostics")]
+        if unsafe { crate::re_read::on_fault(info) } {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // SAFETY: as the system calls it.
         crate::wincount::fault(|| unsafe { look(info) })
     }
@@ -4740,12 +4757,12 @@ pub(crate) mod test_books {
 static MEMORY_TESTS: RwLock<()> = RwLock::new(());
 
 #[cfg(test)]
-fn memory_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
+pub(crate) fn memory_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
     MEMORY_TESTS.write().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
-fn memory_shared() -> std::sync::RwLockReadGuard<'static, ()> {
+pub(crate) fn memory_shared() -> std::sync::RwLockReadGuard<'static, ()> {
     MEMORY_TESTS.read().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -5426,6 +5443,33 @@ mod lock_trim_tests {
             }
             assert_eq!(asks, if kept { [0, 0] } else { [1, 1] }, "kept {kept}");
             assert_eq!(seen(&old, mark), seen(&new, mark), "kept {kept}");
+            // With the harness's hook recording (diagnostics builds): the same is asked and noted, and the
+            // pages found written are counted for the harness, once each.
+            #[cfg(feature = "diagnostics")]
+            {
+                let recording = journal_of(kept, &held, &[p / PAGE + 2]);
+                // SAFETY: committed pages of ours.
+                unsafe {
+                    ((p + 5) as *mut u8).write_volatile(1);
+                    ((p + 3 * PAGE + 2 * KERNEL_PAGE) as *mut u8).write_volatile(1);
+                }
+                let before = KERNEL_ASKS_IN_TEST.get();
+                let ((), records) = crate::re_mem::tests::recorded(|| ask_ahead_in(&recording, &ranges));
+                assert_eq!(KERNEL_ASKS_IN_TEST.get() - before, asks[0], "kept {kept}: with the harness recording");
+                assert_eq!(seen(&old, mark), seen(&recording, mark), "kept {kept}: with the harness recording");
+                let counted: (u32, u32) = records
+                    .iter()
+                    .filter_map(|r| match r {
+                        victory_re::Record::Access(a) => Some((a.cpu_written_pages, a.cpu_written_bytes)),
+                        _ => None,
+                    })
+                    .fold((0, 0), |sum, a| (sum.0 + a.0, sum.1 + a.1));
+                let noted: Vec<(usize, u64)> = read_journal(&recording).of(p / PAGE, p / PAGE + 4);
+                let fresh = noted.iter().filter(|&&(page, at)| at > mark && page != p / PAGE + 2).count() as u32;
+                assert_eq!(counted.0, if kept { 0 } else { 2 }, "kept {kept}: the pages written, counted");
+                assert_eq!(counted.0, fresh, "kept {kept}: what the journal noted is what the harness counted");
+                assert!(counted.1 >= counted.0 * KERNEL_PAGE as u32 && counted.1 <= counted.0 * PAGE as u32);
+            }
             if !kept {
                 let j = read_journal(&new);
                 assert_eq!(j.of(p / PAGE + 3, p / PAGE + 4), [(p / PAGE + 3, j.ahead_asked)], "the page written, noted");
@@ -5839,6 +5883,110 @@ mod tests {
         let last = Some(journal().written.get(p / PAGE + 1)).filter(|&last| last != 0);
         ask_once_end();
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `ask_rest` before the harness's hook.
+    fn old_ask_rest(ranges: &[(usize, usize)]) {
+        let mut ahead = journal().ahead.ranges.clone();
+        let alone: Vec<(usize, usize)> = ranges
+            .iter()
+            .filter(|&&(start, end)| start < end && !published(start, end) && !gpu_only(start, end))
+            .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+            .filter(|&(first, last)| !ahead.iter().any(|&(a, b)| a <= first && last <= b))
+            .collect();
+        let _held = Askings::hold_or_all(merged(alone.clone()));
+        let mut written = Vec::new();
+        for (first, last) in alone {
+            if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+                && !owned(first, last)
+                && let Some(pages) = kernel_written(first, last)
+            {
+                written.extend(pages);
+                ahead.push((first, last));
+            }
+        }
+        note_hot(&written);
+        let mut j = journal_mut();
+        let now = next_asking();
+        j.ahead_asked = now;
+        for (page, parts) in written {
+            j.note(page, parts, now);
+        }
+        j.kept = !ahead.is_empty();
+        j.ahead.set(ahead);
+    }
+
+    /// Off-switch proof for the second part of a submission's one asking (`ask_rest`, the `ask_once` path):
+    /// over seeded writes, the pages it notes are those the code before the harness's hook notes, with the hook
+    /// off and with it recording; and recording, the harness counts exactly those pages.
+    #[test]
+    fn the_rest_of_the_one_asking_notes_the_same_with_the_harness_hook() {
+        let _memory = memory_alone();
+        const PAGES: usize = 8;
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGES * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        // One range: `ask_ahead` leaves it to `ask_rest`.
+        let ranges = [(p, p + PAGES * PAGE)];
+        let mut seed = 0x5eed_0004u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // What an asking noted of the range: the pages with a number after `mark`.
+        let noted = |mark: u64| -> Vec<usize> {
+            journal().of(p / PAGE, p / PAGE + PAGES).into_iter().filter(|&(_, at)| at > mark).map(|(page, _)| page - p / PAGE).collect()
+        };
+        let _ = kernel_written(p / PAGE, p / PAGE + PAGES);
+        for round in 0..300 {
+            let places: Vec<usize> = (0..1 + next() % 4).map(|_| p + (next() % (PAGES * PAGE) as u64) as usize).collect();
+            let mut expected: Vec<usize> = places.iter().map(|at| (at - p) / PAGE).collect();
+            expected.sort_unstable();
+            expected.dedup();
+            let write = || {
+                for &at in &places {
+                    // SAFETY: committed pages of ours.
+                    unsafe { (at as *mut u8).write_volatile(round as u8) };
+                }
+            };
+            let mut answers = Vec::new();
+            for way in 0..3 {
+                ask_once_end();
+                write();
+                let mark = ASKED.load(std::sync::atomic::Ordering::Relaxed);
+                match way {
+                    0 => old_ask_rest(&ranges),
+                    1 => ask_rest(&ranges),
+                    _ => {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            let ((), records) = crate::re_mem::tests::recorded(|| ask_rest(&ranges));
+                            let counted: u32 = records
+                                .iter()
+                                .filter_map(|r| match r {
+                                    victory_re::Record::Access(a) => Some(a.cpu_written_pages),
+                                    _ => None,
+                                })
+                                .sum();
+                            assert_eq!(counted as usize, expected.len(), "round {round}: the harness's count");
+                        }
+                        #[cfg(not(feature = "diagnostics"))]
+                        ask_rest(&ranges);
+                    }
+                }
+                answers.push(noted(mark));
+            }
+            ask_once_end();
+            assert_eq!(answers[0], expected, "round {round}");
+            assert_eq!(answers[1], answers[0], "round {round}: with the hook off");
+            assert_eq!(answers[2], answers[0], "round {round}: with the hook recording");
+        }
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
