@@ -452,6 +452,137 @@ impl Module {
         }
     }
 
+    /// The bits of what `v` (an `i1`, an `i32` or a `float`) computes from constants: LLVM's
+    /// integer and float arithmetic, casts, compares and selects, and a call or a field of a
+    /// call's result as `host` answers it (the function's name, its evaluated arguments, the
+    /// field or `None`). `None` where something is unknown or undefined. For tests of what a
+    /// lowering of constant inputs computes (`lower/cube_array.rs`).
+    #[cfg(test)]
+    pub(super) fn eval(
+        &self,
+        v: V,
+        host: &dyn Fn(&str, &[Option<u32>], Option<u32>) -> Option<u32>,
+    ) -> Option<u32> {
+        let float = |v: V| matches!(self.types[self.type_of(v).0 as usize], TypeDef::Float);
+        let call = |f: u32, args: &[V], field: Option<u32>| {
+            let args: Vec<_> = args.iter().map(|&a| self.eval(a, host)).collect();
+            host(&self.funcs[f as usize].name, &args, field)
+        };
+        let i = match v {
+            V::Const(c) => {
+                let (ty, ref k) = self.consts[c as usize];
+                return match *k {
+                    Const::Int(x) if self.types[ty.0 as usize] == TypeDef::Int(1) => {
+                        Some(u32::from(x != 0))
+                    }
+                    Const::Int(x) => Some(x as u32),
+                    Const::Float(bits) => Some(bits),
+                    _ => None,
+                };
+            }
+            V::Inst(i) => i,
+            _ => return None,
+        };
+        let f = f32::from_bits;
+        Some(match self.insts[i as usize].op {
+            Op::Bin(op, a, b) if float(a) => {
+                let (a, b) = (f(self.eval(a, host)?), f(self.eval(b, host)?));
+                match op {
+                    Bin::Add => a + b,
+                    Bin::Sub => a - b,
+                    Bin::Mul => a * b,
+                    Bin::SDiv => a / b,
+                    _ => return None,
+                }
+                .to_bits()
+            }
+            Op::Bin(op, a, b) => {
+                let (a, b) = (self.eval(a, host)?, self.eval(b, host)?);
+                match op {
+                    Bin::Add => a.wrapping_add(b),
+                    Bin::Sub => a.wrapping_sub(b),
+                    Bin::Mul => a.wrapping_mul(b),
+                    Bin::UDiv => a.checked_div(b)?,
+                    Bin::URem => a.checked_rem(b)?,
+                    Bin::Shl => a.checked_shl(b)?,
+                    Bin::LShr => a.checked_shr(b)?,
+                    Bin::AShr => (a as i32).checked_shr(b)? as u32,
+                    Bin::And => a & b,
+                    Bin::Or => a | b,
+                    Bin::Xor => a ^ b,
+                    Bin::SDiv => return None,
+                }
+            }
+            Op::Cast(op, a) => {
+                let x = self.eval(a, host)?;
+                match op {
+                    Cast::Bitcast | Cast::ZExt | Cast::Trunc => x,
+                    Cast::SExt => 0u32.wrapping_sub(x & 1),
+                    Cast::FpToUi if f(x) >= 0.0 && f(x) < 4_294_967_296.0 => f(x) as u32,
+                    Cast::FpToSi if f(x) >= -2_147_483_648.0 && f(x) < 2_147_483_648.0 => {
+                        f(x) as i32 as u32
+                    }
+                    Cast::UiToFp => (x as f32).to_bits(),
+                    Cast::SiToFp => (x as i32 as f32).to_bits(),
+                    _ => return None,
+                }
+            }
+            Op::Cmp(p, a, b) => {
+                let (x, y) = (self.eval(a, host)?, self.eval(b, host)?);
+                let (fx, fy) = (f(x), f(y));
+                let unordered = fx.is_nan() || fy.is_nan();
+                u32::from(match p {
+                    pred::FALSE => false,
+                    pred::TRUE => true,
+                    pred::ORD => !unordered,
+                    pred::UNO => unordered,
+                    1..=6 if unordered => false,
+                    9..=14 if unordered => true,
+                    pred::OEQ | pred::UEQ => fx == fy,
+                    pred::OGT | pred::UGT => fx > fy,
+                    pred::OGE | pred::UGE => fx >= fy,
+                    pred::OLT | pred::ULT => fx < fy,
+                    pred::OLE | pred::ULE => fx <= fy,
+                    pred::ONE | pred::UNE => fx != fy,
+                    pred::EQ => x == y,
+                    pred::NE => x != y,
+                    pred::IUGT => x > y,
+                    pred::IUGE => x >= y,
+                    pred::IULT => x < y,
+                    pred::IULE => x <= y,
+                    pred::SGT => (x as i32) > (y as i32),
+                    pred::SGE => (x as i32) >= (y as i32),
+                    pred::SLT => (x as i32) < (y as i32),
+                    pred::SLE => (x as i32) <= (y as i32),
+                    _ => return None,
+                })
+            }
+            Op::Select(c, t, e) => self.eval(if self.eval(c, host)? != 0 { t } else { e }, host)?,
+            Op::Extract(V::Inst(j), field) => match &self.insts[j as usize].op {
+                Op::Call(fun, args) => call(*fun, args, Some(field))?,
+                _ => return None,
+            },
+            Op::Call(fun, ref args) => call(fun, args, None)?,
+            _ => return None,
+        })
+    }
+
+    /// Whether `v` is an `undef` constant.
+    #[cfg(test)]
+    pub(super) fn is_undef(&self, v: V) -> bool {
+        matches!(v, V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef))
+    }
+
+    /// The integer fields of a constant struct or array (`dx.types.ResourceProperties`).
+    #[cfg(test)]
+    pub(super) fn const_fields(&self, v: V) -> Option<Vec<i64>> {
+        let V::Const(c) = v else { return None };
+        let Const::Aggregate(ids) = &self.consts[c as usize].1 else {
+            return None;
+        };
+        ids.iter().map(|&k| self.int_value(V::Const(k))).collect()
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

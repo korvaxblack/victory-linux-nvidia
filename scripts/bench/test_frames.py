@@ -815,6 +815,16 @@ class Playtest(unittest.TestCase):
         self.assertEqual(runs["hostfloat02"], runs["hostfloat0"])
         self.assertNotIn("hostfloat02", defaults_listed)
         self.assertNotIn("hostfloat2", runs)
+        # The translator batch of 2026-12-02 (VIctory-RTX3070-8GB a0f6abf, 39785ac): two fixes on in the code, each
+        # with a run that undoes it; both in the shader key, set by nothing in play.sh.
+        translator = {"notrips": ["VICTORY_LOOP_TRIPS=0"], "cubearr0": ["VICTORY_CUBE_ARRAYS=0"]}
+        for name, switches in translator.items():
+            self.assertEqual(runs[name], switches, name)
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+            key = switches[0].split("=", 1)[0]
+            self.assertIn(f'"{key}"', keyed, name)
+            self.assertNotIn(key, linux, "on in the code, not set by play.sh")
         for name in ("hostfloat0", "floatshort", "shadowlit", "fenceglobal0", "twinbias0"):
             for switch in batch[name]:
                 self.assertIn(f'"{switch.split("=", 1)[0]}"', keyed, name)
