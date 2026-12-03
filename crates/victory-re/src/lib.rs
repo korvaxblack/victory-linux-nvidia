@@ -3,16 +3,26 @@
 //! owner's machine. Nothing here places memory or changes a frame; placement comes later, after check mode is clean.
 //!
 //! This module is the seam every component codes against (`study/re-build-spec.md` §2.1-§2.2): the record types,
-//! the entry points and the sink. The bodies are filled by component A (format, writer, reader, context key,
-//! classifier, reports); B, C, D and E only construct [`Record`]s and call [`put`].
+//! the entry points and the sink. B, C, D and E only construct [`Record`]s and call [`put`]. The rest is
+//! component A's: the file ([`format`]), the writer thread ([`writer`]), the context key ([`context`]), the
+//! classifier ([`classify`]), the placement table ([`table`]) and the reports ([`report`]).
 //!
 //! No record holds a byte of title memory, a string, or a title pointer other than a chunk's own address. Records
 //! are written only under the run's folder, never inside the checkout.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 pub mod check;
+pub mod classify;
+pub mod commands;
+pub mod context;
+pub mod format;
 pub mod hazard;
+pub mod report;
+pub mod table;
+pub mod writer;
 
 /// A hash of a short chain of the title's return offsets at an entry point (§2.4): what identifies "the same
 /// allocation" across runs. 0: no title frame was found.
@@ -394,6 +404,18 @@ static RECORDING: AtomicBool = AtomicBool::new(false);
 /// The title's image, for the context key and the file header.
 static IMAGE_BASE: AtomicU64 = AtomicU64::new(0);
 static IMAGE_SIZE: AtomicU32 = AtomicU32::new(0);
+/// The run's writer, once started.
+static WRITER: OnceLock<writer::Writer> = OnceLock::new();
+/// The sinks, and how many there are (so a put with none takes no lock).
+static SINKS: RwLock<Vec<&'static dyn Sink>> = RwLock::new(Vec::new());
+static SINK_COUNT: AtomicU32 = AtomicU32::new(0);
+/// The frame being recorded (the number the next Frame record carries), and what it will say of itself.
+static FRAME: AtomicU32 = AtomicU32::new(0);
+static FRAME_DRAWS: AtomicU32 = AtomicU32::new(0);
+static FRAME_SUBMISSIONS: AtomicU32 = AtomicU32::new(0);
+static FRAME_PHASE: AtomicU32 = AtomicU32::new(Phase::Load as u32);
+/// What the launcher knows for the header: the title's build, the console profile, the header's flags.
+static BUILD: Mutex<([u8; 16], u8, u8)> = Mutex::new(([0; 16], 0, 0));
 
 /// Whether this run records.
 #[inline]
@@ -401,10 +423,12 @@ pub fn recording() -> bool {
     RECORDING.load(Relaxed)
 }
 
-/// The title's image base and size, set once by the launcher before the title runs.
+/// The title's image base and size, set once by the launcher before the title runs. With `VICTORY_RE=<dir>` set
+/// this is also where the run's writer starts ([`start_from_env`]): the first moment the header's image is known.
 pub fn set_image(base: u64, size: u32) {
     IMAGE_BASE.store(base, Relaxed);
     IMAGE_SIZE.store(size, Relaxed);
+    start_from_env();
 }
 
 /// The title's image base and size (0, 0 before [`set_image`]).
@@ -412,27 +436,137 @@ pub fn image() -> (u64, u32) {
     (IMAGE_BASE.load(Relaxed), IMAGE_SIZE.load(Relaxed))
 }
 
+/// What the launcher knows for the file's header: the first 16 bytes of the BLAKE3 hash of the title's
+/// executable, the console profile ([`format::PROFILE_SERIES_X`] or `_S`), and whether this is a diagnostics
+/// build. Read when the writer first writes, so a call just after [`set_image`] is still in the header.
+pub fn set_build(build: [u8; 16], profile: u8, diagnostics: bool) {
+    let flags = if diagnostics { format::FLAG_DIAGNOSTICS } else { 0 };
+    *BUILD.lock().unwrap_or_else(|e| e.into_inner()) = (build, profile, flags);
+}
+
+/// What the writer thread calls once with its name (`victory-re`) as it starts or, if set later, at its next
+/// turn: how the launcher keeps it off the frame's cores (`victory_gpu::keep_off_the_frames_cores`).
+pub fn on_writer_thread(hook: fn(&str)) {
+    writer::set_thread_hook(hook);
+}
+
+/// Starts the run's writer if `VICTORY_RE=<dir>` is set and it has not started: the file it writes, or `None`
+/// (unset, already started, or refused; a refusal is said on standard error and the run does not record).
+pub fn start_from_env() -> Option<PathBuf> {
+    let dir = std::env::var_os("VICTORY_RE").filter(|d| !d.is_empty())?;
+    if WRITER.get().is_some() {
+        return None;
+    }
+    match start(Path::new(&dir)) {
+        Ok(path) => {
+            eprintln!("victory-re: recording to {}", path.display());
+            Some(path)
+        }
+        Err(e) => {
+            eprintln!("victory-re: VICTORY_RE is set but nothing is recorded: {e}");
+            None
+        }
+    }
+}
+
+/// Starts the run's writer on a new `re-<stamp>.vre` in `dir`, and turns [`recording`] on. It refuses a folder
+/// inside a directory that holds `.victory-root` (the source tree), and a second start.
+pub fn start(dir: &Path) -> std::io::Result<PathBuf> {
+    let start_us =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
+    let (file, path) = writer::create(dir, start_us)?;
+    let header = move || {
+        let (build, profile, flags) = *BUILD.lock().unwrap_or_else(|e| e.into_inner());
+        let (image_base, image_size) = image();
+        let wine = if context::under_wine() { format::FLAG_WINE } else { 0 };
+        format::Header {
+            version: format::FORMAT_VERSION,
+            build,
+            image_base,
+            image_size,
+            profile,
+            flags: flags | wine,
+            start_us,
+        }
+    };
+    let started = writer::Writer::start(file, header, writer::QUEUE_RECORDS)?;
+    if let Err(second) = WRITER.set(started) {
+        let _ = second.finish();
+        let _ = std::fs::remove_file(&path);
+        return Err(std::io::Error::other("the run's writer has already started"));
+    }
+    RECORDING.store(true, Relaxed);
+    Ok(path)
+}
+
+/// Writes what is queued and ends the run's writer (at exit; without it at most the last second is lost, and
+/// the reader reads a file cut short up to its last whole record). [`recording`] is off afterwards.
+pub fn finish() -> std::io::Result<()> {
+    RECORDING.store(false, Relaxed);
+    WRITER.get().map_or(Ok(()), writer::Writer::finish)
+}
+
 /// The context key of the current call at `entry` (§2.4), its chain of title offsets, innermost first, and the
-/// chain's length. `skip`: frames of ours above the entry point. (Seam: component A fills it.)
+/// chain's length. `skip`: frames of ours between the entry point and this call (0 when the entry point itself
+/// calls). Off Windows nothing is captured: key 0, no chain.
+#[inline(never)]
 pub fn context_key(entry: Entry, skip: u32) -> (ContextKey, [u32; 6], u8) {
-    let _ = (entry, skip);
-    (ContextKey(0), [0; 6], 0)
+    context::capture(entry, skip + 1)
 }
 
-/// Hands `record` to the writer thread; never blocks (a full queue drops it and counts). (Seam: component A fills
-/// it.)
+/// Hands `record` to every sink, then to the writer thread; never blocks (a full queue drops it and counts).
 pub fn put(record: &Record) {
-    let _ = record;
+    if SINK_COUNT.load(Relaxed) != 0 {
+        for sink in SINKS.read().unwrap_or_else(|e| e.into_inner()).iter() {
+            sink.on(record);
+        }
+    }
+    if recording() && let Some(writer) = WRITER.get() {
+        writer.push(record);
+    }
 }
 
-/// A frame boundary, from the present path. (Seam: component A fills it.)
+/// The number of the frame being recorded: what a record made now carries as its `frame`. It starts at 0 and
+/// rises by one at each [`frame`].
+#[inline]
+pub fn current_frame() -> u32 {
+    FRAME.load(Relaxed)
+}
+
+/// What the next Frame record says of the frame that is ending: its draws, its submissions, and where in the
+/// run it was. Called by the present path before [`frame`]; without it a Frame record says 0, 0 and the last
+/// phase given (Load at first).
+pub fn frame_stats(draws: u32, submissions: u16, phase: Phase) {
+    FRAME_DRAWS.store(draws, Relaxed);
+    FRAME_SUBMISSIONS.store(u32::from(submissions), Relaxed);
+    FRAME_PHASE.store(phase as u32, Relaxed);
+}
+
+/// A frame boundary, from the present path: the frame that ends gets its Frame record (with the records
+/// dropped since the last), and the next begins. `now`: the time in microseconds, on the clock the caller's
+/// other records use for their `time_us`.
 pub fn frame(now: u64) {
-    let _ = now;
+    let frame = FRAME.fetch_add(1, Relaxed);
+    let draws = FRAME_DRAWS.swap(0, Relaxed);
+    let submissions = FRAME_SUBMISSIONS.swap(0, Relaxed) as u16;
+    let phase = Phase::from_raw(FRAME_PHASE.load(Relaxed) as u8).unwrap_or(Phase::Load);
+    if SINK_COUNT.load(Relaxed) != 0 {
+        let record = Record::Frame { frame, time_us: now, draws, submissions, phase, dropped: 0 };
+        for sink in SINKS.read().unwrap_or_else(|e| e.into_inner()).iter() {
+            sink.on(&record);
+        }
+    }
+    if recording() && let Some(writer) = WRITER.get() {
+        writer.push_frame(frame, now, draws, submissions, phase);
+    }
 }
 
-/// Adds `sink` to those called for every record put. (Seam: component A fills it.)
+/// Adds `sink` to those called for every record put (and for every Frame record), whether or not the run
+/// records to a file.
 pub fn subscribe(sink: &'static dyn Sink) {
-    let _ = sink;
+    let mut sinks = SINKS.write().unwrap_or_else(|e| e.into_inner());
+    sinks.push(sink);
+    SINK_COUNT.store(sinks.len() as u32, Relaxed);
 }
 
 #[cfg(test)]
