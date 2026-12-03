@@ -125,6 +125,8 @@ mod shadow;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod standin;
 #[cfg(windows)]
 pub mod streamline;
 mod switch;

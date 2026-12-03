@@ -1,3 +1,56 @@
+# The ReVIctory picture batch (built 2026-12-02/03 while session I runs; ReVIctory at 925ac0a3)
+
+The second look at ReTerryDavis/ReVIctory (97 commits since our review at 2a9cb3f4), for the picture faults of the
+playtests: grey stand-ins, white faces and late colours in the prologue; walls and floors briefly black; distant
+trees flickering; checkered window reflections. Each item was first shown to be at fault in our own code
+(file:line in its commit); each is tested against a copy of the code before it, with a model of the ordering where
+it changes one and a deliberately broken variant the model must catch. None changes a shader: no preload.
+
+| Switch | Default | What | Source | Run |
+|---|---|---|---|---|
+| `VICTORY_SWEEP_FIRST` | on | the refreshes of the frame's pass over the heap's buffer views go to the first list of the frame **submitted** that picks views of the heap, not the first translated (which began the pass); if the frame's pass has not ended by then, the newest one that has, and the list that began the frame's pass the rest of it | ReVIctory b2a3e09a | `sweepfirst0` |
+| `VICTORY_TEXTURES_AT_ONCE` | on | slots written after the frame's texture passes are made by the next list that picks views of the heap (one early pass, at most 4 ms and 32 MiB, ahead of its draws), not the next frame's pass | ReVIctory dddc21cb (no texture thread here: the pass runs in the list) | `texatonce0` |
+| `VICTORY_GLASS_SSR` | off | one byte of the title's reflection pre-pass selector at load (`test cl, 5` to 7): glass takes the pre-pass with a screen-space march, as opaque surfaces and water do; its 16 bytes compared first by length and BLAKE3 hash, none of them kept | ReVIctory b1d65e8b | `glassssr` |
+| (none: a count) | | the grey stand-in counted: each title slot's reason and since when; per frame the slots draws read while grey, by reason; the longest; the slots grey at a window's end | ours, for ReVIctory 361624b0/3d2620c3's question | every run with `FRAMES=1` |
+
+**What each answers, and what it costs:**
+- **`sweepfirst0`:** lists submitted ahead of the one that began the pass ran on the heap buffers' data of the
+  frame before (the model of the old code: 3,582 stale reads in 4,000 frames; with the switch, none). ReVIctory saw
+  the frame's culling run on old data and objects vanish for a frame. The trade, also in the code's comments: a
+  range is brought up to date once a frame, now at the first reading list's submission, so what the title writes
+  into it between that and a later list's submission is seen by the later lists a frame late (before, the lists
+  ahead of the one that began the pass had that). No more refreshes than before; a new 5 s line, in the report
+  as "heap buffers per frame".
+- **`texatonce0`:** the session H log had slots written 8 frames before their upload. Off, a slot written after
+  the frame's passes waits for the next frame's pass (grey or empty until then). On, the next list that picks
+  views makes it: in the model 9,946 slots a frame sooner and 305 sooner in the same frame, never later. It costs
+  one extra pass per round of the heaps' records that wrote waiting slots, at most 4 ms, on a recording thread; on a
+  six-core processor (the collaborator's) that is time the other threads lack: `abheap` turns both inside one run.
+  The report says "texture passes asked for per frame".
+- **`glassssr`:** our ray-tracing structures are not built and glass's miss program is left out
+  (`sky_miss_left_out`), so glass's texels of the reflections' image keep whatever they held: likely the
+  checkered windows. The risk: the new program (`CS_RayPrePass_Alpha_SSR`) may need the wave-wide fallback, which
+  in its opaque sibling once gave green and purple glitter in windows. The report says whether the patch took.
+- **The stand-in count:** gives the grey stand-ins a number, instead of the tester's eye. Its line in the report:
+  "the grey stand-in". For `noticeheap0`, `texlook0`, `texretry0` and `texatonce0` against base, this is the
+  number to compare.
+
+**Not taken:**
+- ReVIctory's moved-texture levels (3e76210c, 02cb337a) and `VICTORY_KEEP_MOVED_HELD` (822ef9f0): they mend its
+  `keep_safely` / `holds_at`, which we do not have. Our default keeps a slot whose texture moved without reading
+  any bytes (`kept_meanwhile`, `keep_shown()=1`); only the opt-in `VICTORY_KEEP_SHOWN=checked` compares bytes
+  (first and last 4 KiB). Letting the copy's digest decide in the default would turn some kept slots grey: a
+  change of the default picture, not this batch's.
+- ReVIctory's texture thread and copy-queue uploads: not in our tree.
+
+**Runs (after session I, on its build or later):** the picture first, then the processor.
+- **Part 1, the picture:** base, `sweepfirst0`, `texatonce0`, `glassssr`, base2.
+- **Part 2, the processor:** `abheap` (5 minutes).
+- On the collaborator's six-core PC, `abheap` first: if the passes cost it frames, `VICTORY_TEXTURES_AT_ONCE=0`
+  there.
+
+---
+
 # Session I's batch (built 2026-12-02 while session H runs; from `FORK-SWEEP-2026-12-02.md`)
 
 Every item is tested against a copy of the code before it. The fixes are on, each with an `=0` that restores the old

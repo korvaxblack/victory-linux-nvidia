@@ -68,6 +68,12 @@ The full deep dive is in `ReVIctory.md`. Items marked "verified" below were re-c
 **Porting cost:** only 2 of its 58 perf commits apply cleanly to NV `d4b5d51` (`190778f6`, `5f7a4421`); the rest are
 hand ports.
 
+## Second look, 2026-12-02 (at 925ac0a3, 97 commits on)
+Picture fixes ported: the heap pass's refreshes in the first list submitted (b2a3e09a), slots written late made
+at once (dddc21cb), glass's screen-space reflection pre-pass (b1d65e8b, off); and a count of the grey stand-in of
+our own. The moved-texture fixes do not apply here. Details in `NEXT-SESSIONS-AND-BATCH.md`. Its aliasing fix
+da9a8083 was already in ours (`pool::is_pooled`).
+
 ## Skip
 - **The soft-page table:** NV's `VICTORY_SOFT_VIEWS=copies` covers it.
 - **`MESH_ONE_DIM`:** it fixes the same black-beaches bug as NV#996, already in phase 1.
