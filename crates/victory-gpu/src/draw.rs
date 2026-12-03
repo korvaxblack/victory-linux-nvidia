@@ -3020,15 +3020,25 @@ impl State {
         // frame (2026-11-24, run 11).
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
+        // Its refreshes go to the first list of the frame submitted that
+        // picks views of the heap, whichever began the pass
+        // (`VICTORY_SWEEP_FIRST`, `crate::host::aside::sweep_first`): the
+        // frame's lists see what the title wrote up to that list's
+        // submission. Before, those submitted ahead of the list that began
+        // the pass saw what it wrote up to the frame before's.
         let frame = crate::frame::current();
+        let first = crate::host::aside::on() && crate::host::aside::sweep_first();
         if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
+            if first {
+                list.picks_from(std::ptr::from_ref(heap) as usize, frame);
+            }
             return Some(gpu);
         }
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
-            list.refreshes_coming(move || {
+            let work = move || {
                 crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
@@ -3036,7 +3046,12 @@ impl State {
                 })
                     .flatten()
                     .unwrap_or_default()
-            });
+            };
+            if first {
+                list.sweep_coming(at, frame, work);
+            } else {
+                list.refreshes_coming(work);
+            }
         } else {
             for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
                 shadow.refresh(list, from, to - from);
