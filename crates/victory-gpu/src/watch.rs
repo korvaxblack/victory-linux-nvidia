@@ -4466,6 +4466,11 @@ pub(crate) fn install() {
         EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: as the system calls it (the harness's read watch first: its closed pages are its own).
+        #[cfg(feature = "diagnostics")]
+        if unsafe { crate::re_read::on_fault(info) } {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // SAFETY: as the system calls it.
         crate::wincount::fault(|| unsafe { look(info) })
     }
