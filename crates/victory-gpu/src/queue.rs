@@ -753,6 +753,8 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Signal");
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::re_frame::queue_event(if this.is_null() { 0 } else { queue(this).kind }, victory_re::QueueEventKind::Signal, value);
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         behind::signal(this, fence, value);
@@ -784,6 +786,8 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Wait");
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::re_frame::queue_event(if this.is_null() { 0 } else { queue(this).kind }, victory_re::QueueEventKind::Wait, value);
     #[cfg(windows)]
     if !this.is_null() {
         let now = crate::fence::completed(fence);
@@ -971,6 +975,8 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     let called = crate::timeline::span("the title's Present");
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::re_frame::queue_event(if this.is_null() { 0 } else { queue(this).kind }, victory_re::QueueEventKind::Present, u64::from(planes));
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     // Submissions sent to the card and not waited for are settled first,
