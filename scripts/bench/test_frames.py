@@ -786,6 +786,14 @@ class Playtest(unittest.TestCase):
         })
         # The ReVIctory review of 2026-12-02: glass given the screen-space reflection pre-pass (the loader's patch).
         session_i.update({"glassssr": ["VICTORY_GLASS_SSR=1"]})
+        # And the heap timing fixes, on in the code (each read through toggled!, which VICTORY_AB turns): a run
+        # that turns each off, and one that turns both inside a run.
+        session_i.update({
+            "sweepfirst0": ["VICTORY_SWEEP_FIRST=0"], "texatonce0": ["VICTORY_TEXTURES_AT_ONCE=0"],
+            "abheap": ["VICTORY_AB=10,VICTORY_SWEEP_FIRST,VICTORY_TEXTURES_AT_ONCE"],
+        })
+        for turned in runs["abheap"][0].split("=", 1)[1].split(",")[1:]:
+            self.assertIn(f'toggled!("{turned}")', sources, turned)
         for name in ("abfaults", "abcopy", "abguards", "abconst"):
             for turned in runs[name][0].split("=", 1)[1].split(",")[1:]:
                 self.assertIn(f'asked_for!("{turned}")', sources, name)
@@ -1536,6 +1544,37 @@ class ReportNames(unittest.TestCase):
         text = self.run_report(["build          unknown (" + "0F" * 32 + ")"])
         self.assertIn("title: an unknown build (BLAKE3 " + "0f" * 32 + "): no title patches, so the stall watchdog stays armed", text)
         self.assertIn("title: no build line", self.run_report(["# nothing"]))
+
+    def test_the_heap_timing_lines_are_reported(self):
+        # The lines aside.rs and descriptor/host.rs log every 5 s, the last of each.
+        here = os.path.dirname(os.path.abspath(__file__))
+        src = os.path.join(here, "..", "..", "crates", "victory-gpu", "src")
+        with open(os.path.join(src, "host", "aside.rs")) as f:
+            aside = re.sub(r"\\\n\s*", "", f.read())
+        with open(os.path.join(src, "descriptor", "host.rs")) as f:
+            heaps = re.sub(r"\\\n\s*", "", f.read())
+        swept = ("the heap's buffers, per frame (VICTORY_SWEEP_FIRST): brought up to date by {lists:.2} lists as they were "
+                 "submitted, {moved:.2} of them not the one that began the pass, {other:.2} with an earlier frame's pass that "
+                 "had ended; {refreshes:.0} refreshes, {:.2} ms waited for a pass")
+        asked = ("texture passes asked for as slots were written (VICTORY_TEXTURES_AT_ONCE), per frame: {rounds:.2} rounds of "
+                 "the heaps' records asked for {slots:.1} slots, {passes:.2} passes run for them")
+        self.assertIn(swept, aside)
+        self.assertIn(asked, heaps)
+        fill = lambda template, values: re.sub(r"\{[^}]*\}", lambda _: values.pop(0), template)  # noqa: E731
+        text = self.run_report([
+            traced("INFO", "victory_gpu::host", fill(swept, ["9.00", "1.00", "0.00", "100", "0.00"])),
+            traced("INFO", "victory_gpu::host", fill(swept, ["2.10", "1.05", "0.20", "4150", "0.01"])),
+            traced("INFO", "victory_gpu::host", fill(asked, ["3.40", "61.5", "2.90"])),
+        ])
+        self.assertIn("heap buffers per frame (the last): brought up to date by 2.10 lists as they were submitted, 1.05 of "
+                      "them not the one that began the pass, 0.20 with an earlier frame's pass that had ended; 4150 refreshes, "
+                      "0.01 ms waited for a pass\n", text)
+        self.assertIn("texture passes asked for per frame (the last): 3.40 rounds of the heaps' records asked for 61.5 slots, "
+                      "2.90 passes run for them\n", text)
+        # Off (or a build before them): neither line.
+        text = self.run_report(["# nothing"])
+        self.assertNotIn("heap buffers per frame", text)
+        self.assertNotIn("texture passes asked for", text)
 
     def test_the_glass_patch_says_whether_it_took(self):
         # The four lines glass_ssr.rs logs (`say`), each read as the loader writes it.

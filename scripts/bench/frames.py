@@ -509,6 +509,15 @@ def report(path, defaults):
     if cast:
         out.append("alias cast per frame (the last): " + scrub(cast.split("aliased views per frame (VICTORY_ALIAS_CAST=1): ", 1)[1], 200))
     out.extend(card_by_command(messages))
+    # The heap timing fixes (ReVIctory review 2026-12-02): who carried the heap's buffer refreshes
+    # (aside.rs, VICTORY_SWEEP_FIRST), and the texture passes rounds of the heaps' records asked for
+    # (descriptor/host.rs, VICTORY_TEXTURES_AT_ONCE). Logged only while they did something.
+    swept = last("the heap's buffers, per frame (VICTORY_SWEEP_FIRST): ")
+    if swept:
+        out.append("heap buffers per frame (the last): " + scrub(swept.split("(VICTORY_SWEEP_FIRST): ", 1)[1], 300))
+    asked = last("texture passes asked for as slots were written (VICTORY_TEXTURES_AT_ONCE), per frame: ")
+    if asked:
+        out.append("texture passes asked for per frame (the last): " + scrub(asked.split(", per frame: ", 1)[1], 300))
 
     by_address = last("title memory by address:", "copies in all")
     m = by_address and re.search(r"(\d+) copies in all; per frame ([\d.]+) dispatches that read", by_address)
