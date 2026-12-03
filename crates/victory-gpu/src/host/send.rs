@@ -344,6 +344,8 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(total_pair_words, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    crate::re_mem::sent(dirty, began);
     Some(Own { memory, copies, used: at })
 }
 
