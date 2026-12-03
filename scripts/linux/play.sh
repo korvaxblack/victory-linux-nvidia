@@ -328,8 +328,28 @@ cd "$(dirname "$VICTORY_EXE")"
 # none). The report's "processor by thread" lines come from it (frames.py). Only
 # read: nothing is changed. (VL_SYS: where /sys is, for the tests.)
 SYS_DIR="${VL_SYS:-/sys}"
+# The title's process: the newest whose command line holds `<exe> run`, other than
+# start.exe. Not by its name: Wine names a process after its first thread (`main`),
+# and start.exe, which Wine runs the title through, holds the same command line and
+# waits for it (session I, GE-Proton11-15: `pgrep -x victory.exe` found nothing).
+title_pid() {
+    local exe="${1,,}" dir comm stat best="" newest=-1
+    local -a args f
+    for dir in /proc/[0-9]*; do
+        mapfile -d '' -t args < "$dir/cmdline" 2>/dev/null || continue
+        stat=" ${args[*]} "
+        [[ "${stat,,}" == *"$exe run "* ]] || continue
+        { IFS= read -r comm < "$dir/comm"; } 2>/dev/null || continue
+        [ "${comm,,}" != start.exe ] || continue
+        { IFS= read -r stat < "$dir/stat"; } 2>/dev/null || continue
+        read -r -a f <<< "${stat##*) }"
+        # When it started, field 22: the 20th after the name.
+        if [ "${f[19]:-0}" -gt "$newest" ]; then newest="${f[19]}"; best="${dir##*/}"; fi
+    done
+    [ -n "$best" ] && echo "$best"
+}
 sample_threads() {
-    local out="$1" name="$2" every="$3" t kind pid task stat comm freq cpu khz mdeg h n temp="" sensor=""
+    local out="$1" name="$2" every="$3" t kind pid title="" task stat comm freq cpu khz mdeg h n temp="" sensor=""
     local -a f
     for h in "$SYS_DIR"/class/hwmon/hwmon*; do
         { read -r n < "$h/name"; } 2>/dev/null || continue
@@ -337,9 +357,13 @@ sample_threads() {
     done
     while :; do
         t="$(date +%s.%N)"
+        # Looked for at every sample, not kept: at the start the launcher holds the
+        # command line before it is start.exe and before the title's process exists.
+        title="$(title_pid "$name")" || title=""
         for kind in title wineserver; do
             if [ "$kind" = title ]; then
-                pid="$(pgrep -n -x "$name" 2>/dev/null)" || continue
+                pid="$title"
+                [ -n "$pid" ] || continue
             else
                 pid="$(pgrep -n -x wineserver 2>/dev/null)" || continue
             fi
@@ -375,9 +399,7 @@ if [ "${FRAMES:-0}" = 1 ] && command -v pgrep >/dev/null 2>&1; then
         done | sort -u
         echo "at_s,kind,tid,name,ticks,cpu"
     } > "$THREADS"
-    # (The kernel keeps a process's name to 15 bytes.)
-    exe_name="${VICTORY_EXE##*/}"
-    sample_threads "$THREADS" "${exe_name:0:15}" "${VL_THREADS_EVERY:-5}" &
+    sample_threads "$THREADS" "${VICTORY_EXE##*/}" "${VL_THREADS_EVERY:-5}" &
     SAMPLER=$!
 fi
 # The run's status, kept for the end: a run that fails or is killed ends the pipe

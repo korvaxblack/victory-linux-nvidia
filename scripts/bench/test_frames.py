@@ -885,11 +885,17 @@ class Playtest(unittest.TestCase):
 FAKE_TOOL = r"""#!/usr/bin/env bash
 # A Proton tool as the test needs it: says how it was called, and with which of Wine's waits.
 echo "$(basename "$0") $* fsync=${WINEFSYNC:-} esync=${WINEESYNC:-} ntsync=${WINENTSYNC:-}" >> "$CALLS"
-# A title that works: a process named as the exe that keeps one core busy for BUSY_S seconds.
+# A title that works, as Proton runs it (session I, GE-Proton11-15): start.exe holds the command line and waits;
+# the title's own process holds it too, is named after its first thread ("main"), and keeps one core busy for
+# BUSY_S seconds. Neither is named as the exe.
 if [ "$(basename "$0")" = wine ] && [ -n "${BUSY:-}" ]; then
-    "$BUSY" -c "import time
+    exec "$BUSY" -c "import subprocess, sys
+open('/proc/self/comm', 'w').write('start.exe')
+title = '''import time
+open('/proc/self/comm', 'w').write('main')
 t = time.time()
-while time.time() - t < ${BUSY_S:-1}: pass"
+while time.time() - t < ${BUSY_S:-1}: pass'''
+sys.exit(subprocess.call([sys.executable, '-c', title] + sys.argv[1:]))" "$@"
 fi
 # The run's end, when the test asks for one that ends badly.
 exit "${EXIT:-0}"
@@ -947,14 +953,12 @@ class PlaySh(unittest.TestCase):
         self.assertIn("victory run report", report)
 
     def test_the_threads_processor_time_is_read_from_outside_and_reported(self):
-        # FRAMES=1: every thread of the process named as the exe, read from /proc while it runs. Here a
-        # stand-in keeps one core busy for 3.5 s, read every 0.2 s: its time is in the threads file and
-        # in the report's line (the span ends 2 s before its last sample).
+        # FRAMES=1: every thread of the process that runs `victory.exe run`, read from /proc while it runs. Here
+        # a stand-in keeps one core busy for 3.5 s, read every 0.2 s: its time is in the threads file and in the
+        # report's line (the span ends 2 s before its last sample). It is found by its command line, as Wine
+        # names it "main", and start.exe beside it, with the same command line, is not taken for it.
         with tempfile.TemporaryDirectory() as d:
-            busy = os.path.join(d, "busy", "victory.exe")
-            os.makedirs(os.path.dirname(busy))
-            os.symlink(sys.executable, busy)
-            _, logs = self.run_play(d, FRAMES="1", BUSY=busy, BUSY_S="3.5", VL_THREADS_EVERY="0.2")
+            _, logs = self.run_play(d, FRAMES="1", BUSY=sys.executable, BUSY_S="3.5", VL_THREADS_EVERY="0.2")
             path = os.path.join(logs, "play-t.threads.csv")
             hz, rows = frames.read_threads(path)
             with open(os.path.join(logs, "play-t.report.txt")) as f:
@@ -963,15 +967,18 @@ class PlaySh(unittest.TestCase):
             size = os.path.getsize(path)
             time.sleep(0.6)
             self.assertEqual(os.path.getsize(path), size)
-        title = [r for r in rows if r[1] == "title"]
+        taken = [r for r in rows if r[1] == "title"]
+        title = [r for r in taken if r[3] == "main"]
         self.assertGreater(hz, 0)
         self.assertGreater(len({r[0] for r in title}), 5, rows[:5])
-        self.assertTrue(all(r[3] == "victory.exe" for r in title), title[:3])
+        # Before the title's process is there, the launcher may be taken for a sample (it holds the command line
+        # before it names itself start.exe); never start.exe, and never after the title is found.
+        self.assertTrue(all(r[3] != "start.exe" and r[0] < title[0][0] for r in taken if r[3] != "main"), taken[:3])
         ticks = [r[4] for r in title]
         self.assertEqual(ticks, sorted(ticks))
         self.assertGreater(ticks[-1] - ticks[0], hz)  # over a second of one core
         line = next(x for x in report.splitlines() if x.startswith("processor by thread"))
-        share = float(re.search(r"\): victory\.exe (\d+)", line).group(1))
+        share = float(re.search(r"\): main (\d+)", line).group(1))
         self.assertGreater(share, 30, line)
 
     def test_the_threads_cpus_clocks_and_temperature_come_from_sys(self):
@@ -992,10 +999,8 @@ class PlaySh(unittest.TestCase):
             os.makedirs(hwmon)
             write(hwmon, "name", "k10temp\n")
             write(hwmon, "temp1_input", "87500\n")
-            busy = os.path.join(d, "busy", "victory.exe")
-            os.makedirs(os.path.dirname(busy))
-            os.symlink(sys.executable, busy)
-            _, logs = self.run_play(d, FRAMES="1", BUSY=busy, BUSY_S="3.5", VL_THREADS_EVERY="0.2", VL_SYS=sys_dir)
+            _, logs = self.run_play(d, FRAMES="1", BUSY=sys.executable, BUSY_S="3.5", VL_THREADS_EVERY="0.2",
+                                    VL_SYS=sys_dir)
             path = os.path.join(logs, "play-t.threads.csv")
             groups, clocks, temps = frames.read_machine(path)
             _, rows = frames.read_threads(path)
@@ -1374,7 +1379,7 @@ class Threads(unittest.TestCase):
         self.assertEqual(frames.threads_lines(log), ["processor by thread: no threads file beside the log (FRAMES=1 writes it)"])
         self.file([("wineserver", 500, "wineserver", 100, 1000)])
         self.assertEqual(frames.threads_lines(log),
-                         ["processor by thread: the title's process was never seen (its name is not the exe's?)"])
+                         ["processor by thread: the title's process was never seen (no process ran '<exe> run'?)"])
         self.file([("title", 1, "victory.exe", 100, 1000)], start=1000, end=1002, every=1)
         self.assertEqual(frames.threads_lines(log), ["processor by thread: under two samples in the run's last minute"])
         # A cut-off last line and a malformed one are left out.

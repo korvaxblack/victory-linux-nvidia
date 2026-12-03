@@ -898,7 +898,7 @@ def threads_lines(log_path, last=REPORT_LAST_S, end_skip=END_SKIP_S):
     path = log_path[: -len(".log")] + ".threads.csv"
     shares = thread_shares(path, last, end_skip)
     if shares is None:
-        return ["processor by thread: the title's process was never seen (its name is not the exe's?)"]
+        return ["processor by thread: the title's process was never seen (no process ran '<exe> run'?)"]
     seconds, groups = shares
     if not groups:
         return ["processor by thread: under two samples in the run's last minute"]
