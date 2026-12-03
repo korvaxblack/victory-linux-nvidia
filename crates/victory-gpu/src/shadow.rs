@@ -5095,7 +5095,11 @@ impl Shadow {
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let re_started = crate::re_mem::started();
         self.copy(from, to);
+        #[cfg(feature = "diagnostics")]
+        crate::re_mem::refresh_copied_whole(from, to, re_started);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from

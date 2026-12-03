@@ -198,7 +198,7 @@ Which of ours can go is the last column: by a placement (sends, compares and ali
 | Session | Build | Console profile | Build kind | Spot | Scene | Frames (m) | Load / play / cutscene (m) | Records (m) | Dropped by a full queue (m) | Skipped (unknown to this reader) (m) | Cut-short tail (m) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | re-memory.vre | abababababababababababababababab | larger console | diagnostics | spot one | day | 10 | 2 / 8 / 0 | 50 | 0 | 0 | none |
-| re-frames.vre | abababababababababababababababab | larger console | diagnostics | spot two | - | 4 | 0 / 4 / 0 | 47 | 5 | 0 | none |
+| re-frames.vre | abababababababababababababababab | larger console | diagnostics | spot two | - | 4 | 0 / 4 / 0 | 48 | 5 | 0 | none |
 
 7 keys were seen; 1 of them in every session. A key is trusted by default when it is seen in each of at least four sessions covering two world spots, one interior, one cutscene and one loading transition.
 
@@ -208,15 +208,15 @@ Which of ours can go is the last column: by a placement (sends, compares and ali
 
 *Built from: Chunk, ChunkEnd, Map, ResourceDesc; 2 sessions.*
 
-| Area | Who allocates it (entry) | Kind | Size class | Instances (m) | Bytes, all instances (m) | Largest instance (m) | Median lifetime, frames (m) | Never ended (m) | Inside another chunk (m) | Remaps after creation (m) | Most common resource (dimension, format) |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| 0000000000000011 (streamed textures) | committed | 3 | 33 | 2 | 8.06 GiB | 8.00 GiB | - | 2 | 0 | 0 | 3, 67 |
-| 0000000000000033 | virtual alloc | 3 | 32 | 1 | 4.00 GiB | 4.00 GiB | - | 1 | 0 | 3 | - |
-| 0000000000000022 | heap | 3 | 31 | 1 | 2.00 GiB | 2.00 GiB | - | 1 | 0 | 0 | - |
-| 0000000000000077 | virtual alloc | 3 | 31 | 1 | 2.00 GiB | 2.00 GiB | 4 | 0 | 0 | 0 | - |
-| 0000000000000044 | committed | 3 | 30 | 1 | 1.00 GiB | 1.00 GiB | - | 1 | 0 | 0 | - |
-| 0000000000000055 | committed | 3 | 30 | 1 | 1.00 GiB | 1.00 GiB | - | 1 | 0 | 0 | - |
-| 0000000000000066 | placed | 3 | 30 | 1 | 1.00 GiB | 1.00 GiB | - | 1 | 1 | 0 | - |
+| Area | Who allocates it (entry) | Kind | Size class | Instances (m) | Bytes, all instances (m) | Largest instance (m) | Median lifetime, frames (m) | Never ended (m) | Inside another chunk (m) | Asked write-combined (m) | Remaps after creation (m) | Most common resource (dimension, format) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0000000000000011 (streamed textures) | committed | 3 | 33 | 2 | 8.06 GiB | 8.00 GiB | - | 2 | 0 | 0 | 0 | 3, 67 |
+| 0000000000000033 | virtual alloc | 3 | 32 | 1 | 4.00 GiB | 4.00 GiB | - | 1 | 0 | 1 | 3 | - |
+| 0000000000000022 | heap | 3 | 31 | 1 | 2.00 GiB | 2.00 GiB | - | 1 | 0 | 0 | 0 | - |
+| 0000000000000077 | virtual alloc | 3 | 31 | 1 | 2.00 GiB | 2.00 GiB | 4 | 0 | 0 | 0 | 0 | - |
+| 0000000000000044 | committed | 3 | 30 | 1 | 1.00 GiB | 1.00 GiB | - | 1 | 0 | 0 | 0 | - |
+| 0000000000000055 | committed | 3 | 30 | 1 | 1.00 GiB | 1.00 GiB | - | 1 | 0 | 0 | 0 | - |
+| 0000000000000066 | placed | 3 | 30 | 1 | 1.00 GiB | 1.00 GiB | - | 1 | 1 | 0 | 0 | - |
 
 **How deep a chain a key needs**
 
@@ -247,6 +247,14 @@ Which of ours can go is the last column: by a placement (sends, compares and ali
 | 0000000000000033 | 5 (not read by the card) | pages were mapped into it after creation (3 calls) | nothing stronger: it need not be on the card | 1 | yes |
 | 0000000000000077 | 5 (not read by the card) | nothing rules it out: the card was not seen to read it | nothing stronger: it need not be on the card | 1 | yes |
 | 0000000000000055 | 6 (mixed) | the card reads it (0 bytes asked, 10000 sent, 0 views); the processor wrote it after creation (10000 bytes, 0 write faults, 0 store samples); the processor read it (1 read faults, 0 load samples, 1 sites) | no processor read (then: CPU writes, card reads), or no processor write (then: class 4) | 1 | yes |
+
+**Keys the read watch could not confirm**
+
+*Built from: ReadUnconfirmed (a read-watch session, VICTORY_RE_READ): code outside the title's image touched the key's memory, so its chunk was given back unwatched.*
+
+| Area | Class (d) | Chunks given back (m) | Sessions (m) | First frame (m) | What that leaves open |
+|---|---|---|---|---|---|
+| 0000000000000011 (streamed textures) | 1 (card-only) | 1 | 1 | 3 | its class rests on no processor read being seen, and the watch did not look: a session with VICTORY_RE_READ_FORCE=1 on this key, or a perf mem join, confirms it |
 
 ## 4. What the card could do that the processor does now
 
@@ -408,7 +416,7 @@ The worst hop by its 95th percentile: uploaded to shown (15.000 ms).
 
 | Area | The table's class | Rule broken | Times (m) | First frame (m) | Detail of the first |
 |---|---|---|---|---|---|
-| 0000000000000011 (streamed textures) | 1 (card-only) | 2 | 1 | 2 | 4096 |
+| 0000000000000011 (streamed textures) | 1 (card-only) | 2: the processor read it | 1 | 2 | 4096 |
 
 ## 15. Totals and ranked recommendations
 

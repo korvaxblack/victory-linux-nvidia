@@ -110,7 +110,8 @@ pub(crate) fn run(options: Options) -> Result<()> {
                 ConsoleProfile::X => victory_re::format::PROFILE_SERIES_X,
                 ConsoleProfile::S => victory_re::format::PROFILE_SERIES_S,
             });
-            // (The hazard interpreter's verdicts join the report where `hazards` below is wired.)
+            // (The hazard interpreter's verdicts join the report whenever the files hold Command and Barrier
+            // records: `commands::report_to` runs it.)
             let extra = ReportFiles {
                 table,
                 profile,
@@ -122,13 +123,7 @@ pub(crate) fn run(options: Options) -> Result<()> {
             };
             said(commands::report_to(&files, extra, &output))
         }
-        Command::Hazards { file, frame } => {
-            let _ = (file, frame);
-            bail!(
-                "victory re hazards: the hazard interpreter (victory_re::hazard, component D) is wired to this \
-                 command when the harness's branches are merged"
-            )
-        }
+        Command::Hazards { file, frame } => said(commands::hazards(&file, frame)),
         Command::Diff { a, b } => said(commands::diff(&a, &b)),
         Command::Fingerprint { executable, output } => fingerprint(&executable, &output),
     }
@@ -147,25 +142,11 @@ fn fingerprint(executable: &std::path::Path, output: &std::path::Path) -> Result
         std::fs::read(executable).with_context(|| format!("reading {}", executable.display()))?;
     let prints = victory_pe::fingerprint::fingerprints(&image)
         .map_err(|e| anyhow!("{}: {e}", executable.display()))?;
-    std::fs::write(output, fingerprint_rows(&prints))
+    // The fact file as the static-analysis scripts read it (`victory_pe::fingerprint::tsv`).
+    std::fs::write(output, victory_pe::fingerprint::tsv(&prints))
         .with_context(|| format!("writing {}", output.display()))?;
     println!("{} functions written to {}", prints.len(), output.display());
     Ok(())
-}
-
-/// The fingerprint file's text: a header line, then offset (hex), length and masked hash (32 hex characters),
-/// tab-separated.
-fn fingerprint_rows(prints: &[victory_pe::fingerprint::FunctionPrint]) -> String {
-    let mut rows = String::from("offset\tlength\tmasked_hash\n");
-    for print in prints {
-        rows.push_str(&format!(
-            "{:x}\t{}\t{}\n",
-            print.offset,
-            print.length,
-            victory_re::format::hex(&print.hash)
-        ));
-    }
-    rows
 }
 
 #[cfg(test)]
@@ -266,8 +247,8 @@ mod tests {
         assert!(parse(&["diff", "a.vre"]).is_err());
     }
 
-    /// The commands run on files: info on a record file this test wrote, hazards saying it is not wired yet,
-    /// and fingerprint refusing to write inside the source tree.
+    /// The commands run on files: info and hazards on a record file this test wrote, and fingerprint refusing
+    /// to write inside the source tree and writing the scripts' fact file outside it.
     #[test]
     fn the_commands_run() {
         let tmp = tempfile::tempdir().unwrap();
@@ -284,15 +265,23 @@ mod tests {
             command: Command::Info { file: file.clone() },
         })
         .unwrap();
+        // The file holds one command (of frame 18) and its barrier: judged for that frame, refused for another.
+        run(Options {
+            command: Command::Hazards {
+                file: file.clone(),
+                frame: Some(18),
+            },
+        })
+        .unwrap();
         let said = run(Options {
             command: Command::Hazards {
                 file: file.clone(),
-                frame: None,
+                frame: Some(3),
             },
         })
         .unwrap_err()
         .to_string();
-        assert!(said.contains("wired"), "{said}");
+        assert!(said.contains("no Command record of frame 3"), "{said}");
         let inside = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("functions.tsv");
         let refused = run(Options {
             command: Command::Fingerprint {
@@ -307,17 +296,14 @@ mod tests {
                 .contains("inside the source tree")
                 && !inside.exists()
         );
-        let print = victory_pe::fingerprint::FunctionPrint {
-            offset: 0x1A00,
-            length: 96,
-            hash: [0xAB; 16],
-        };
-        assert_eq!(
-            fingerprint_rows(&[print]),
-            format!(
-                "offset\tlength\tmasked_hash\n1a00\t96\t{}\n",
-                "ab".repeat(16)
-            )
-        );
+        // A file that is no image is refused before anything is written.
+        let outside = tmp.path().join("functions.tsv");
+        let refused = run(Options {
+            command: Command::Fingerprint {
+                executable: tmp.path().join("a.vre"),
+                output: outside.clone(),
+            },
+        });
+        assert!(refused.is_err() && !outside.exists());
     }
 }

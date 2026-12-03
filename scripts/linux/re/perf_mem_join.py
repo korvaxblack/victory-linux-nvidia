@@ -42,7 +42,8 @@ HEADER = struct.Struct("<4sHH16sQIBBQ")  # magic, version, header length, build 
 HEADER_LEN = 64
 FRAME_OF = struct.Struct("<BBH")  # type, version, body length
 FRAME = struct.Struct("<IQIHBI")  # 1: frame, time us, draws, submissions, phase, dropped
-CHUNK = struct.Struct("<IIQHIQQQIB6I")  # 2: id, frame, key, entry, kind, flags, address, size, parent, chain
+CHUNK = struct.Struct("<IIQHIQQQIB6II")  # 2: id, frame, key, entry, kind, flags, address, size, parent, chain
+# length, chain, protection
 CHUNK_END = struct.Struct("<IIB")  # 3: id, frame, how
 SAMPLE = struct.Struct("<IQII")  # 12: site, key, loads, stores
 T_FRAME, T_CHUNK, T_CHUNK_END, T_SAMPLE = 1, 2, 3, 12

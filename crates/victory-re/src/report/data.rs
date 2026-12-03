@@ -115,8 +115,11 @@ impl Profile {
 /// The command line fills it from the interpreter; without it the sections that need it say so.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Hazards {
-    /// The recorded frames the interpreter ran over.
+    /// The recorded frames the interpreter judged.
     pub frames: u32,
+    /// Recorded frames it could not judge: they hold commands but no Touch record (a run's own records do
+    /// not say what draws touch; a capture's do, `victory replay --prune-check`).
+    pub unjudged: u32,
     pub passes: Vec<PassVerdicts>,
     pub overlap: Vec<OverlapRun>,
     pub dead: Vec<DeadWork>,
@@ -226,7 +229,12 @@ pub struct ChunkInfo {
     pub end: Option<u32>,
     pub chain: [u32; 6],
     pub chain_len: u8,
+    /// The page protection the title asked for (0: the entry point takes none).
+    pub protection: u32,
 }
+
+/// The write-combined bit of a page protection, as the title passes it.
+pub const WRITE_COMBINED: u32 = 0x400;
 
 /// A session's chunks by id.
 pub fn chunks_of(records: &[Record]) -> HashMap<u32, ChunkInfo> {
@@ -241,6 +249,7 @@ pub fn chunks_of(records: &[Record]) -> HashMap<u32, ChunkInfo> {
                 parent,
                 chain,
                 chain_len,
+                protection,
                 ..
             } => {
                 chunks.entry(id.0).or_insert(ChunkInfo {
@@ -251,6 +260,7 @@ pub fn chunks_of(records: &[Record]) -> HashMap<u32, ChunkInfo> {
                     end: None,
                     chain,
                     chain_len,
+                    protection,
                 });
             }
             Record::ChunkEnd { id, frame, .. } => {

@@ -32,7 +32,7 @@ def frame(n, time_us):
 
 
 def chunk(cid, key, at, size, n=0):
-    return record(pmj.T_CHUNK, pmj.CHUNK.pack(cid, n, key, 1, 0, 0, at, size, 0, 1, 0x1234, 0, 0, 0, 0, 0))
+    return record(pmj.T_CHUNK, pmj.CHUNK.pack(cid, n, key, 1, 0, 0, at, size, 0, 1, 0x1234, 0, 0, 0, 0, 0, 4))
 
 
 def chunk_end(cid, n=0):
@@ -251,6 +251,56 @@ class Main(Files):
         perf = self.write("perf.txt", "")
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(pmj.main([run, perf]), 1)
+
+
+
+def fixture(section):
+    """A section of the shared golden fixture (fixtures/side_files.txt): bytes written as hex text."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "side_files.txt")
+    data, inside = bytearray(), False
+    with open(path, encoding="ascii") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("["):
+                inside = line == f"[{section}]"
+            elif inside:
+                data += bytes(int(b, 16) for b in line.split())
+    assert data, f"no section [{section}] in {path}"
+    return bytes(data)
+
+
+def hex_lines(data):
+    return [" ".join(f"{b:02x}" for b in data[i : i + 16]) for i in range(0, len(data), 16)]
+
+
+class GoldenFixture(Files):
+    """One format on both sides: the record file the Rust crate writes is read here, and the side file written
+    here is the one the Rust reader's test reads (crates/victory-re/src/format.rs)."""
+
+    KEY = 0x1122_3344_5566_7788
+
+    def test_the_record_file_the_rust_writer_writes_is_read(self):
+        run = pmj.read_run(self.write("run.vre", fixture("run")))
+        self.assertEqual(len(run.header), 64)
+        self.assertEqual((run.base, run.size, run.start_us), (0x1_4000_0000, 0x80_0000, 1_764_000_000_000_000))
+        self.assertEqual(run.counts, {"records": 4, "unknown": 0, "short": 0, "cut_off": 0})
+        # The chunk (its body ends with the protection field) lives from the start to the frame after its end.
+        self.assertEqual(
+            [(c.id, c.key, c.at, c.end, c.born, c.ended) for c in run.chunks],
+            [(1, self.KEY, 0x2_0000_1000, 0x2_0000_5000, 1_764_000_000_000_000.0, 1_764_000_000_032_000.0)],
+        )
+        self.assertEqual(pmj.CHUNK.size, 0x4F)  # the body length the Rust writer gives a chunk
+
+    def test_the_side_file_written_is_the_fixture(self):
+        run = pmj.read_run(self.write("run.vre", fixture("run")))
+        rows = {(0x1234, self.KEY): [3, 1], (0x40, 0xA): [0, 7]}
+        written = pmj.side_file_bytes(run, rows)
+        self.assertEqual(hex_lines(written), hex_lines(fixture("samples")))
+        # And read back by this script's own reader.
+        path = self.write("run.samples.vre", written)
+        self.assertEqual(pmj.read_side_file(path)[1], [(0x40, 0xA, 0, 7), (0x1234, self.KEY, 3, 1)])
 
 
 if __name__ == "__main__":

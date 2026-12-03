@@ -40,6 +40,8 @@ fn chunk(
         parent: ChunkId(parent),
         chain_len: chain.len() as u8,
         chain: offsets,
+        // (One area asks for write-combined pages.)
+        protection: if key == 0x33 { 0x404 } else { 0x04 },
     }
 }
 
@@ -525,6 +527,12 @@ fn frame_records() -> Vec<Record> {
             frame: 2,
             detail: 4096,
         },
+        Record::ReadUnconfirmed {
+            chunk: ChunkId(1),
+            key: ContextKey(0x11),
+            frame: 3,
+            why: 1,
+        },
     ]);
     r
 }
@@ -573,6 +581,7 @@ fn full_inputs() -> Inputs {
         roles: [(0x11, "streamed textures".to_owned())].into(),
         hazards: Some(Hazards {
             frames: 2,
+            unjudged: 0,
             passes: vec![PassVerdicts {
                 pass: 0xB2B2,
                 title_needed: 0,
@@ -1077,8 +1086,18 @@ fn the_sections_figures_are_the_records() {
     );
     assert_eq!(
         cells_of(&doc, "14. Contradictions", 0)[0][2..5],
-        ["2", "1", "2"]
+        ["2: the processor read it", "1", "2"]
     );
+    // The key the read watch gave back is listed with its class and what that leaves open.
+    let unconfirmed = cells_of(&doc, "3. What should live", 1);
+    assert_eq!(unconfirmed.len(), 1);
+    assert_eq!(unconfirmed[0][0], "0000000000000011 (streamed textures)");
+    assert_eq!(unconfirmed[0][2..5], ["1", "1", "3"]);
+    assert!(unconfirmed[0][5].contains("VICTORY_RE_READ_FORCE=1"));
+    // The write-combined bit the title asked for is counted per area.
+    let map = cells_of(&doc, "2. The memory map", 0);
+    let combined = |key: &str| map.iter().find(|r| r[0].starts_with(key)).unwrap()[10].clone();
+    assert_eq!((combined("0000000000000033"), combined("0000000000000022")), ("1".to_owned(), "0".to_owned()));
     let coverage = cells_of(&doc, "1. Sessions", 0);
     assert_eq!(coverage[0][6..8], ["10", "2 / 8 / 0"]);
     assert_eq!(

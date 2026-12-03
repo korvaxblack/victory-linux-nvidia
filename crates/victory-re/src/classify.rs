@@ -626,6 +626,7 @@ pub(crate) mod tests {
             parent: ChunkId(0),
             chain_len: 0,
             chain: [0; 6],
+            protection: 0,
         }
     }
 

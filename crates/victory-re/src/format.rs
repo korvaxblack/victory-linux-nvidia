@@ -253,6 +253,7 @@ pub fn encode(record: &Record, out: &mut Vec<u8>) {
             parent,
             chain_len,
             chain,
+            protection,
         } => {
             e.u32(id.0)
                 .u32(frame)
@@ -266,6 +267,7 @@ pub fn encode(record: &Record, out: &mut Vec<u8>) {
             for offset in chain {
                 e.u32(offset);
             }
+            e.u32(protection);
         }
         Record::ChunkEnd { id, frame, how } => {
             e.u32(id.0).u32(frame).u8(how as u8);
@@ -421,6 +423,14 @@ pub fn encode(record: &Record, out: &mut Vec<u8>) {
                 .u32(bytes)
                 .u16(pieces)
                 .u8(why as u8);
+        }
+        Record::ReadUnconfirmed {
+            chunk,
+            key,
+            frame,
+            why,
+        } => {
+            e.u32(chunk.0).u64(key.0).u32(frame).u8(why);
         }
         Record::Pass {
             frame,
@@ -594,6 +604,7 @@ pub fn decode(ty: u8, body: &[u8]) -> Option<Record> {
                 }
                 chain
             },
+            protection: d.u32()?,
         },
         3 => Record::ChunkEnd {
             id: d.chunk()?,
@@ -697,6 +708,12 @@ pub fn decode(ty: u8, body: &[u8]) -> Option<Record> {
             bytes: d.u32()?,
             pieces: d.u16()?,
             why: ReadBackWhy::from_raw(d.u8()?)?,
+        },
+        16 => Record::ReadUnconfirmed {
+            chunk: d.chunk()?,
+            key: d.key()?,
+            frame: d.u32()?,
+            why: d.u8()?,
         },
         20 => Record::Pass {
             frame: d.u32()?,
@@ -953,6 +970,7 @@ pub fn one_of_each() -> Vec<Record> {
             parent: ChunkId(3),
             chain_len: 6,
             chain: [0x10, 0x2000, 0x30_0000, 0x4000_0000, 5, 6],
+            protection: 0x0000_0404,
         },
         Record::ChunkEnd {
             id: c,
@@ -1056,6 +1074,12 @@ pub fn one_of_each() -> Vec<Record> {
             bytes: 4096,
             pieces: 3,
             why: ReadBackWhy::Sync,
+        },
+        Record::ReadUnconfirmed {
+            chunk: c,
+            key: k,
+            frame: 17,
+            why: 1,
         },
         Record::Pass {
             frame: 18,
@@ -1164,7 +1188,8 @@ mod tests {
         assert_eq!(
             types,
             [
-                1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30
+                1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+                30
             ]
         );
         let mut bytes = Vec::new();
@@ -1288,6 +1313,164 @@ mod tests {
             read_bytes(b"MZ\x90\x00 and more"),
             Err(ReadError::NotARecordFile)
         ));
+    }
+
+    /// The shared golden fixture (`scripts/linux/re/fixtures/side_files.txt`): bytes as hex text, by section.
+    /// `#` lines are comments, `[name]` begins a section.
+    fn fixture(section: &str) -> Vec<u8> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/linux/re/fixtures/side_files.txt"
+        );
+        let text = std::fs::read_to_string(path).expect("the shared fixture");
+        let mut bytes = Vec::new();
+        let mut inside = false;
+        for line in text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            if line.starts_with('[') {
+                inside = line == format!("[{section}]");
+            } else if inside {
+                bytes.extend(
+                    line.split_whitespace()
+                        .map(|b| u8::from_str_radix(b, 16).expect("a hex byte")),
+                );
+            }
+        }
+        assert!(!bytes.is_empty(), "no section [{section}] in {path}");
+        bytes
+    }
+
+    /// One format, proven on both sides of it with one fixture. The `[run]` section is a record file as this
+    /// crate writes it (the Python tests read it with the join script's reader); the `[samples]` and `[threads]`
+    /// sections are side files as the join script and the thread sampler write them (their tests compare what
+    /// they write with the same hex), read here by the reader the reports use.
+    #[test]
+    fn the_shared_fixture_is_read_and_written_the_same_on_both_sides() {
+        let run_header = Header {
+            version: FORMAT_VERSION,
+            build: std::array::from_fn(|i| i as u8),
+            image_base: 0x1_4000_0000,
+            image_size: 0x80_0000,
+            profile: PROFILE_SERIES_S,
+            flags: FLAG_DIAGNOSTICS | FLAG_WINE,
+            start_us: 1_764_000_000_000_000,
+        };
+        let key = ContextKey(0x1122_3344_5566_7788);
+        let frame = |frame, time_us| Record::Frame {
+            frame,
+            time_us,
+            draws: 100,
+            submissions: 2,
+            phase: Phase::Play,
+            dropped: 0,
+        };
+        let run = [
+            Record::Chunk {
+                id: ChunkId(1),
+                frame: 0,
+                key,
+                entry: Entry::VirtualAlloc,
+                kind: 0x3000,
+                flags: 0x21,
+                address: 0x2_0000_1000,
+                size: 0x4000,
+                parent: ChunkId(0),
+                chain_len: 2,
+                chain: [0x1234, 0x5678, 0, 0, 0, 0],
+                protection: 0x404,
+            },
+            frame(0, 16_000),
+            Record::ChunkEnd {
+                id: ChunkId(1),
+                frame: 1,
+                how: EndHow::Freed,
+            },
+            frame(1, 32_000),
+        ];
+        let mut written = Vec::new();
+        write(&mut written, &run_header, &run).unwrap();
+        assert_eq!(
+            hex_lines(&written),
+            hex_lines(&fixture("run")),
+            "what this crate writes is the fixture's record file"
+        );
+        let file = read_bytes(&fixture("run")).unwrap();
+        assert_eq!(
+            (file.header, file.records.as_slice()),
+            (run_header, &run[..])
+        );
+
+        // The join script's side file: the run's header, then access samples by key and site.
+        let samples = read_bytes(&fixture("samples")).unwrap();
+        assert_eq!(samples.header, run_header);
+        assert_eq!(
+            samples.records,
+            [
+                Record::AccessSample {
+                    site: 0x40,
+                    key: ContextKey(0xA),
+                    loads: 0,
+                    stores: 7
+                },
+                Record::AccessSample {
+                    site: 0x1234,
+                    key,
+                    loads: 3,
+                    stores: 1
+                },
+            ]
+        );
+        assert_eq!((samples.skipped, samples.truncated), (0, 0));
+
+        // The thread sampler's side file: a 64-byte header with the start time at byte 38, then thread rows.
+        let bytes = fixture("threads");
+        assert_eq!(bytes.len(), HEADER_LEN + 2 * (4 + 25));
+        assert_eq!(
+            u64::from_le_bytes(bytes[38..46].try_into().unwrap()),
+            1_764_000_000_000_000
+        );
+        let threads = read_bytes(&bytes).unwrap();
+        assert_eq!(
+            threads.header,
+            Header {
+                version: FORMAT_VERSION,
+                flags: FLAG_WINE,
+                start_us: 1_764_000_000_000_000,
+                ..Header::default()
+            }
+        );
+        let row = |group, cpu_ns, wait_ns| Record::Thread {
+            first_frame: 100,
+            last_frame: 400,
+            group,
+            cpu_ns,
+            wait_ns,
+        };
+        assert_eq!(
+            threads.records,
+            [
+                row(ThreadGroup::TitleMainWorkers, 5_000_000_000, 6),
+                row(ThreadGroup::OtherOurs, 7, 8)
+            ]
+        );
+        assert_eq!((threads.skipped, threads.truncated), (0, 0));
+    }
+
+    /// Bytes as the fixture writes them: 16 a line, two hex digits each.
+    fn hex_lines(bytes: &[u8]) -> String {
+        bytes
+            .chunks(16)
+            .map(|line| {
+                line.iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Text side files: both kinds, a malformed line counted and not fatal.

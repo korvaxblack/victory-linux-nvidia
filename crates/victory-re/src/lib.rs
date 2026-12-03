@@ -253,7 +253,9 @@ pub struct Access {
 pub enum Record {
     /// 1: a frame ended.
     Frame { frame: u32, time_us: u64, draws: u32, submissions: u16, phase: Phase, dropped: u32 },
-    /// 2: a chunk began. `flags`: the console's bits as passed; `parent`: the chunk it lies in (0: none).
+    /// 2: a chunk began. `flags`: the console's bits as passed; `parent`: the chunk it lies in (0: none);
+    /// `protection`: the page protection the title asked for (its write-combined bit among them; 0: the entry
+    /// point takes none).
     Chunk {
         id: ChunkId,
         frame: u32,
@@ -266,6 +268,7 @@ pub enum Record {
         parent: ChunkId,
         chain_len: u8,
         chain: [u32; 6],
+        protection: u32,
     },
     /// 3: a chunk ended.
     ChunkEnd { id: ChunkId, frame: u32, how: EndHow },
@@ -320,6 +323,10 @@ pub enum Record {
     Texture { chunk: ChunkId, frame: u32, time_us: u64, event: TextureEvent, bytes: u32 },
     /// 15: GPU results landed back in title memory.
     ReadBack { chunk: ChunkId, frame: u32, time_us: u64, bytes: u32, pieces: u16, why: ReadBackWhy },
+    /// 16: the read watch could not confirm who reads `key`'s memory: code outside the title's image (our own
+    /// layer, the system) touched `chunk`, so the chunk was given back unwatched (`VICTORY_RE_READ_FORCE=1`
+    /// watches it all the same). `why`: 1, a touch from outside the title's image.
+    ReadUnconfirmed { chunk: ChunkId, key: ContextKey, frame: u32, why: u8 },
     /// 20: a pass (§2.5).
     Pass { frame: u32, index: u16, queue: u8, name: u64, first_command: u32, commands: u16, targets: u64 },
     /// 21: a command.
@@ -379,6 +386,7 @@ impl Record {
             Record::Storage { .. } => 13,
             Record::Texture { .. } => 14,
             Record::ReadBack { .. } => 15,
+            Record::ReadUnconfirmed { .. } => 16,
             Record::Pass { .. } => 20,
             Record::Command { .. } => 21,
             Record::Touch { .. } => 22,
@@ -524,6 +532,20 @@ pub fn put(record: &Record) {
     if recording() && let Some(writer) = WRITER.get() {
         writer.push(record);
     }
+}
+
+/// Hands `record` to the writer thread only, past the sinks: what a sink itself records of what it was shown
+/// (check mode's contradictions), so that no sink is entered from inside a sink.
+pub fn put_quiet(record: &Record) {
+    if recording() && let Some(writer) = WRITER.get() {
+        writer.push(record);
+    }
+}
+
+/// The title's build as the launcher gave it ([`set_build`]): the first 16 bytes of the BLAKE3 hash of its
+/// executable (zeros before).
+pub fn build() -> [u8; 16] {
+    BUILD.lock().unwrap_or_else(|e| e.into_inner()).0
 }
 
 /// The number of the frame being recorded: what a record made now carries as its `frame`. It starts at 0 and

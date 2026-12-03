@@ -242,7 +242,7 @@ pub extern "system" fn XMemVirtualAlloc(
         victory_gpu::title_memory_gpu_only(at as usize, size);
     }
     #[cfg(feature = "diagnostics")]
-    victory_gpu::re_mem::virtual_allocated(at as usize, size, asked_kind, flags, !constrained);
+    victory_gpu::re_mem::virtual_allocated(at as usize, size, asked_kind, flags, asked, !constrained);
     note_protection(asked, kind, flags, at as usize, size);
     at
 }

@@ -926,6 +926,7 @@ fn memory_map(data: &Data) -> Section {
         lifetimes: Vec<u64>,
         live: u64,
         inside: u64,
+        combined: u64,
         desc: BTreeMap<(u8, u16), u64>,
         chains: BTreeSet<Vec<u32>>,
     }
@@ -940,6 +941,7 @@ fn memory_map(data: &Data) -> Section {
                 None => area.live += 1,
             }
             area.inside += u64::from(chunk.parent != 0);
+            area.combined += u64::from(chunk.protection & super::data::WRITE_COMBINED != 0);
             area.chains
                 .insert(chunk.chain[..usize::from(chunk.chain_len.min(6))].to_vec());
         }
@@ -975,6 +977,7 @@ fn memory_map(data: &Data) -> Section {
             "Median lifetime, frames (m)",
             "Never ended (m)",
             "Inside another chunk (m)",
+            "Asked write-combined (m)",
             "Remaps after creation (m)",
             "Most common resource (dimension, format)",
         ],
@@ -1010,6 +1013,7 @@ fn memory_map(data: &Data) -> Section {
             },
             Cell::count(area.live),
             Cell::count(area.inside),
+            Cell::count(area.combined),
             Cell::count(e.remaps),
             Cell::text(desc.map_or("-".to_owned(), |((dimension, format), _)| {
                 format!("{dimension}, {format}")
@@ -1114,6 +1118,49 @@ fn classes(data: &Data) -> Section {
              the key.",
         );
     }
+    // Keys a read-watch session gave back: our own layer (or the system) reads their memory, so the watch
+    // could not tell the title's reads from ours.
+    let mut unconfirmed: BTreeMap<ContextKey, (u64, BTreeSet<usize>, u32)> = BTreeMap::new();
+    for (s, record) in data.records() {
+        if let Record::ReadUnconfirmed { key, frame, .. } = *record {
+            let u = unconfirmed.entry(key).or_insert((0, BTreeSet::new(), frame));
+            u.0 += 1;
+            u.1.insert(s);
+            u.2 = u.2.min(frame);
+        }
+    }
+    let mut table = Table::new(
+        "Keys the read watch could not confirm",
+        "ReadUnconfirmed (a read-watch session, VICTORY_RE_READ): code outside the title's image touched the \
+         key's memory, so its chunk was given back unwatched",
+        &[
+            "Area",
+            "Class (d)",
+            "Chunks given back (m)",
+            "Sessions (m)",
+            "First frame (m)",
+            "What that leaves open",
+        ],
+        "no ReadUnconfirmed record: no read-watch session gave a key back (or none of these sessions ran one)",
+    );
+    for (key, (chunks, sessions, frame)) in unconfirmed {
+        let class = data.verdicts.class(key);
+        table.row(vec![
+            Cell::text(data.name(Some(key))),
+            class_cell(class),
+            Cell::count(chunks),
+            Cell::count(sessions.len() as u64),
+            Cell::count(frame.into()),
+            Cell::text(match class {
+                Class::CardOnly | Class::CpuWritesCardReads | Class::CpuWritesCardReadsRemapped => {
+                    "its class rests on no processor read being seen, and the watch did not look: a session \
+                     with VICTORY_RE_READ_FORCE=1 on this key, or a perf mem join, confirms it"
+                }
+                _ => "who of the title reads it: VICTORY_RE_READ_FORCE=1 on this key watches it all the same",
+            }),
+        ]);
+    }
+    section.table(table);
     section
 }
 
@@ -1841,6 +1888,13 @@ fn barriers(data: &Data, gpu: &Gpu) -> Section {
              each barrier needed or redundant. The counts above are the records' own.",
         );
     }
+    if let Some(unjudged) = hazards.map(|h| h.unjudged).filter(|n| *n > 0) {
+        section.absent(format!(
+            "{unjudged} recorded frames hold commands but no Touch record, so their barriers are not judged: a \
+             run's own records do not say what draws touch. A replay capture does: `victory replay <capture> \
+             --prune-check` judges its barriers and proves the verdicts on the card."
+        ));
+    }
     section
 }
 
@@ -1894,6 +1948,13 @@ fn overlap(data: &Data) -> Section {
         );
         return section;
     };
+    if hazards.unjudged > 0 {
+        section.absent(format!(
+            "{} recorded frames hold no Touch record and were not judged: nothing below is said of them \
+             (`victory replay <capture> --prune-check` judges a capture).",
+            hazards.unjudged
+        ));
+    }
     let mut runs = Table::new(
         "Dispatch runs that could run beside the draws around them",
         &format!(
@@ -1974,7 +2035,10 @@ fn contradictions(data: &Data) -> Section {
         table.row(vec![
             Cell::text(data.name(Some(key))),
             class_cell(Class::from_raw(class).unwrap_or(Class::Unknown)),
-            Cell::count(rule.into()),
+            Cell::text(match crate::check::Rule::from_raw(rule) {
+                Some(named) => format!("{rule}: {}", named.name()),
+                None => rule.to_string(),
+            }),
             Cell::count(count),
             Cell::count(frame.into()),
             Cell::count(detail.into()),

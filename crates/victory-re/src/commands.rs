@@ -1,13 +1,15 @@
 //! What the `victory re` subcommands do (§2.8), apart from reading the command line: files in, text or files
 //! out. Kept here, not in the launcher, so it is tested wherever this crate is.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::Record;
 use crate::classify::{Class, Verdicts, classify};
 use crate::format::{self, FLAG_DIAGNOSTICS, FLAG_WINE, PROFILE_SERIES_S};
-use crate::report::{self, Framelog, Hazards, Inputs, Profile, Session};
+use crate::hazard::{self, BarrierVerdict, Hazard, Verdict};
+use crate::report::{self, Framelog, Hazards, Inputs, PassVerdicts, Profile, Session};
+use crate::{Origin, Record};
 use crate::table::Table;
 
 /// Why a subcommand could not do its work, in words for the terminal.
@@ -33,6 +35,7 @@ pub fn type_name(ty: u8) -> &'static str {
         13 => "Storage",
         14 => "Texture",
         15 => "ReadBack",
+        16 => "ReadUnconfirmed",
         20 => "Pass",
         21 => "Command",
         22 => "Touch",
@@ -211,7 +214,8 @@ pub struct ReportFiles {
     pub roles: Option<PathBuf>,
     /// The console profile to budget against, where the header's is not wanted.
     pub console: Option<u8>,
-    /// The hazard interpreter's verdicts, where the caller ran it.
+    /// The hazard interpreter's verdicts, where the caller has them already; `None`: the interpreter is run
+    /// over the sessions that hold Command and Barrier records ([`hazards_of`]).
     pub hazards: Option<Hazards>,
 }
 
@@ -256,7 +260,12 @@ pub fn report_to(files: &[PathBuf], extra: ReportFiles, out: &Path) -> Result<St
             .map(|p| read(p).map(|t| report::parse_roles(&t)))
             .transpose()?
             .unwrap_or_default(),
-        hazards: extra.hazards,
+        hazards: None,
+    };
+    // The hazard interpreter's verdicts, wherever the sessions hold commands and barriers to judge.
+    let inputs = Inputs {
+        hazards: extra.hazards.or_else(|| hazards_of(&inputs.sessions)),
+        ..inputs
     };
     if inputs.sessions.is_empty() {
         return Err(
@@ -280,6 +289,205 @@ pub fn report_to(files: &[PathBuf], extra: ReportFiles, out: &Path) -> Result<St
         );
     }
     Ok(summary)
+}
+
+/// A needed sync point's hazard in words: the pair of commands and what the later does.
+fn hazard_words(verdict: &BarrierVerdict) -> Option<String> {
+    let ((earlier, later), hazard) = (verdict.pair?, verdict.hazard?);
+    let what = match hazard {
+        Hazard::ReadAfterWrite => "reads what",
+        Hazard::WriteAfterRead => "writes what",
+        Hazard::WriteAfterWrite => "writes over what",
+    };
+    let did = if hazard == Hazard::WriteAfterRead {
+        "read"
+    } else {
+        "wrote"
+    };
+    let resource = if verdict.pair_resource & (1 << 31) != 0 {
+        format!("host resource {}", verdict.pair_resource & !(1 << 31))
+    } else {
+        format!("chunk {}", verdict.pair_resource)
+    };
+    Some(format!(
+        "command {later} {what} command {earlier} {did} ({resource}, frame {})",
+        verdict.frame
+    ))
+}
+
+/// The frames of `records` that hold a Command.
+fn command_frames(records: &[Record]) -> BTreeSet<u32> {
+    records
+        .iter()
+        .filter_map(|r| match r {
+            Record::Command { frame, .. } => Some(*frame),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The hazard interpreter's verdicts over `sessions` in the shape the reports show ([`Hazards`]): per pass, the
+/// title's and our barriers and waits found needed and redundant with a hazard that makes one needed; the
+/// overlap runs; the dead work. `None` unless a session holds both Command and Barrier records.
+pub fn hazards_of(sessions: &[Session]) -> Option<Hazards> {
+    let mut out = Hazards::default();
+    let mut passes: BTreeMap<u64, PassVerdicts> = BTreeMap::new();
+    let mut any = false;
+    for session in sessions {
+        let records = &session.file.records;
+        let has = |is: fn(&Record) -> bool| records.iter().any(is);
+        if !has(|r| matches!(r, Record::Command { .. }))
+            || !has(|r| matches!(r, Record::Barrier { .. }))
+        {
+            continue;
+        }
+        any = true;
+        let analysis = hazard::analyse(records);
+        let unjudged = analysis.unjudged_frames.len() as u32;
+        out.unjudged += unjudged;
+        out.frames += (command_frames(records).len() as u32).saturating_sub(unjudged);
+        for verdict in &analysis.barriers {
+            let needed = match verdict.verdict {
+                Verdict::Needed => true,
+                Verdict::Redundant => false,
+                Verdict::Unknown => continue,
+            };
+            let pass = passes
+                .entry(verdict.pass)
+                .or_insert_with(|| PassVerdicts {
+                    pass: verdict.pass,
+                    ..PassVerdicts::default()
+                });
+            let count = match (verdict.origin, needed) {
+                (Origin::Title, true) => &mut pass.title_needed,
+                (Origin::Title, false) => &mut pass.title_redundant,
+                (Origin::Ours, true) => &mut pass.ours_needed,
+                (Origin::Ours, false) => &mut pass.ours_redundant,
+            };
+            *count += 1;
+            if pass.example.is_empty()
+                && let Some(words) = hazard_words(verdict)
+            {
+                pass.example = words;
+            }
+        }
+        out.overlap
+            .extend(analysis.overlaps.iter().map(|run| report::OverlapRun {
+                pass: run.pass,
+                first_command: run.first_command,
+                dispatches: run.commands,
+            }));
+        out.dead
+            .extend(analysis.dead_commands.iter().map(|dead| report::DeadWork {
+                pass: dead.pass,
+                command: dead.command,
+                program: dead.program,
+                why: if dead.overwritten {
+                    "everything it wrote was overwritten unread within the frame".to_owned()
+                } else {
+                    "what it wrote was unread at the frame's end (a later frame or the screen may read it)"
+                        .to_owned()
+                },
+            }));
+    }
+    for pass in passes.values_mut().filter(|p| p.example.is_empty()) {
+        pass.example = "none: no barrier or wait of this pass guards a hazard".into();
+    }
+    out.passes = passes.into_values().collect();
+    any.then_some(out)
+}
+
+/// `victory re hazards`: each recorded barrier and queue wait judged needed or redundant, by pass (§2.9), over
+/// every recorded frame of the file or over `frame` alone; then the overlap candidates and the dead work.
+pub fn hazards(path: &Path, frame: Option<u32>) -> Result<String, Error> {
+    let session = with_path(report::load_session(path), path)?;
+    // One frame: its records only. A Touch belongs to the frame of the last Command before it.
+    let mut inside = frame.is_none();
+    let records: Vec<Record> = session
+        .file
+        .records
+        .iter()
+        .filter(|record| {
+            match **record {
+                Record::Command { frame: f, .. }
+                | Record::Barrier { frame: f, .. }
+                | Record::QueueEvent { frame: f, .. }
+                | Record::Pass { frame: f, .. } => inside = frame.is_none_or(|only| only == f),
+                Record::Touch { .. } => {}
+                _ => return false,
+            }
+            inside
+        })
+        .copied()
+        .collect();
+    let frames = command_frames(&records);
+    if frames.is_empty() {
+        return Err(match frame {
+            Some(frame) => format!("{}: no Command record of frame {frame}", path.display()),
+            None => format!(
+                "{}: no Command record (a session recorded with VICTORY_RE_FRAME=1 gives them)",
+                path.display()
+            ),
+        }
+        .into());
+    }
+    let analysis = hazard::analyse(&records);
+    let (needed, redundant) = analysis.counts();
+    let unknown = analysis.barriers.len() - needed - redundant;
+    let mut out = format!(
+        "{} recorded frames, {} barriers and queue waits: {needed} needed, {redundant} redundant, {unknown} not judged\n",
+        frames.len(),
+        analysis.barriers.len()
+    );
+    if !analysis.unjudged_frames.is_empty() {
+        let _ = writeln!(
+            out,
+            "not judged: {} frames hold commands but no Touch record (a run's own records do not say what draws \
+             touch; `victory replay <capture> --prune-check` judges a capture)",
+            analysis.unjudged_frames.len()
+        );
+    }
+    let mut judged = session;
+    judged.file.records = records;
+    let shaped = hazards_of(std::slice::from_ref(&judged)).unwrap_or_default();
+    if !shaped.passes.is_empty() {
+        out.push_str(
+            "pass\ttitle needed\ttitle redundant\tours needed\tours redundant\ta hazard that makes one needed\n",
+        );
+    }
+    for pass in &shaped.passes {
+        let _ = writeln!(
+            out,
+            "{:016x}\t{}\t{}\t{}\t{}\t{}",
+            pass.pass,
+            pass.title_needed,
+            pass.title_redundant,
+            pass.ours_needed,
+            pass.ours_redundant,
+            pass.example
+        );
+    }
+    let _ = writeln!(
+        out,
+        "overlap candidates: {} runs of dispatches",
+        shaped.overlap.len()
+    );
+    for run in &shaped.overlap {
+        let _ = writeln!(
+            out,
+            "  pass {:016x}: {} dispatches from command {}",
+            run.pass, run.dispatches, run.first_command
+        );
+    }
+    let _ = writeln!(out, "dead work: {} commands", shaped.dead.len());
+    for dead in &shaped.dead {
+        let _ = writeln!(
+            out,
+            "  pass {:016x} command {} program {:016x}: {}",
+            dead.pass, dead.command, dead.program, dead.why
+        );
+    }
+    Ok(out)
 }
 
 /// `victory re diff`: the keys whose class or access differs between two sessions, one a line.
@@ -486,6 +694,128 @@ mod tests {
     }
 
     /// Binary side files (only samples and thread rows) are told from sessions.
+    /// A session with frame-structure records: frame 5 has touches (a write, then a read of chunk 9, with a
+    /// barrier of ours on it between them, a title barrier on another resource, and a title barrier that
+    /// stands before the write), frame 6 has none.
+    fn frame_session() -> Vec<u8> {
+        use crate::{BarrierKind, CommandKind, TouchHow};
+        let command = |frame, index| Record::Command {
+            frame,
+            index,
+            list: 0,
+            kind: CommandKind::Draw,
+            program: 0xD0 + u64::from(index),
+            origin: Origin::Title,
+        };
+        let touch = |command, how| Record::Touch {
+            command,
+            resource: 9,
+            subresource: 0,
+            how,
+            first: 0,
+            length: 0,
+        };
+        let barrier = |frame, before_command, origin, resource| Record::Barrier {
+            frame,
+            before_command,
+            list: 0,
+            origin,
+            kind: BarrierKind::Transition,
+            resource,
+            subresource: 0,
+            from: 1,
+            to: 2,
+        };
+        let records = vec![
+            Record::Pass {
+                frame: 5,
+                index: 0,
+                queue: 0,
+                name: 0xAA55,
+                first_command: 0,
+                commands: 2,
+                targets: 0,
+            },
+            barrier(5, 0, Origin::Title, 9),
+            command(5, 0),
+            touch(0, TouchHow::Write),
+            barrier(5, 1, Origin::Ours, 9),
+            barrier(5, 1, Origin::Title, 77),
+            command(5, 1),
+            touch(1, TouchHow::Read),
+            command(6, 0),
+            barrier(6, 1, Origin::Ours, 9),
+            command(6, 1),
+        ];
+        let mut bytes = Vec::new();
+        format::write(&mut bytes, &Header::default(), &records).unwrap();
+        bytes
+    }
+
+    /// `victory re hazards` judges a file's barriers by pass, one frame or all; and `victory re report` holds
+    /// the same verdicts whenever the files hold Command and Barrier records, and says so when they do not.
+    #[test]
+    fn the_hazard_verdicts_reach_the_command_line_and_the_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (frames, memory) = (tmp.path().join("frames.vre"), tmp.path().join("memory.vre"));
+        std::fs::write(&frames, frame_session()).unwrap();
+        std::fs::write(&memory, session(7, false)).unwrap();
+
+        let text = hazards(&frames, None).unwrap();
+        assert!(
+            text.starts_with(
+                "2 recorded frames, 4 barriers and queue waits: 1 needed, 2 redundant, 1 not judged\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("not judged: 1 frames hold commands but no Touch record"), "{text}");
+        assert!(
+            text.contains(
+                "000000000000aa55\t0\t2\t1\t0\tcommand 1 reads what command 0 wrote (chunk 9, frame 5)\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("overlap candidates: 0 runs") && text.contains("dead work: 0 commands"), "{text}");
+        // One frame alone.
+        let five = hazards(&frames, Some(5)).unwrap();
+        assert!(five.starts_with("1 recorded frames, 3 barriers and queue waits: 1 needed, 2 redundant, 0 not judged\n"), "{five}");
+        let six = hazards(&frames, Some(6)).unwrap();
+        assert!(six.starts_with("1 recorded frames, 1 barriers and queue waits: 0 needed, 0 redundant, 1 not judged\n"), "{six}");
+        assert!(hazards(&frames, Some(7)).unwrap_err().to_string().contains("no Command record of frame 7"));
+        assert!(hazards(&memory, None).unwrap_err().to_string().contains("VICTORY_RE_FRAME=1"));
+
+        // The shape the reports show.
+        let loaded = load(&[frames.clone(), memory.clone()]).unwrap();
+        let shaped = hazards_of(&loaded.sessions).unwrap();
+        assert_eq!((shaped.frames, shaped.unjudged), (1, 1));
+        assert_eq!(
+            shaped.passes,
+            [PassVerdicts {
+                pass: 0xAA55,
+                title_needed: 0,
+                title_redundant: 2,
+                ours_needed: 1,
+                ours_redundant: 0,
+                example: "command 1 reads what command 0 wrote (chunk 9, frame 5)".into(),
+            }]
+        );
+        // A session without commands and barriers gives none.
+        assert!(hazards_of(&load(std::slice::from_ref(&memory)).unwrap().sessions).is_none());
+
+        // The report: with the frame session the verdicts are in it; without, it says they are not.
+        let with = tmp.path().join("with");
+        report_to(&[memory.clone(), frames], ReportFiles::default(), &with).unwrap();
+        let markdown = std::fs::read_to_string(with.join("report.md")).unwrap();
+        assert!(markdown.contains("0 / 2") && markdown.contains("1 / 0"), "the verdicts by pass");
+        assert!(markdown.contains("command 1 reads what command 0 wrote (chunk 9, frame 5)"));
+        assert!(markdown.contains("1 recorded frames hold commands but no Touch record"));
+        assert!(!markdown.contains("The hazard interpreter's verdicts are not in this report"));
+        let without = tmp.path().join("without");
+        report_to(&[memory], ReportFiles::default(), &without).unwrap();
+        let markdown = std::fs::read_to_string(without.join("report.md")).unwrap();
+        assert!(markdown.contains("The hazard interpreter's verdicts are not in this report"));
+    }
+
     #[test]
     fn a_binary_side_file_is_not_a_session() {
         let tmp = tempfile::tempdir().unwrap();

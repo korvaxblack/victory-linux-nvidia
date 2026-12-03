@@ -17,13 +17,16 @@
 //!
 //! **Per frame**, at the present ([`presented`]): one Access record per chunk touched (written, asked, copied,
 //! sent, declared, landed, fetched, storage-written; askings, guards, and the nanoseconds of each mechanism), the
-//! mappings merged per chunk, kind and source (Map), the read-backs per chunk (ReadBack), then the Frame record.
+//! mappings merged per chunk, kind and source (Map), the read-backs per chunk (ReadBack); then the harness's
+//! frame boundary (`victory_re::frame`), which writes the frame's one Frame record. Every record's frame is
+//! `victory_re::current_frame()`, the one frame number of the harness.
 //!
-//! **Not seen here** (no hook at those places): pages the watch finds written when a submission asks about all
-//! its ranges at once (`watch::ask_ahead`, `ask_once`), memory not write-watched that a refresh copies whole
-//! (`Shadow::update_free`), the time of snapshots and compares, and host copies other than those of title
-//! buffers and windows (host textures, twins, pool pieces, targets: no single place makes and lets go of each).
-//! Host copies are recorded made when first refreshed.
+//! **The read watch** (`crate::re_read`) is told of every chunk with a CPU address of the title's (allocations,
+//! mapped views, resources) when it is made, and before its memory goes.
+//!
+//! **Not seen here** (no hook at those places): the time of snapshots and compares, and host copies other than
+//! those of title buffers and windows (host textures, twins, pool pieces, targets: no single place makes and
+//! lets go of each). Host copies are recorded made when first refreshed.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
@@ -308,6 +311,29 @@ struct Physical {
 /// Merged mappings of a frame: lowest address, bytes, calls.
 type Merged = (u64, u64, u32);
 
+/// What the read watch (`crate::re_read`) is told of a chunk with a CPU address of the title's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Note {
+    Made { id: u32, key: ContextKey, address: u64, size: u64 },
+    Ended(u32),
+}
+
+/// Whether chunks of `entry` are memory the title's processor addresses (the read watch is told of them): its
+/// allocations, the views it maps, its resources. Not physical pages (mapped nowhere yet), nor heaps (the
+/// resources placed in them are chunks of their own).
+fn title_addressed(entry: Entry) -> bool {
+    matches!(
+        entry,
+        Entry::VirtualAlloc
+            | Entry::Map
+            | Entry::ScatterMap
+            | Entry::Alias
+            | Entry::PageMappingCopy
+            | Entry::Committed
+            | Entry::Placed
+    )
+}
+
 pub(crate) struct State {
     next: u32,
     frame: u32,
@@ -327,6 +353,8 @@ pub(crate) struct State {
     backs: BTreeMap<(u32, u8), (u64, u64, u32)>,
     last_draws: u64,
     last_submissions: u64,
+    /// Chunks made and ended since the read watch was last told ([`tell`]).
+    notes: Vec<Note>,
     /// Records go here (tests) instead of to the writer.
     #[cfg(test)]
     records: Vec<Record>,
@@ -337,7 +365,7 @@ pub(crate) struct State {
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::new()));
 
-fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     #[cfg(test)]
     let f = match tests::run(f) {
         Ok(r) => return r,
@@ -345,6 +373,37 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     f(&mut state)
+}
+
+/// Runs `f` on the recorder's state; then, with the state's lock let go, tells the read watch of the chunks
+/// `f` made and ended, in their order ([`tell`]). A hook that runs before the title's call does (a free, an
+/// unmapping, a resource let go) so tells the watch before the memory goes.
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    let (r, notes) = with_state(|s| {
+        let r = f(s);
+        (r, std::mem::take(&mut s.notes))
+    });
+    if !notes.is_empty() {
+        tell(&notes);
+    }
+    r
+}
+
+/// The read watch is told (out of line: only chunks made and ended come here).
+#[cold]
+#[inline(never)]
+fn tell(notes: &[Note]) {
+    // (A test's own state tells the process's watch only where the test asks: the watch's tests run beside.)
+    #[cfg(test)]
+    if !tests::telling() {
+        return;
+    }
+    for note in notes {
+        match *note {
+            Note::Made { id, key, address, size } => crate::re_read::chunk_created(ChunkId(id), key, address, size),
+            Note::Ended(id) => crate::re_read::chunk_ended(ChunkId(id)),
+        }
+    }
 }
 
 fn sat32(n: u64) -> u32 {
@@ -376,6 +435,7 @@ impl State {
             backs: BTreeMap::new(),
             last_draws: 0,
             last_submissions: 0,
+            notes: Vec::new(),
             #[cfg(test)]
             records: Vec::new(),
             #[cfg(test)]
@@ -404,6 +464,7 @@ impl State {
         size: u64,
         parent: u32,
         addressed: bool,
+        protection: u32,
     ) -> u32 {
         let id = self.next;
         self.next += 1;
@@ -424,6 +485,9 @@ impl State {
             self.map.insert(id, start, end);
         }
         let (key, chain, chain_len) = key;
+        if addressed && title_addressed(entry) {
+            self.notes.push(Note::Made { id, key, address: start, size });
+        }
         let frame = self.frame;
         self.emit(Record::Chunk {
             id: ChunkId(id),
@@ -437,6 +501,7 @@ impl State {
             parent: ChunkId(parent),
             chain_len,
             chain,
+            protection,
         });
         id
     }
@@ -447,6 +512,9 @@ impl State {
         };
         if c.addressed {
             self.map.remove(id, c.start, c.end);
+            if title_addressed(c.entry) {
+                self.notes.push(Note::Ended(id));
+            }
         }
         let frame = self.frame;
         self.emit(Record::ChunkEnd {
@@ -527,6 +595,7 @@ impl State {
 
     // --- Allocations, maps, frees (the title's memory calls) ---
 
+    #[allow(clippy::too_many_arguments)] // the record's own fields
     pub(crate) fn virtual_allocated(
         &mut self,
         key: (ContextKey, [u32; 6], u8),
@@ -534,6 +603,7 @@ impl State {
         size: u64,
         kind: u32,
         flags: u64,
+        protection: u32,
         chosen: bool,
     ) -> u32 {
         let parent = self.lookup(at);
@@ -546,6 +616,7 @@ impl State {
             size,
             parent,
             true,
+            protection,
         );
         if let Some(c) = self.chunks.get_mut(&id) {
             c.commit = chosen;
@@ -618,6 +689,7 @@ impl State {
             (n as u64) * PAGE,
             0,
             false,
+            0,
         );
         self.pages.insert(first, id);
         self.physical.insert(
@@ -704,7 +776,7 @@ impl State {
                 MapKind::Alias => Entry::Alias,
                 MapKind::PageMappingCopy => Entry::PageMappingCopy,
             };
-            self.chunk(entry, key, kind as u32, 0, at, len, chunk, true);
+            self.chunk(entry, key, kind as u32, 0, at, len, chunk, true, 0);
         }
     }
 
@@ -729,6 +801,7 @@ impl State {
             size,
             parent,
             true,
+            0,
         );
         self.objects.insert(object, id);
         self.heap_memory.insert(memory, id);
@@ -774,6 +847,7 @@ impl State {
             size,
             parent,
             size > 0,
+            0,
         );
         let [
             dimension,
@@ -1038,9 +1112,31 @@ impl State {
         });
     }
 
-    /// The frame that ends with the present that made `presented` frames: its Access, Map and ReadBack
-    /// records, then its Frame record. `draws` and `submissions`: the totals so far.
-    pub(crate) fn frame_end(&mut self, presented: u64, now: u64, draws: u64, submissions: u64) {
+    /// The frame that ends with a present, at time `now`: its Access, Map and ReadBack records, then the
+    /// harness's frame boundary ([`harness_frame`]), which gives the frame its one Frame record and the next
+    /// frame its number. `draws` and `submissions`: the totals so far.
+    pub(crate) fn frame_end(&mut self, now: u64, draws: u64, submissions: u64) {
+        let (draws, submissions) = self.frame_flush(draws, submissions);
+        #[cfg(test)]
+        if !tests::real_boundary() {
+            // A test's own state: the Frame record as the harness's writer writes it, and the next number.
+            let frame = self.frame;
+            self.records.push(Record::Frame {
+                frame,
+                time_us: now,
+                draws,
+                submissions,
+                phase: Phase::Play,
+                dropped: 0,
+            });
+            self.frame += 1;
+            return;
+        }
+        self.frame = harness_frame(now, draws, submissions);
+    }
+
+    /// The frame's Access, Map and ReadBack records; what it drew and submitted, from the totals so far.
+    fn frame_flush(&mut self, draws: u64, submissions: u64) -> (u32, u16) {
         let ended = self.frame;
         for (_, mut a) in std::mem::take(&mut self.access) {
             a.frame = ended;
@@ -1078,21 +1174,15 @@ impl State {
                 why,
             });
         }
-        self.emit(Record::Frame {
-            frame: ended,
-            time_us: now,
-            draws: sat32(draws.saturating_sub(self.last_draws)),
-            submissions: submissions
+        let frame = (
+            sat32(draws.saturating_sub(self.last_draws)),
+            submissions
                 .saturating_sub(self.last_submissions)
                 .min(u64::from(u16::MAX)) as u16,
-            // The layer has no signal of loading or cutscenes: the session's label carries it.
-            phase: Phase::Play,
-            // (Records the writer dropped are counted by it.)
-            dropped: 0,
-        });
-        self.frame = presented.min(u64::from(u32::MAX)) as u32;
+        );
         self.last_draws = draws;
         self.last_submissions = submissions;
+        frame
     }
 }
 
@@ -1111,16 +1201,16 @@ fn cold<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// `XMemVirtualAlloc` returned `at` (null: refused) for `size` bytes of `kind` and `flags` as the title asked;
-/// `chosen`: at an address the title chose (a commit in its reservation).
+/// `XMemVirtualAlloc` returned `at` (null: refused) for `size` bytes of `kind`, `flags` and `protection` as the
+/// title asked; `chosen`: at an address the title chose (a commit in its reservation).
 #[inline]
-pub fn virtual_allocated(at: usize, size: usize, kind: u32, flags: u64, chosen: bool) {
+pub fn virtual_allocated(at: usize, size: usize, kind: u32, flags: u64, protection: u32, chosen: bool) {
     if !on() || at == 0 {
         return;
     }
     cold(|| {
         let key = key(Entry::VirtualAlloc);
-        with(|s| s.virtual_allocated(key, at as u64, size as u64, kind, flags, chosen));
+        with(|s| s.virtual_allocated(key, at as u64, size as u64, kind, flags, protection, chosen));
     })
 }
 
@@ -1330,6 +1420,46 @@ pub(crate) fn writes_found(first: usize, last: usize, pages: &[(usize, u16)], gu
         REFRESH.with(|r| r.set((r.get().0, guarded)));
         with(|s| s.writes_found(first, last, pages, guarded));
     })
+}
+
+/// A submission's one asking found `pages` written (`crate::watch::ask_ahead`, `ask_once`: the kernel asked
+/// about many ranges at once, before the `writes` of each, which then answers from the journal and finds
+/// nothing new to count).
+#[inline]
+pub(crate) fn writes_found_ahead(pages: &[(usize, u16)]) {
+    if !on() || pages.is_empty() {
+        return;
+    }
+    cold(|| {
+        with(|s| s.writes_found(0, 0, pages, false));
+    })
+}
+
+/// A refresh copied `[from, to)` whole (`Shadow::update_free`: memory that is not write-watched); it began at
+/// `started` ([`started`]).
+#[inline]
+pub(crate) fn refresh_copied_whole(from: usize, to: usize, started: Option<Instant>) {
+    let Some(started) = started else {
+        return;
+    };
+    cold(|| {
+        let now = Instant::now();
+        let asked = REFRESH.get().0;
+        REFRESH.set((Some(now), false));
+        // (Nothing was asked of the watch: the time before the copy is the refresh's own.)
+        let ask_ns = asked.map_or(0, |asked| nanos(asked, started));
+        with(|s| s.refresh_copied(from as u64, to as u64, &[(from as u64, to as u64)], nanos(started, now), ask_ns, false));
+    })
+}
+
+/// The chunk that shows at `address` now (0: none, or the memory hooks do not record): for the frame
+/// recorder's indirect arguments (`crate::re_frame`).
+#[inline]
+pub(crate) fn chunk_at(address: u64) -> u32 {
+    if !on() {
+        return 0;
+    }
+    cold(|| with_state(|s| s.lookup(address)))
 }
 
 /// `Shadow::update(address, len)` of `copy` begins (`mapped`: the copy is card memory the CPU maps).
@@ -1674,24 +1804,32 @@ pub(crate) fn texture_shown(view: &crate::descriptor::View) {
     })
 }
 
-/// The title presented: `presented` frames so far (`queue`'s present). The frame's records, then the
-/// harness's frame boundary.
+/// The harness's frame boundary at time `now`: the frame that ends gets its one Frame record, written by
+/// `victory_re` (its draws and submissions as given; the records its writer dropped), and the next begins.
+/// Returns the number of the frame that begins: `victory_re::current_frame()`, the only frame counter in
+/// records.
+fn harness_frame(now: u64, draws: u32, submissions: u16) -> u32 {
+    // The layer has no signal of loading or cutscenes: the session's label carries it.
+    victory_re::frame_stats(draws, submissions, Phase::Play);
+    victory_re::frame(now);
+    victory_re::current_frame()
+}
+
+/// The title presented (`queue`'s present): the frame's records, then the harness's frame boundary.
 #[inline]
-pub(crate) fn presented(presented: u64) {
+pub(crate) fn presented() {
     if !recording() {
         return;
     }
     cold(|| {
         let now = now_us();
         let (draws, submissions) = (crate::draw::drawn(), crate::host::submissions().0);
-        with(|s| s.frame_end(presented, now, draws, submissions));
-        #[cfg(not(test))]
-        victory_re::frame(now);
+        with(|s| s.frame_end(now, draws, submissions));
     })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::RefCell;
 
     use super::*;
@@ -1700,6 +1838,32 @@ mod tests {
         /// This thread's hooks record into this state, not the run's.
         static CAPTURE: RefCell<Option<State>> = const { RefCell::new(None) };
         static CHAIN: Cell<Option<bool>> = const { Cell::new(None) };
+        /// This thread's hooks tell the process's read watch of their chunks ([`tell`]).
+        static TELLING: Cell<bool> = const { Cell::new(false) };
+        /// This thread's frames end at the harness's own boundary ([`harness_frame`]), not a stand-in.
+        static REAL_BOUNDARY: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn telling() -> bool {
+        TELLING.get()
+    }
+
+    pub(super) fn real_boundary() -> bool {
+        REAL_BOUNDARY.get()
+    }
+
+    /// For the read watch's tests (`crate::re_read`): `f` with this thread's hooks recording into a state of
+    /// its own and telling the process's read watch of its chunks; what they recorded.
+    pub(crate) fn telling_the_read_watch<R>(f: impl FnOnce() -> R) -> (R, Vec<Record>) {
+        TELLING.set(true);
+        let out = recorded(f);
+        TELLING.set(false);
+        out
+    }
+
+    /// For those tests: a virtual allocation of the title's with context key `key`, as the hook records it.
+    pub(crate) fn allocated_with_key(key: u64, at: usize, size: usize) -> u32 {
+        with(|s| s.virtual_allocated((ContextKey(key), [0; 6], 0), at as u64, size as u64, 0x3000, 0, 4, false))
     }
 
     pub(super) fn capturing() -> bool {
@@ -1719,13 +1883,12 @@ mod tests {
     }
 
     /// What this thread's hooks record while `f` runs, the frame ended after it; and what `f` returned.
-    fn recorded<R>(f: impl FnOnce() -> R) -> (R, Vec<Record>) {
+    pub(crate) fn recorded<R>(f: impl FnOnce() -> R) -> (R, Vec<Record>) {
         CAPTURE.with(|c| *c.borrow_mut() = Some(State::new()));
         let r = f();
         let state = CAPTURE.with(|c| c.borrow_mut().take());
         let mut state = state.expect("capturing");
-        let next = u64::from(state.frame) + 1;
-        state.frame_end(next, 0, 0, 0);
+        state.frame_end(0, 0, 0);
         (r, state.records)
     }
 
@@ -1870,7 +2033,7 @@ mod tests {
     fn two_chunks(wrong: bool) -> Vec<Access> {
         let mut s = State::new();
         s.wrong = wrong;
-        let outer = s.virtual_allocated(NO_KEY, 0x10_0000, 0x40_0000, 0x2000, 0, false);
+        let outer = s.virtual_allocated(NO_KEY, 0x10_0000, 0x40_0000, 0x2000, 0, 4, false);
         let inner = s.resource_made(
             NO_KEY,
             0xabc0,
@@ -1904,7 +2067,7 @@ mod tests {
         s.declared(&[(0x40_0000, 0x40_1000)]);
         s.landed(0x2f_f000, 0x30_1000, 0x2000, false, 100, ReadBackWhy::Sync);
         s.storage(7, true, true, outer, 0x25_0000, 0x1000, 0x800, 1);
-        s.frame_end(1, 0, 0, 0);
+        s.frame_end(0, 0, 0);
         rows(&s.records)
     }
 
@@ -2100,11 +2263,221 @@ mod tests {
         }
     }
 
+    /// Off-switch proof for the whole copy of `Shadow::update_free` (memory that is not write-watched, nor a
+    /// view the guards could watch): with the hooks recording, a refresh copies what it copies without them,
+    /// all of the range asked, and the copy holds the title's bytes either way; what the hook recorded is that
+    /// range, asked and copied.
+    #[test]
+    fn whole_copies_copy_the_same_with_the_hooks_recording() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const PAGES: usize = 4;
+        let page = crate::watch::PAGE;
+        let len = PAGES * page;
+        // SAFETY: a plain allocation, never freed (the copy would outlive it).
+        let title = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(title, 0);
+        let mut side = vec![0u8; len];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), len as u64, false);
+        let side = side.as_ptr() as usize;
+        let same = |from: usize, to: usize| {
+            // SAFETY: the test's own memory, and the copy's.
+            let (t, c) = unsafe {
+                (
+                    std::slice::from_raw_parts((title + from) as *const u8, to - from),
+                    std::slice::from_raw_parts((side + from) as *const u8, to - from),
+                )
+            };
+            t == c
+        };
+        let mut rng = Rng(0x5eed_0003);
+        for round in 0..500u32 {
+            let from = rng.below(len as u64 / 2) as usize;
+            let to = from + 1 + rng.below((len - from - 1) as u64) as usize;
+            let places = some_writes(&mut rng, title, PAGES);
+            write(&places, round as u8);
+            let off = copy.update(title + from, to - from);
+            assert!(same(from, to), "round {round}: without the hooks");
+            assert_eq!(off, to - from, "round {round}: memory that is not watched is copied whole");
+            write(&places, round as u8 ^ 0x55);
+            let (on, records) = recorded(|| copy.update(title + from, to - from));
+            assert_eq!(on, off, "round {round}: bytes copied");
+            assert!(same(from, to), "round {round}: with the hooks");
+            let rows = rows(&records);
+            let sum = |f: fn(&Access) -> u64| rows.iter().map(f).sum::<u64>() as usize;
+            assert_eq!(sum(|a| u64::from(a.gpu_read_copied_bytes)), to - from, "round {round}");
+            assert_eq!(sum(|a| a.gpu_read_asked_bytes), to - from, "round {round}");
+            assert_eq!(sum(|a| u64::from(a.askings)), 1, "round {round}");
+            assert_eq!(sum(|a| u64::from(a.cpu_written_pages)), 0, "round {round}: no watch found a write");
+        }
+    }
+
+    /// The pages a submission's one asking finds written count for the chunks they lie in, as those `writes`
+    /// finds do: by 4 KiB parts for the bytes, once a page and chunk for the pages.
+    #[test]
+    fn writes_found_ahead_are_counted_for_their_chunks() {
+        let page = crate::watch::PAGE;
+        let ((), records) = recorded(|| {
+            virtual_allocated(16 * page, 2 * page, 0x3000, 0, 4, false);
+            virtual_allocated(18 * page, page, 0x3000, 0, 4, false);
+            // Page 16 whole; two parts of page 17; one part of page 18; a page no chunk covers.
+            writes_found_ahead(&[(16, u16::MAX), (17, 0b101), (18, 0b1000), (40, 1)]);
+            writes_found_ahead(&[]);
+        });
+        let found: Vec<(u32, u32, u32)> =
+            rows(&records).iter().map(|a| (a.chunk.0, a.cpu_written_pages, a.cpu_written_bytes)).collect();
+        assert_eq!(found, [(0, 1, 4096), (1, 2, page as u32 + 2 * 4096), (2, 1, 4096)]);
+        // No guard was asked, and nothing else was touched.
+        assert!(rows(&records).iter().all(|a| a.guard_blocks == 0 && a.askings == 0 && a.gpu_read_asked_bytes == 0));
+    }
+
+    /// The frame recorder asks which chunk shows at an indirect execution's arguments.
+    #[test]
+    fn the_chunk_at_an_address_is_the_lookups() {
+        let ((), _) = recorded(|| {
+            virtual_allocated(0x6000_0000, 0x10_0000, 0x3000, 0, 4, false);
+            virtual_allocated(0x6001_0000, 0x1_0000, 0x1000, 0, 4, true);
+            assert_eq!(
+                [chunk_at(0x6000_0000), chunk_at(0x6001_8000), chunk_at(0x600f_ffff), chunk_at(0x6010_0000)],
+                [1, 2, 1, 0]
+            );
+        });
+    }
+
+    /// The title's protection reaches the chunk's record (its write-combined bit among them); entry points that
+    /// take none say 0.
+    #[test]
+    fn a_chunk_carries_the_protection_asked() {
+        let ((), records) = recorded(|| {
+            virtual_allocated(0x6800_0000, 0x1_0000, 0x3000, 0, 0x404, false);
+            physical_allocated(0x900, 1, 0);
+        });
+        let protections: Vec<u32> = records
+            .iter()
+            .filter_map(|r| if let Record::Chunk { protection, .. } = *r { Some(protection) } else { None })
+            .collect();
+        assert_eq!(protections, [0x404, 0]);
+    }
+
+    /// What the read watch is told: every chunk with a CPU address of the title's when it is made, and when it
+    /// ends (the hooks that end one run before the title's call does); never physical pages or heaps.
+    #[test]
+    fn the_read_watch_is_told_of_chunks_with_an_address() {
+        CHAIN.set(Some(true));
+        CAPTURE.with(|c| *c.borrow_mut() = Some(State::new()));
+        let notes = |f: &dyn Fn(&mut State)| {
+            with_state(|s| {
+                f(s);
+                std::mem::take(&mut s.notes)
+            })
+        };
+        let key = |n: u64| (ContextKey(n), [0; 6], 0);
+        let made = |id, k: u64, address, size| Note::Made { id, key: ContextKey(k), address, size };
+        assert_eq!(
+            notes(&|s| {
+                s.virtual_allocated(key(7), 0x7000_0000, 0x10_0000, 0x2000, 0, 4, false);
+            }),
+            [made(1, 7, 0x7000_0000, 0x10_0000)]
+        );
+        // Physical pages have no address; a mapping of them is a view with one.
+        assert_eq!(notes(&|s| { s.physical_allocated(key(8), 0x400, 2, 0); }), []);
+        assert_eq!(
+            notes(&|s| s.mapped(MapKind::Map, 0x7000_0000, 0x1_0000, 2, Some(key(9)))),
+            [made(3, 9, 0x7000_0000, 0x1_0000)]
+        );
+        // Mapped over: the old view ends first, then the new one is made.
+        assert_eq!(
+            notes(&|s| s.mapped(MapKind::Map, 0x7000_0000, 0x1_0000, 2, Some(key(9)))),
+            [Note::Ended(3), made(4, 9, 0x7000_0000, 0x1_0000)]
+        );
+        // A heap is not the title's to address; a resource in it is.
+        assert_eq!(notes(&|s| { s.heap_made(key(10), 0xaa0, 0x7100_0000, 0x10_0000, 1, 0); }), []);
+        assert_eq!(
+            notes(&|s| {
+                s.resource_made(key(11), 0xbb0, 0x7100_1000, 0xaa0, false, 0x1000, [1, 0, 0, 0x1000, 1, 1, 1, 1, 0]);
+            }),
+            [made(6, 11, 0x7100_1000, 0x1000)]
+        );
+        assert_eq!(notes(&|s| s.resource_gone(0xbb0)), [Note::Ended(6)]);
+        assert_eq!(notes(&|s| s.memory_freed(0x7100_0000)), []);
+        // A release ends the view and the reservation it lies in.
+        let mut ended = notes(&|s| s.virtual_freed(0x7000_0000, 0, 0x8000));
+        ended.sort_by_key(|n| if let Note::Ended(id) = n { *id } else { 0 });
+        assert_eq!(ended, [Note::Ended(1), Note::Ended(4)]);
+        CAPTURE.with(|c| c.borrow_mut().take());
+        CHAIN.set(None);
+    }
+
+    /// One frame number for everything, through the harness's own boundary: each present gives exactly one
+    /// Frame record, written by `victory_re` and not by these hooks; the numbers rise by one; and every record
+    /// the hooks make carries the number of the Frame record that follows it.
+    #[test]
+    fn each_present_gives_one_frame_record_and_every_record_carries_its_number() {
+        struct Frames(Mutex<Vec<Record>>);
+        impl victory_re::Sink for Frames {
+            fn on(&self, record: &Record) {
+                if matches!(record, Record::Frame { .. }) {
+                    self.0.lock().unwrap().push(*record);
+                }
+            }
+        }
+        static FRAMES: Frames = Frames(Mutex::new(Vec::new()));
+        // (This test alone moves the process's frame number.)
+        let first = victory_re::current_frame();
+        assert_eq!(first, 0, "another test moved the harness's frame number");
+        victory_re::subscribe(&FRAMES);
+        const PRESENTS: u32 = 5;
+        let page = crate::watch::PAGE;
+        REAL_BOUNDARY.set(true);
+        let ((), records) = recorded(|| {
+            for present in 0..PRESENTS {
+                let at = (0x100 + 4 * present as usize) * page;
+                virtual_allocated(at, 2 * page, 0x3000, 0, 4, false);
+                writes_found_ahead(&[(at / page, u16::MAX)]);
+                with(|s| s.refresh_asked(at as u64, (at + page) as u64));
+                pages_aliased(at as u64 + page as u64, at as u64, page as u64);
+                assert_eq!(victory_re::current_frame(), present);
+                presented();
+                assert_eq!(victory_re::current_frame(), present + 1);
+            }
+        });
+        REAL_BOUNDARY.set(false);
+        // (`recorded` ends one more frame after the presents.)
+        let frames: Vec<u32> = FRAMES
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| if let Record::Frame { frame, .. } = *r { frame } else { unreachable!() })
+            .collect();
+        assert_eq!(frames, (0..=PRESENTS).collect::<Vec<u32>>(), "one Frame record a present, numbered in a row");
+        assert!(!records.iter().any(|r| matches!(r, Record::Frame { .. })), "the hooks write no Frame record");
+        // Each present's chunk, its accesses and its mapping carry that present's frame.
+        let mut by_frame = vec![[0u32; 3]; PRESENTS as usize];
+        for record in &records {
+            match *record {
+                Record::Chunk { id, frame, .. } => {
+                    assert_eq!(frame + 1, id.0);
+                    by_frame[frame as usize][0] += 1;
+                }
+                Record::Access(a) => {
+                    assert_eq!(a.frame + 1, a.chunk.0);
+                    by_frame[a.frame as usize][1] += 1;
+                }
+                Record::Map { chunk, frame, .. } => {
+                    assert_eq!(frame + 1, chunk.0);
+                    by_frame[frame as usize][2] += 1;
+                }
+                ref other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(by_frame, vec![[1, 1, 1]; PRESENTS as usize]);
+    }
+
     /// Off: the hooks return at once and the run's state is not touched.
     #[test]
     fn hooks_do_nothing_without_the_switch() {
         assert!(!on() && !recording());
-        virtual_allocated(0x1000_0000, 0x1000, 0, 0, false);
+        virtual_allocated(0x1000_0000, 0x1000, 0, 0, 4, false);
         virtual_freed(0x1000_0000, 0, 0x8000);
         physical_allocated(0x40, 4, 0);
         physical_freed(&[0x40]);
@@ -2117,6 +2490,9 @@ mod tests {
         resource_gone(1);
         placed_view(false, &[0; 16]);
         writes_found(0, 1, &[(0, u16::MAX)], false);
+        writes_found_ahead(&[(0, u16::MAX)]);
+        refresh_copied_whole(0, 1, None);
+        assert_eq!(chunk_at(0x1000_0000), 0);
         storage_submitted(1, 0, 0x1000_0000, 0, 16, 16);
         storage_finished(1, 0, 0x1000_0000, 0, 16, 16, true);
         texture_uploaded(1);
@@ -2128,7 +2504,7 @@ mod tests {
         assert!(started().is_none());
         refresh_copied(0, 1, &[(0, 1, false)], None);
         landed(0, 1, 1, None);
-        presented(1);
+        presented();
         let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             state.chunks.is_empty()
@@ -2178,10 +2554,10 @@ mod tests {
         const RELEASE: u32 = 0x8000;
         const PRESERVE: u32 = 0x2;
         let ((), records) = recorded(|| {
-            virtual_allocated(0x1000_0000, 0x10_0000, 0x2000, 0x23, false);
-            virtual_allocated(0x1001_0000, 0x2_0000, 0x1000, 0x23, true);
+            virtual_allocated(0x1000_0000, 0x10_0000, 0x2000, 0x23, 4, false);
+            virtual_allocated(0x1001_0000, 0x2_0000, 0x1000, 0x23, 4, true);
             // Refused: nothing.
-            virtual_allocated(0, 0x1000, 0x1000, 0, false);
+            virtual_allocated(0, 0x1000, 0x1000, 0, 4, false);
             // Split placeholders: nothing changes.
             virtual_freed(0x1000_0000, 0x1_0000, RELEASE | PRESERVE);
             with(|s| assert_eq!(s.lookup(0x1001_8000), 2));
@@ -2209,7 +2585,7 @@ mod tests {
         let page = PAGE as usize;
         let numbers: Vec<usize> = (0..4).map(|i| 0x100 + i * FRAMES).collect();
         let ((), records) = recorded(|| {
-            virtual_allocated(0x2000_0000, 16 * page, 0x2040_2000, 0, false);
+            virtual_allocated(0x2000_0000, 16 * page, 0x2040_2000, 0, 4, false);
             physical_allocated(0x100, 4, 0x3);
             pages_mapped(0x2000_0000, 2, numbers.as_ptr() as usize);
             pages_mapped(0x2002_0000, 2, numbers[2..].as_ptr() as usize);
@@ -2263,7 +2639,7 @@ mod tests {
         CHAIN.set(Some(true));
         let numbers = [0x200usize, 0x200 + FRAMES];
         let ((), records) = recorded(|| {
-            virtual_allocated(0x3000_0000, 0x10_0000, 0, 0, false);
+            virtual_allocated(0x3000_0000, 0x10_0000, 0, 0, 4, false);
             physical_allocated(0x200, 2, 0);
             pages_mapped(0x3000_0000, 2, numbers.as_ptr() as usize);
             with(|s| assert_eq!(s.lookup(0x3001_0000), 3));
@@ -2302,7 +2678,7 @@ mod tests {
     #[test]
     fn resources_views_textures_storage_and_copies() {
         let ((), records) = recorded(|| {
-            virtual_allocated(0x4000_0000, 0x40_0000, 0, 0, false);
+            virtual_allocated(0x4000_0000, 0x40_0000, 0, 0, 4, false);
             heap_made(0xaa0, 0x4010_0000, 0x10_0000, 1, 0);
             resource_made(
                 0xbb0,
@@ -2335,7 +2711,7 @@ mod tests {
             copy_dropped(5);
             resource_gone(0xbb0);
             memory_freed(0x4010_0000);
-            presented(1);
+            presented();
         });
         assert_eq!(
             chunks(&records)[1..],
@@ -2445,12 +2821,12 @@ mod tests {
     #[test]
     fn the_present_ends_the_frame() {
         let ((), records) = recorded(|| {
-            presented(1);
-            virtual_allocated(0x5000_0000, 0x1000, 0, 0, false);
+            presented();
+            virtual_allocated(0x5000_0000, 0x1000, 0, 0, 4, false);
             // (The totals so far were the process's: other tests draw too.)
             with(|s| (s.last_draws, s.last_submissions) = (0, 0));
-            with(|s| s.frame_end(2, 0, 10, 3));
-            with(|s| s.frame_end(3, 0, 25, 4));
+            with(|s| s.frame_end(0, 10, 3));
+            with(|s| s.frame_end(0, 25, 4));
         });
         let frames: Vec<(u32, u32, u16)> = records
             .iter()

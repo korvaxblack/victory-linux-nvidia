@@ -2158,7 +2158,7 @@ extern "system" fn execute_indirect(
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
         #[cfg(feature = "diagnostics")]
-        crate::re_frame::indirect(host_list_held(this), kind == DISPATCH, offset, u64::from(stride) * u64::from(max), ran);
+        crate::re_frame::indirect(host_list_held(this), kind == DISPATCH, address, offset, u64::from(stride) * u64::from(max), ran);
     } else {
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::pipeline::note_why(format!(

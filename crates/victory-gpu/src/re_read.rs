@@ -10,8 +10,9 @@
 //!
 //! Memory the layer reads itself is left alone (`VICTORY_RE_READ_FORCE=1`: watched all the same). A page whose
 //! block the watch guards for a host copy (`crate::watch::guards_any`) is not closed, and a touch from code outside
-//! the title's image (a copy of ours, the system) gives the chunk back whole, its key logged as not confirmed. Forced,
-//! such touches fault too and are let through unrecorded: they are not the title's.
+//! the title's image (a copy of ours, the system) gives the chunk back whole, its key logged and recorded as not
+//! confirmed (a `ReadUnconfirmed`, which the reports list). Forced, such touches fault too and are let through
+//! unrecorded: they are not the title's.
 //!
 //! Without `VICTORY_RE`, each entry here is one relaxed load.
 
@@ -39,6 +40,8 @@ const OPEN_MS: u64 = 50;
 const SWEEP: Duration = Duration::from_millis(500);
 /// How long a write that does not fault into the handler keeps the pages it lands in open ([`kernel_writing`]).
 const KERNEL_HOLD: Duration = Duration::from_secs(2);
+/// A ReadUnconfirmed record's reason: code outside the title's image touched the chunk.
+const NOT_THE_TITLES_TOUCH: u8 = 1;
 
 /// The switches, read when the first chunk comes.
 #[derive(Clone, Debug, PartialEq)]
@@ -517,7 +520,6 @@ impl Watch {
 /// (virtual allocations, mapped views, resources), not for physical pages that are mapped nowhere yet. If the read
 /// watch is on and `key` is one it lists, the chunk's pages are made no-access (what is committed of them; what is
 /// committed or mapped later, within [`SWEEP`]), and every touch of the title's is recorded.
-#[cfg_attr(not(test), allow(dead_code))] // (Called by `crate::re_mem` once the components are merged.)
 pub(crate) fn chunk_created(id: ChunkId, key: ContextKey, address: u64, size: u64) {
     if !recording() {
         return;
@@ -553,7 +555,6 @@ pub(crate) fn chunk_created(id: ChunkId, key: ContextKey, address: u64, size: u6
 
 /// A chunk ended (`crate::re_mem`; best before its memory is freed or unmapped): its pages are given back, but those
 /// another watched chunk holds.
-#[cfg_attr(not(test), allow(dead_code))] // (Called by `crate::re_mem` once the components are merged.)
 pub(crate) fn chunk_ended(id: ChunkId) {
     if !recording() || !ARMED.load(Relaxed) {
         return;
@@ -569,7 +570,6 @@ pub(crate) fn chunk_ended(id: ChunkId) {
 /// Before a write into title memory `[at, at + len)` that does not fault into the handler (the kernel's, for a file
 /// read: `crate::watch::kernel_writing` and `crate::watch::writing`): the watched pages in it are opened for
 /// [`KERNEL_HOLD`] at least, so that the write lands. Not recorded: it is not the title's touch.
-#[cfg_attr(not(test), allow(dead_code))] // (A call in `crate::watch` the lead may add at the merge.)
 pub(crate) fn kernel_writing(at: usize, len: usize) {
     if !recording() || !ARMED.load(Relaxed) || len == 0 {
         return;
@@ -687,6 +687,13 @@ fn fault(at: usize, code: usize, write: bool) -> bool {
             w.told.push(key);
             drop(w);
             WAKE.notify_one();
+            // For the reports: this key's readers are not confirmed, the layer itself reads its memory.
+            emit(Record::ReadUnconfirmed {
+                chunk: ChunkId(id),
+                key: ContextKey(key),
+                frame: victory_re::current_frame(),
+                why: NOT_THE_TITLES_TOUCH,
+            });
         }
         return true;
     }
@@ -696,7 +703,7 @@ fn fault(at: usize, code: usize, write: bool) -> bool {
     let (reader, ..) = victory_re::context_key(Entry::Reader, 2);
     emit(Record::ReadFault {
         chunk: ChunkId(id),
-        frame: crate::frame::current() as u32,
+        frame: victory_re::current_frame(),
         time_us: unix_us(),
         site: (code - base as usize) as u32,
         reader,
@@ -1328,6 +1335,103 @@ mod tests {
         assert!(faults_of(id).is_empty());
         chunk_ended(ChunkId(id));
         assert_eq!(&m.bytes()[PAGE - 6..PAGE + 7], b"from the disk");
+    }
+
+    /// The runtime's two calls before a write that does not fault into the handler (`crate::watch::kernel_writing`
+    /// and `crate::watch::writing`) open the watched pages of the range, and no others.
+    #[test]
+    fn the_watchs_calls_before_a_kernel_write_open_the_watched_pages() {
+        let _s = Session::new(&[KEY], 50, false);
+        let m = Memory::new(3, true, 12);
+        let id = m.watch(0, m.len);
+        assert_eq!(
+            [m.protection(0), m.protection(1), m.protection(2)],
+            [PAGE_NOACCESS; 3]
+        );
+        let held = crate::watch::kernel_writing(m.at, PAGE);
+        assert_eq!(
+            [m.protection(0), m.protection(1), m.protection(2)],
+            [PAGE_READWRITE, PAGE_NOACCESS, PAGE_NOACCESS]
+        );
+        drop(held);
+        crate::watch::writing(m.at + 2 * PAGE, 16);
+        assert_eq!(
+            [m.protection(0), m.protection(1), m.protection(2)],
+            [PAGE_READWRITE, PAGE_NOACCESS, PAGE_READWRITE]
+        );
+        // Not the title's touches: nothing is recorded.
+        assert!(faults_of(id).is_empty());
+        chunk_ended(ChunkId(id));
+    }
+
+    /// A chunk the memory hooks make (`crate::re_mem`) with a listed key is watched from then on, under the
+    /// hooks' own chunk number; one with another key is not; and when the hooks end it (the title's free, told
+    /// before it runs) its pages are the title's again.
+    #[test]
+    fn chunks_of_the_memory_hooks_are_watched_and_given_back() {
+        use crate::re_mem::tests::{allocated_with_key, recorded, telling_the_read_watch};
+        let _s = Session::new(&[KEY], 50, false);
+        let (m, other) = (Memory::new(2, true, 21), Memory::new(1, true, 22));
+        let ((id, site), records) = telling_the_read_watch(|| {
+            let id = allocated_with_key(KEY, m.at, m.len);
+            allocated_with_key(KEY + 1, other.at, other.len);
+            assert_eq!(
+                (m.protection(0), m.protection(1), other.protection(0)),
+                (PAGE_NOACCESS, PAGE_NOACCESS, PAGE_READWRITE)
+            );
+            let (value, site) = read_at(m.at + 9);
+            assert_eq!(value, pattern(21, 9));
+            assert_eq!(m.protection(1), PAGE_NOACCESS);
+            // The title frees it: the hook runs before the call does, and the pages are the title's again.
+            crate::re_mem::virtual_freed(m.at, 0, 0x8000);
+            assert_eq!(
+                (m.protection(0), m.protection(1)),
+                (PAGE_READWRITE, PAGE_READWRITE)
+            );
+            (id, site)
+        });
+        // The fault names the chunk by the number its Chunk record has.
+        assert_eq!(faults_of(id), [(site_offset(site), 9, false)]);
+        assert!(records.iter().any(|r| matches!(
+            *r,
+            Record::Chunk { id: chunk, key, address, .. }
+                if chunk == ChunkId(id) && key == ContextKey(KEY) && address == m.at as u64
+        )));
+        assert_eq!(m.bytes(), (0..m.len).map(|i| pattern(21, i)).collect::<Vec<u8>>());
+        // A test's hooks that do not ask for it tell the process's watch nothing.
+        let again = Memory::new(1, true, 23);
+        recorded(|| allocated_with_key(KEY, again.at, again.len));
+        assert_eq!(again.protection(0), PAGE_READWRITE);
+    }
+
+    /// A touch from outside the title's image gives the chunk back, and its key is recorded as not confirmed,
+    /// once a chunk: what the reports list.
+    #[test]
+    fn a_chunk_given_back_is_recorded_as_not_confirmed() {
+        let _s = Session::new(&[KEY], 50, false);
+        let m = Memory::new(2, true, 24);
+        let id = m.watch(0, m.len);
+        // The title's image is elsewhere: this test's reads are not the title's.
+        *lock(&IMAGE) = Some((0x10, 0x10));
+        let (value, _) = read_at(m.at + 3);
+        assert_eq!(value, pattern(24, 3));
+        let (value, _) = read_at(m.at + PAGE + 3);
+        assert_eq!(value, pattern(24, PAGE + 3));
+        let unconfirmed: Vec<Record> = lock(&SEEN_RECORDS)
+            .iter()
+            .filter(|r| matches!(r, Record::ReadUnconfirmed { .. }))
+            .copied()
+            .collect();
+        assert_eq!(
+            unconfirmed,
+            [Record::ReadUnconfirmed {
+                chunk: ChunkId(id),
+                key: ContextKey(KEY),
+                frame: victory_re::current_frame(),
+                why: NOT_THE_TITLES_TOUCH,
+            }]
+        );
+        assert!(faults_of(id).is_empty());
     }
 
     /// A fault for the seeded tests: an exception record and a context, every byte the test's.

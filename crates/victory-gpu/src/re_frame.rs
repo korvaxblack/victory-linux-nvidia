@@ -71,18 +71,25 @@ fn frames() -> &'static Frames {
     })
 }
 
+/// The frame being recorded: `victory_re::current_frame()`, the harness's one frame number (it rises at each
+/// present, with the Frame record the present gives).
+#[inline]
+fn frame_now() -> u64 {
+    u64::from(victory_re::current_frame())
+}
+
 /// Whether anything is gathered now. The only thing an off run executes here is the first load.
 #[inline]
 fn on() -> bool {
-    victory_re::recording() && frames().gathers(crate::queue::frame_count())
+    victory_re::recording() && frames().gathers(frame_now())
 }
 
 /// What a list gathered, in the order it was recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Item {
-    /// A command; for an indirect execution its arguments' first byte and length in their buffer and whether
-    /// it ran with a host pipeline.
-    Command { kind: CommandKind, indirect: Option<(u32, u32, bool)> },
+    /// A command; for an indirect execution its arguments' first byte and length in their buffer, whether it
+    /// ran with a host pipeline, and the chunk of title memory the arguments lie in (0: not known).
+    Command { kind: CommandKind, indirect: Option<(u32, u32, bool, u32)> },
     /// A barrier: `resource` and `other` are host resource pointers (0: none).
     Barrier { origin: Origin, kind: BarrierKind, resource: usize, other: usize, sub: u16, from: u32, to: u32 },
     Own { kind: OwnWorkKind, count: u16, bytes: u32 },
@@ -152,10 +159,10 @@ impl Gatherer {
                             *early += 1;
                         }
                         put(Record::Command { frame, index, list: id, kind, program: 0, origin: Origin::Title });
-                        if let Some((first, length, hosted)) = indirect {
+                        if let Some((first, length, hosted, chunk)) = indirect {
                             put(Record::IndirectArgs {
                                 command: index,
-                                resource: 0,
+                                resource: chunk,
                                 first,
                                 length,
                                 producer: u32::MAX,
@@ -241,17 +248,20 @@ pub(crate) fn command(list: &HostList, kind: CommandKind) {
     }
 }
 
-/// The title recorded an indirect execution: its arguments start `first` bytes into their buffer and are
-/// `length` long; `ran`: it ran with a host pipeline.
+/// The title recorded an indirect execution: its arguments are at `address` of title memory, `first` bytes into
+/// their buffer, and are `length` long; `ran`: it ran with a host pipeline. The arguments' resource in the
+/// record is the chunk that shows at `address` (`crate::re_mem`'s lookup; 0 where the memory hooks do not
+/// record).
 #[inline]
-pub(crate) fn indirect(list: Option<&HostList>, dispatch: bool, first: u64, length: u64, ran: bool) {
+pub(crate) fn indirect(list: Option<&HostList>, dispatch: bool, address: u64, first: u64, length: u64, ran: bool) {
     if on()
         && let Some(list) = list
     {
         let list = tapped(&list.list);
         let kind = if dispatch { CommandKind::IndirectDispatch } else { CommandKind::IndirectDraw };
         let fit = |v: u64| v.min(u64::from(u32::MAX)) as u32;
-        with(|g| g.gather(list, Item::Command { kind, indirect: Some((fit(first), fit(length), ran)) }));
+        let chunk = crate::re_mem::chunk_at(address);
+        with(|g| g.gather(list, Item::Command { kind, indirect: Some((fit(first), fit(length), ran, chunk)) }));
     }
 }
 
@@ -284,7 +294,7 @@ pub(crate) fn card(compare: Option<bool>) {
     if on()
         && let Some(compare) = compare
     {
-        let frame = crate::queue::frame_count();
+        let frame = frame_now();
         if frames().has(frame) {
             let own = |kind| Record::OwnWork { frame: frame as u32, kind, count: 1, bytes: 0, nanos: u32::MAX };
             victory_re::put(&own(OwnWorkKind::SendList));
@@ -305,7 +315,7 @@ pub(crate) fn sent(lists: &[Option<ID3D12CommandList>]) {
             .filter_map(|l| l.cast::<ID3D12GraphicsCommandList>().ok())
             .map(|l| tapped(&l))
             .collect();
-        let frame = crate::queue::frame_count();
+        let frame = frame_now();
         with(|g| g.sent(frames().has(frame), frame, &lists, &mut |record| victory_re::put(&record)));
     }
 }
@@ -314,7 +324,7 @@ pub(crate) fn sent(lists: &[Option<ID3D12CommandList>]) {
 #[inline]
 pub(crate) fn queue_event(queue: u32, kind: QueueEventKind, value: u64) {
     if victory_re::recording() {
-        let frame = crate::queue::frame_count();
+        let frame = frame_now();
         if frames().has(frame) {
             victory_re::put(&Record::QueueEvent { frame: frame as u32, queue: queue as u8, kind, value });
         }
@@ -405,7 +415,7 @@ mod tests {
         card(Some(true));
         sent(&[]);
         prelude(None, 3);
-        indirect(None, true, 0, 12, true);
+        indirect(None, true, 0, 0, 12, true);
         list_reset(64);
         let barrier = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -435,7 +445,7 @@ mod tests {
         const B: usize = 0x2000;
         g.gather(A, draw());
         g.gather(B, uav(0x50, Origin::Title));
-        g.gather(B, Item::Command { kind: CommandKind::IndirectDispatch, indirect: Some((16, 24, true)) });
+        g.gather(B, Item::Command { kind: CommandKind::IndirectDispatch, indirect: Some((16, 24, true, 44)) });
         g.gather(A, uav(0x60, Origin::Ours));
         g.gather(A, Item::Own { kind: OwnWorkKind::ClampPass, count: 1, bytes: 48 });
         g.gather(A, draw());
@@ -471,7 +481,8 @@ mod tests {
             command(0, 0, CommandKind::IndirectDispatch),
             Record::IndirectArgs {
                 command: 0,
-                resource: 0,
+                // The chunk the arguments lie in, as the memory hooks' lookup gave it.
+                resource: 44,
                 first: 16,
                 length: 24,
                 producer: u32::MAX,

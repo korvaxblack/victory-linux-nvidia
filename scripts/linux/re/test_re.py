@@ -402,6 +402,17 @@ class Threads(unittest.TestCase):
         other = struct.pack("<BBH", 99, 1, 3) + b"abc"
         self.assertEqual(threads.read_side_file(data[:64] + other + data[64:])[1][0], (100, 400, 0, 5, 6))
 
+    def test_the_side_file_written_is_the_shared_fixture(self):
+        # One format on both sides: the Rust reader's test reads the same hex (crates/victory-re/src/format.rs).
+        from test_perf_mem_join import fixture, hex_lines
+        groups = {0: [2, 5_000_000_000, 6], 9: [1, 7, 8]}
+        data = threads.header(1_764_000_000_000_000) + threads.thread_records(groups, 100, 400)
+        self.assertEqual(hex_lines(data), hex_lines(fixture("threads")))
+        self.assertEqual(struct.unpack_from("<Q", data, 38), (1_764_000_000_000_000,))  # the start time's place
+        self.assertEqual(threads.THREAD_BODY.format, "<IIBQQ")
+        self.assertEqual(threads.read_side_file(fixture("threads")),
+                         (1_764_000_000_000_000, [(100, 400, 0, 5_000_000_000, 6), (100, 400, 9, 7, 8)]))
+
     def test_the_last_frame_of_a_frame_time_file(self):
         d = tmpdir(self)
         path = write(d, "f.csv", "frame,at_us,frame_us\n2,16000,16000\n3,33000,17000\n4,50")
