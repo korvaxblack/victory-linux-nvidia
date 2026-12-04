@@ -19,7 +19,7 @@
 #                        decompiled/ (the decompile pass: code text of the functions the harness names)
 #   notes/               prose in our own words
 #   roles.tsv            our role word for a function identity (length, masked hash)
-#   thread-groups.tsv    local thread-name patterns for threads.sh's groups
+#   thread-groups.tsv    local thread-name patterns for the thread groups of threads.sh and perf_cpu.sh
 #   questions.md         open questions, each with its offsets and what would settle it
 set -euo pipefail
 
