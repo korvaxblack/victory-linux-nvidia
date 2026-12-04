@@ -260,6 +260,43 @@ pub fn memory(data: &Data, memory: &Memory, views: &[CardView; 2]) -> Section {
          the target leaves pages where their own row puts them: where the card uses a range, its card copies \
          stay in the target beside the pages, which makes the target an upper bound.",
     );
+    // Which places any HostCopy record names: a place none names is either empty or not recorded, and the
+    // records cannot say which.
+    let mut named = BTreeSet::new();
+    for (_, record) in data.records() {
+        if let Record::HostCopy { place, .. } = *record {
+            named.insert(place as u8);
+        }
+    }
+    let unnamed: Vec<&str> = PLACES
+        .iter()
+        .filter(|p| !named.contains(&(**p as u8)))
+        .map(|p| ledger::place_name(*p))
+        .collect();
+    if !unnamed.is_empty() {
+        let driver = data
+            .inputs
+            .framelog
+            .as_ref()
+            .and_then(|log| log.max("vram_used_mb"))
+            .map(|mb| {
+                format!(
+                    " The driver's own figure for the whole process (the framelog's vram_used_mb) reaches {}; \
+                     the copies recorded here are {} of it.",
+                    bytes(i128::from(mb as u64) << 20),
+                    bytes(memory.card_today.into())
+                )
+            })
+            .unwrap_or_default();
+        section.text(format!(
+            "Card memory today is what the HostCopy records name, and no more. No HostCopy record of these \
+             sessions names these places: {}. Either the layer holds nothing there or it does not record what \
+             it holds (the hooks record a refresh copy as it is first seen: its CPU side or BAR window, and \
+             its card copy). So card memory today, the card views and \"fits\" are a lower bound: what the \
+             layer holds on the card outside the recorded places is in none of them.{driver}",
+            unnamed.join("; ")
+        ));
+    }
     let mut table = Table::new(
         "Copies of each byte, by area",
         &format!(
@@ -424,7 +461,7 @@ pub fn memory(data: &Data, memory: &Memory, views: &[CardView; 2]) -> Section {
             "Fits today (d)",
             "Stored-once target (d)",
             "Fits at the target (d)",
-            "Held without the card using it (m)",
+            "Held without the card being seen to use it (d)",
         ],
         "",
     );
@@ -465,7 +502,7 @@ pub fn memory(data: &Data, memory: &Memory, views: &[CardView; 2]) -> Section {
                 "Area",
                 "Class (d)",
                 "Card memory (m)",
-                "The card uses it (m)",
+                "The card was seen to use it (d)",
                 "Fits (d)",
             ],
             "nothing holds card memory at the reference frame",

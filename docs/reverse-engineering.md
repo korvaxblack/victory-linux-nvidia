@@ -309,7 +309,7 @@ runs it under Proton's Wine in `play.sh`'s prefix, with no network, and hands ab
 | Command | Does |
 |---|---|
 | `victory re info <file.vre>` | the header, counts by record type, records dropped |
-| `victory re report <files...> [--table t.toml] [--framelog f.csv] [--profile p] [--threads t.csv] [--roles roles.tsv] [--console x\|s] -o <dir>` | `report.md` and a self-contained `report.html` |
+| `victory re report <files...> [--table t.toml] [--framelog f.csv] [--profile p] [--threads t.csv] [--roles roles.tsv] [--console x\|s] [--card-gb n] -o <dir>` | `report.md` and a self-contained `report.html` |
 | `victory re classify <files...> -o table.toml` | a class for every memory area, as a placement table (one build's sessions) |
 | `victory re diff <a.vre> <b.vre>` | areas whose class or accesses differ between two sessions |
 | `victory re hazards <file.vre> [--frame n]` | each barrier and queue wait of the recorded frames needed or redundant, by pass; overlap candidates; dead work |
@@ -329,6 +329,30 @@ frame's structure, barriers, indirect arguments, overlap and dead work, contradi
 recommendations, and the open questions for the static passes. Every figure says whether it was measured or
 derived, and from how many sessions. Memory areas are named by key, entry, kind and size class, with our role
 word from `roles.tsv` where there is one.
+
+What the figures count:
+
+- **A frame.** The layer records every frame as play. The report reads a frame's phase off the records: under
+  1,000 draws it is load (a loading screen, a menu, the title screen); an in-world frame of a session whose
+  `session.toml` scene is `cutscene` is cutscene. Every "a frame" figure is a sum over the in-world frames'
+  records divided by the number of in-world frames, and each table's source line says how many those are. A
+  framelog's columns are per frame over each window of about a second; the report takes its in-world windows,
+  each weighed by its frames.
+- **Memory.** PC memory today is the bytes the title's chunks hold themselves, once, plus our copies in PC
+  memory. A chunk holds bytes of its own if it is physical pages, a committed virtual allocation no pages are
+  mapped into, or a heap or resource that lies in no other chunk. A reservation, and a range the title maps
+  pages into, hold none: their length is in the "address span" column, which is address space and in no total.
+  Own bytes are committed or allocated memory; whether the title touched them is in no record.
+- **Class 5 through other areas.** The layer records an access against the innermost chunk at the address, and
+  nothing can name physical pages. An area the card uses only through areas inside it, or through ranges that
+  show its pages, is class 5 by construction; the report gives it no placement and says so.
+- **The link back.** A landing records the span the submissions declared for shader writes. The card compares
+  it and fetches only the pieces that differ, which no record counts. The report shows the span as a span and
+  writes "not recorded" for the bytes back over the link.
+- **The ranking.** A step is ranked only if the card can hold what it puts there (`--card-gb`, else the
+  framelog's `vram_budget_mb`, else 32 GiB); the others are listed apart with the reason. Steps that grow no
+  resource come first; a step that grows one says so under "Makes worse" and comes after them, whatever it
+  frees elsewhere.
 
 Reports hold image offsets and behaviour, no code. They stay in the knowledge base; a finding goes into a note in
 the tree only in our own words.

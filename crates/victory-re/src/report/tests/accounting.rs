@@ -38,11 +38,17 @@ fn frames(first: u32, n: u32, draws: u32) -> Vec<Record> {
 }
 
 fn scene(name: &str, scene: &str, records: Vec<Record>) -> Session {
-    Session { scene: scene.into(), ..session(name, records) }
+    Session {
+        scene: scene.into(),
+        ..session(name, records)
+    }
 }
 
 fn of(sessions: Vec<Session>) -> Inputs {
-    Inputs { sessions, ..Inputs::default() }
+    Inputs {
+        sessions,
+        ..Inputs::default()
+    }
 }
 
 /// A table's column names (with their mark) and its rows as shown.
@@ -68,7 +74,11 @@ fn table_of(doc: &crate::report::Doc, section: &str, caption: &str) -> Shown {
                 None => c.name.clone(),
             })
             .collect(),
-        table.rows.iter().map(|row| row.iter().map(|c| c.shown()).collect()).collect(),
+        table
+            .rows
+            .iter()
+            .map(|row| row.iter().map(|c| c.shown()).collect())
+            .collect(),
     )
 }
 
@@ -98,8 +108,22 @@ fn a_frames_phase_is_read_off_its_draws_and_the_sessions_scene() {
     play.extend(frames(2, 4, 1000));
     // A producer that does record phases: they are kept whatever the draws say.
     let recorded = vec![
-        Record::Frame { frame: 0, time_us: 0, draws: 5000, submissions: 1, phase: Phase::Load, dropped: 0 },
-        Record::Frame { frame: 1, time_us: 1, draws: 10, submissions: 1, phase: Phase::Cutscene, dropped: 0 },
+        Record::Frame {
+            frame: 0,
+            time_us: 0,
+            draws: 5000,
+            submissions: 1,
+            phase: Phase::Load,
+            dropped: 0,
+        },
+        Record::Frame {
+            frame: 1,
+            time_us: 1,
+            draws: 10,
+            submissions: 1,
+            phase: Phase::Cutscene,
+            dropped: 0,
+        },
     ];
     let doc = build(&of(vec![
         scene("cut.vre", "cutscene", cut),
@@ -107,11 +131,24 @@ fn a_frames_phase_is_read_off_its_draws_and_the_sessions_scene() {
         scene("recorded.vre", "play", recorded),
     ]));
     let table = table_of(&doc, "1. Sessions and coverage", "The sessions");
-    assert_eq!(cell(&table, "cut.vre", "Load / play / cutscene"), "3 / 0 / 5");
-    assert_eq!(cell(&table, "play.vre", "Load / play / cutscene"), "2 / 4 / 0");
-    assert_eq!(cell(&table, "recorded.vre", "Load / play / cutscene"), "1 / 0 / 1");
+    assert_eq!(
+        cell(&table, "cut.vre", "Load / play / cutscene"),
+        "3 / 0 / 5"
+    );
+    assert_eq!(
+        cell(&table, "play.vre", "Load / play / cutscene"),
+        "2 / 4 / 0"
+    );
+    assert_eq!(
+        cell(&table, "recorded.vre", "Load / play / cutscene"),
+        "1 / 0 / 1"
+    );
     // Derived from draws and the label, so not marked measured.
-    assert!(table.0.iter().any(|c| c == "Load / play / cutscene (d)"), "{:?}", table.0);
+    assert!(
+        table.0.iter().any(|c| c == "Load / play / cutscene (d)"),
+        "{:?}",
+        table.0
+    );
 }
 
 /// Defect 5. A per-frame figure is over the in-world frames and the records of those frames: 98 menu frames
@@ -134,23 +171,41 @@ fn a_per_frame_figure_is_over_the_in_world_frames() {
     // The ledger's sums: 4 ms over 2 frames. Read over every frame (the wrong reading), 54 ms over 100.
     let data = Data::new(&inputs);
     assert_eq!(
-        (ledger::processor(&data, &ledger::memory(&data)).mechanisms[0], data.world_frames),
+        (
+            ledger::processor(&data, &ledger::memory(&data)).mechanisms[0],
+            data.world_frames
+        ),
         (4_000_000, 2)
     );
-    let wrong = Data::read(&inputs, Reading { every_frame: true, ..Reading::default() });
+    let wrong = Data::read(
+        &inputs,
+        Reading {
+            every_frame: true,
+            ..Reading::default()
+        },
+    );
     assert_eq!(
-        (ledger::processor(&wrong, &ledger::memory(&wrong)).mechanisms[0], wrong.world_frames),
+        (
+            ledger::processor(&wrong, &ledger::memory(&wrong)).mechanisms[0],
+            wrong.world_frames
+        ),
         (54_000_000, 100)
     );
     let doc = build(&inputs);
     let mechanisms = table_of(&doc, "The processor ledger", "Our layer by mechanism");
     assert_eq!(cell(&mechanisms, "asking", "Time a frame"), "2.000 ms (m)");
     let areas = table_of(&doc, "The processor ledger", "Our layer by memory area");
-    assert_eq!(cell(&areas, "0000000000000011", "Asking a frame"), "2.000 ms");
+    assert_eq!(
+        cell(&areas, "0000000000000011", "Asking a frame"),
+        "2.000 ms"
+    );
     let gap = table_of(&doc, "The end-state gap", "Today against");
     let link = cell(&gap, "Link bytes", "Today");
     assert!(link.starts_with("2.00 KiB to the card"), "{link}");
-    assert_eq!(cell(&gap, "Processor time a frame", "Today"), "2.000 ms (m)");
+    assert_eq!(
+        cell(&gap, "Processor time a frame", "Today"),
+        "2.000 ms (m)"
+    );
 }
 
 /// Defect 5, the framelog: its columns are per frame over each one-second window (`victory_gpu::framelog`), so
@@ -160,11 +215,15 @@ fn a_per_frame_figure_is_over_the_in_world_frames() {
 #[test]
 fn the_framelogs_columns_are_per_frame_over_in_world_windows() {
     let mut inputs = of(vec![scene("a.vre", "play", frames(0, 4, 2000))]);
-    inputs.framelog =
-        Some(Framelog::parse("at_s,frames,draws,thin_ms\n1,500,12,1\n2,50,2400,20\n3,150,2400,40\n"));
+    inputs.framelog = Some(Framelog::parse(
+        "at_s,frames,draws,thin_ms\n1,500,12,1\n2,50,2400,20\n3,150,2400,40\n",
+    ));
     let doc = build(&inputs);
     let mechanisms = table_of(&doc, "The processor ledger", "Our layer by mechanism");
-    assert_eq!(cell(&mechanisms, "list translation", "Time a frame"), "35.000 ms a frame (m)");
+    assert_eq!(
+        cell(&mechanisms, "list translation", "Time a frame"),
+        "35.000 ms a frame (m)"
+    );
 }
 
 /// Defect 2. What a relay landing records as a read-back's bytes is the span the flights declared (compared on
@@ -178,7 +237,11 @@ fn a_declared_span_is_not_link_traffic() {
     for frame in 0..4 {
         r.push(access(1, frame, |a| {
             (a.cpu_written_bytes, a.sent_bytes) = (4096, 4096);
-            (a.shader_write_declared_bytes, a.fetched_bytes, a.fetch_land_ns) = (1 << 20, 1 << 20, 100_000);
+            (
+                a.shader_write_declared_bytes,
+                a.fetched_bytes,
+                a.fetch_land_ns,
+            ) = (1 << 20, 1 << 20, 100_000);
         }));
         r.push(Record::ReadBack {
             chunk: ChunkId(1),
@@ -197,15 +260,49 @@ fn a_declared_span_is_not_link_traffic() {
     assert!(!today.contains("1.00 MiB back"), "{today}");
     // Section 9 shows the megabyte as the span handed back, and says what the link carried is not recorded.
     let backs = table_of(&doc, "9. Read-backs", "Areas shaders write");
-    assert_eq!(cell(&backs, "0000000000000044", "Span handed back a frame, relay"), "1.00 MiB");
-    assert_eq!(cell(&backs, "0000000000000044", "Bytes over the link a frame"), "not recorded");
-    assert_eq!(cell(&backs, "0000000000000044", "Fetch and landing time a frame"), "0.100 ms");
+    assert_eq!(
+        cell(
+            &backs,
+            "0000000000000044",
+            "Span handed back a frame, relay"
+        ),
+        "1.00 MiB"
+    );
+    assert_eq!(
+        cell(&backs, "0000000000000044", "Bytes over the link a frame"),
+        "not recorded"
+    );
+    assert_eq!(
+        cell(&backs, "0000000000000044", "Fetch and landing time a frame"),
+        "0.100 ms"
+    );
     // The step: mixed (written, shader-written), nothing seen to consume the read-back. It removes the fetch
     // and landing time; no column of the ranking counts the span as link bytes.
-    let steps = table_of(&doc, "15. Totals and ranked recommendations", "Each candidate change");
-    assert_eq!(cell(&steps, "defer the read-back", "Processor time removed"), "0.100 ms");
-    assert!(!steps.0.iter().any(|c| c.starts_with("Link bytes a frame, back")), "{:?}", steps.0);
-    assert_eq!(cell(&steps, "defer the read-back", "Span no longer handed back a frame"), "1.00 MiB");
+    let steps = table_of(
+        &doc,
+        "15. Totals and ranked recommendations",
+        "Each candidate change",
+    );
+    assert_eq!(
+        cell(&steps, "defer the read-back", "Processor time removed"),
+        "0.100 ms"
+    );
+    assert!(
+        !steps
+            .0
+            .iter()
+            .any(|c| c.starts_with("Link bytes a frame, back")),
+        "{:?}",
+        steps.0
+    );
+    assert_eq!(
+        cell(
+            &steps,
+            "defer the read-back",
+            "Span no longer handed back a frame"
+        ),
+        "1.00 MiB"
+    );
     let (ranked, link) = {
         let data = Data::new(&inputs);
         let memory = ledger::memory(&data);
@@ -214,10 +311,24 @@ fn a_declared_span_is_not_link_traffic() {
     };
     // 4,096 bytes a frame go up and stay (the area is mixed): no link gap, so the step's score is its share
     // of the removable time alone, and the megabyte a frame is its span, not link bytes.
-    assert_eq!((link.up, link.up_target, link.span_back, link.span_back_target), (4 * 4096, 4 * 4096, 4 << 20, 0));
+    assert_eq!(
+        (
+            link.up,
+            link.up_target,
+            link.span_back,
+            link.span_back_target
+        ),
+        (4 * 4096, 4 * 4096, 4 << 20, 0)
+    );
     assert_eq!(ranked.len(), 1);
-    assert!(ranked[0].what.starts_with("defer the read-back"), "{ranked:?}");
-    assert_eq!((ranked[0].link_up, ranked[0].span_back, ranked[0].score), (0, 4 << 20, 1.0));
+    assert!(
+        ranked[0].what.starts_with("defer the read-back"),
+        "{ranked:?}"
+    );
+    assert_eq!(
+        (ranked[0].link_up, ranked[0].span_back, ranked[0].score),
+        (0, 4 << 20, 1.0)
+    );
 }
 
 /// Defect 3. The memory ledger counts bytes a chunk holds itself, once: physical pages and committed private
@@ -258,11 +369,19 @@ fn memory_is_the_bytes_a_chunk_holds_itself_not_address_space() {
     let inputs = of(vec![scene("a.vre", "play", r)]);
     let data = Data::new(&inputs);
     let memory = ledger::memory(&data);
-    assert_eq!(memory.pc_today, 6 * GIB, "PC memory today: the pages and the commit");
+    assert_eq!(
+        memory.pc_today,
+        6 * GIB,
+        "PC memory today: the pages and the commit"
+    );
     assert_eq!(memory.card_today, GIB + GIB / 2);
     // Area by area: the bytes it holds itself, and its address span.
     let held = |key: u64| {
-        let row = memory.rows.iter().find(|r| r.area == Some(ContextKey(key))).unwrap();
+        let row = memory
+            .rows
+            .iter()
+            .find(|r| r.area == Some(ContextKey(key)))
+            .unwrap();
         (row.held.own, row.held.span)
     };
     assert_eq!(held(0xA1), (4 * GIB, 4 * GIB), "the pages");
@@ -273,19 +392,46 @@ fn memory_is_the_bytes_a_chunk_holds_itself_not_address_space() {
     assert_eq!(held(0xA6), (0, GIB / 2), "the buffer in the heap");
     // The range is class 3 (written, read by the card, remapped). Its target keeps its card copy and moves no
     // address space onto the card; the pages stay in their own row. Nothing is stored that is not held today.
-    let range = memory.rows.iter().find(|r| r.area == Some(ContextKey(0xA2))).unwrap();
+    let range = memory
+        .rows
+        .iter()
+        .find(|r| r.area == Some(ContextKey(0xA2)))
+        .unwrap();
     assert_eq!(range.class, Class::CpuWritesCardReadsRemapped);
-    assert_eq!((range.pc_today, range.pc_target, range.card_today, range.card_target), (0, 0, GIB, GIB));
-    assert_eq!((memory.pc_target, memory.card_target), (6 * GIB, GIB + GIB / 2));
+    assert_eq!(
+        (
+            range.pc_today,
+            range.pc_target,
+            range.card_today,
+            range.card_target
+        ),
+        (0, 0, GIB, GIB)
+    );
+    assert_eq!(
+        (memory.pc_target, memory.card_target),
+        (6 * GIB, GIB + GIB / 2)
+    );
     // The wrong reading (every chunk that lies in no other holds its range): 4 + 16 + 8 GiB of "PC memory",
     // and a target that puts the range's 16 GiB of address space on the card.
-    let wrong = Data::read(&inputs, Reading { address_space: true, ..Reading::default() });
+    let wrong = Data::read(
+        &inputs,
+        Reading {
+            address_space: true,
+            ..Reading::default()
+        },
+    );
     let counted = ledger::memory(&wrong);
-    assert_eq!((counted.pc_today, counted.card_target), (28 * GIB, 16 * GIB + GIB / 2));
+    assert_eq!(
+        (counted.pc_today, counted.card_target),
+        (28 * GIB, 16 * GIB + GIB / 2)
+    );
     let doc = build(&inputs);
     let totals = table_of(&doc, "The memory ledger", "Totals");
     assert_eq!(cell(&totals, "PC memory", "Today"), "6.00 GiB (d)");
-    assert_eq!(cell(&totals, "Card memory", "Stored-once target"), "1.50 GiB");
+    assert_eq!(
+        cell(&totals, "Card memory", "Stored-once target"),
+        "1.50 GiB"
+    );
     let rows = table_of(&doc, "The memory ledger", "Copies of each byte");
     assert_eq!(cell(&rows, "00000000000000a2", "Own bytes"), "0 B");
     assert_eq!(cell(&rows, "00000000000000a2", "Address span"), "16.00 GiB");
@@ -348,7 +494,13 @@ fn an_area_used_through_others_is_not_unused() {
     assert_eq!(data.verdicts.class(ContextKey(0xD3)), Class::NotReadByCard);
     assert_eq!(data.through, [ContextKey(0xD1), ContextKey(0xD3)].into());
     let memory = ledger::memory(&data);
-    let row = |key: u64| memory.rows.iter().find(|r| r.area == Some(ContextKey(key))).unwrap();
+    let row = |key: u64| {
+        memory
+            .rows
+            .iter()
+            .find(|r| r.area == Some(ContextKey(key)))
+            .unwrap()
+    };
     // The heap and the pages: as today. The unused area: its card copy goes.
     assert_eq!((row(0xD1).pc_target, row(0xD1).card_target), (2 * GIB, GIB));
     assert_eq!((row(0xD3).pc_target, row(0xD3).card_target), (GIB, 0));
@@ -356,18 +508,46 @@ fn an_area_used_through_others_is_not_unused() {
     let steps = |data: &Data| -> Vec<String> {
         let memory = ledger::memory(data);
         let processor = ledger::processor(data, &memory);
-        ledger::steps(data, &memory, &processor).0.into_iter().map(|s| s.what).collect()
+        ledger::steps(data, &memory, &processor)
+            .0
+            .into_iter()
+            .map(|s| s.what)
+            .collect()
     };
     let listed = steps(&data);
-    assert!(listed.iter().any(|s| s.contains("00000000000000d5") && s.contains("class 5")), "{listed:?}");
-    assert!(listed.iter().all(|s| !s.contains("00000000000000d1")), "{listed:?}");
+    assert!(
+        listed
+            .iter()
+            .any(|s| s.contains("00000000000000d5") && s.contains("class 5")),
+        "{listed:?}"
+    );
+    assert!(
+        listed.iter().all(|s| !s.contains("00000000000000d1")),
+        "{listed:?}"
+    );
     let views = ledger::card_views(&data, &memory);
-    let unused: Vec<_> = views[1].holders.iter().filter(|h| !h.used).map(|h| h.area).collect();
+    let unused: Vec<_> = views[1]
+        .holders
+        .iter()
+        .filter(|h| !h.used)
+        .map(|h| h.area)
+        .collect();
     assert_eq!(unused, [Some(ContextKey(0xD5))]);
     // The wrong reading (a container judged alone) frees the heap's card copy.
-    let wrong = Data::read(&inputs, Reading { containers_alone: true, ..Reading::default() });
+    let wrong = Data::read(
+        &inputs,
+        Reading {
+            containers_alone: true,
+            ..Reading::default()
+        },
+    );
     let listed = steps(&wrong);
-    assert!(listed.iter().any(|s| s.contains("00000000000000d1") && s.contains("class 5")), "{listed:?}");
+    assert!(
+        listed
+            .iter()
+            .any(|s| s.contains("00000000000000d1") && s.contains("class 5")),
+        "{listed:?}"
+    );
 }
 
 /// Defect 4. A step is a candidate only if the card can hold what it puts there, and a step that makes one
@@ -392,7 +572,11 @@ fn a_step_that_makes_a_resource_worse_does_not_lead() {
     }
     let inputs = of(vec![scene("a.vre", "play", r)]);
     let doc = build(&inputs);
-    let steps = table_of(&doc, "15. Totals and ranked recommendations", "Each candidate change");
+    let steps = table_of(
+        &doc,
+        "15. Totals and ranked recommendations",
+        "Each candidate change",
+    );
     let change = steps.0.iter().position(|c| c == "Change").unwrap();
     let ranked: Vec<&str> = steps.1.iter().map(|r| r[change].as_str()).collect();
     assert!(
@@ -405,26 +589,50 @@ fn a_step_that_makes_a_resource_worse_does_not_lead() {
             .position(|what| what.contains(key))
             .unwrap_or_else(|| panic!("{key} is not ranked: {ranked:?}"))
     };
-    assert!(at("00000000000000c3") < at("00000000000000c2"), "{ranked:?}");
+    assert!(
+        at("00000000000000c3") < at("00000000000000c2"),
+        "{ranked:?}"
+    );
     // No step is listed as closing the card-memory gap unless it frees card memory, and the one that is not
     // a candidate closes no gap.
     let gap = table_of(&doc, "The end-state gap", "Today against");
     let closes = cell(&gap, "Card memory", "The ranked steps");
-    assert!(!closes.contains("00000000000000c1") && !closes.contains("00000000000000c2"), "{closes}");
+    assert!(
+        !closes.contains("00000000000000c1") && !closes.contains("00000000000000c2"),
+        "{closes}"
+    );
     let closes = cell(&gap, "PC memory", "The ranked steps");
     assert!(!closes.contains("00000000000000c1"), "{closes}");
     // C2 does free PC memory: it is listed there, after C3, with what it costs.
     assert!(
-        closes.starts_with("1. place area 00000000000000c3") && closes.contains("c2 as class 2")
+        closes.starts_with("1. place area 00000000000000c3")
+            && closes.contains("c2 as class 2")
             && closes.contains("(but card memory grows by 2.00 GiB)"),
         "{closes}"
     );
-    assert_eq!(cell(&steps, "place area 00000000000000c2", "Makes worse"), "card memory grows by 2.00 GiB");
-    assert_eq!(cell(&steps, "place area 00000000000000c3", "Makes worse"), "nothing");
+    assert_eq!(
+        cell(&steps, "place area 00000000000000c2", "Makes worse"),
+        "card memory grows by 2.00 GiB"
+    );
+    assert_eq!(
+        cell(&steps, "place area 00000000000000c3", "Makes worse"),
+        "nothing"
+    );
     // The one the card cannot hold is shown apart, with the reason.
-    let refused = table_of(&doc, "15. Totals and ranked recommendations", "Not candidates");
-    let why = cell(&refused, "place area 00000000000000c1", "Why it is not a candidate");
-    assert!(why.contains("40.00 GiB more on the card") && why.contains("32.00 GiB"), "{why}");
+    let refused = table_of(
+        &doc,
+        "15. Totals and ranked recommendations",
+        "Not candidates",
+    );
+    let why = cell(
+        &refused,
+        "place area 00000000000000c1",
+        "Why it is not a candidate",
+    );
+    assert!(
+        why.contains("40.00 GiB more on the card") && why.contains("32.00 GiB"),
+        "{why}"
+    );
 
     // The ledger: C2 frees more than C3 by its score, and is ranked after it all the same (ranking by the
     // score alone, the wrong order, would lead with C2); C1 has no score, removes no time and saves no link
@@ -439,18 +647,36 @@ fn a_step_that_makes_a_resource_worse_does_not_lead() {
     let step = |key: &str| listed.iter().find(|s| s.what.contains(key)).unwrap();
     let order: Vec<bool> = listed.iter().map(|s| s.candidate()).collect();
     assert_eq!(order, [true, true, false]);
-    assert!(step("c2").score > step("c3").score, "{} {}", step("c2").score, step("c3").score);
+    assert!(
+        step("c2").score > step("c3").score,
+        "{} {}",
+        step("c2").score,
+        step("c3").score
+    );
     assert!(listed[0].what.contains("c3") && listed[0].worse.is_empty());
-    assert_eq!((step("c1").score, step("c1").nanos, step("c1").link_up), (0.0, [0; 6], 0));
-    assert_eq!((step("c1").card, step("c1").pc), (-40 * i128::from(GIB), 40 * i128::from(GIB)));
+    assert_eq!(
+        (step("c1").score, step("c1").nanos, step("c1").link_up),
+        (0.0, [0; 6], 0)
+    );
+    assert_eq!(
+        (step("c1").card, step("c1").pc),
+        (-40 * i128::from(GIB), 40 * i128::from(GIB))
+    );
     // Only the candidates' time is removable: 1,000 ns of sends each for C2 and C3.
     assert_eq!(processor.removable_total(), 2000);
 
     // The card's size is an input: on a 64 GiB card C1 is a candidate, and still ranked after C3.
-    let larger = Inputs { card: Some(64 * GIB), ..of(inputs.sessions.clone()) };
+    let larger = Inputs {
+        card: Some(64 * GIB),
+        ..of(inputs.sessions.clone())
+    };
     let (listed, processor) = ranked(&larger);
     assert!(listed.iter().all(|s| s.candidate()));
-    assert!(listed[0].what.contains("c3"), "{:?}", listed.iter().map(|s| &s.what).collect::<Vec<_>>());
+    assert!(
+        listed[0].what.contains("c3"),
+        "{:?}",
+        listed.iter().map(|s| &s.what).collect::<Vec<_>>()
+    );
     assert_eq!(processor.removable_total(), 3000);
     // And with the driver's budget in a framelog (16 GiB) and no size given, C1 is refused against that.
     let mut logged = of(inputs.sessions.clone());
@@ -458,4 +684,38 @@ fn a_step_that_makes_a_resource_worse_does_not_lead() {
     let memory = ledger::memory(&Data::new(&logged));
     assert_eq!(memory.card_size, 16 * GIB);
     assert!(memory.refused.contains_key(&ContextKey(0xC1)) && memory.refused.len() == 1);
+}
+
+/// The audit's second finding. Card memory today is the HostCopy records' sum, and the hooks make one only for
+/// a refresh copy (its CPU side or BAR window, and its card copy): the report names the places no record of
+/// the sessions fills and says its card figures are a lower bound, with the driver's figure beside them where a
+/// framelog gives it. With every place named it says nothing of the kind.
+#[test]
+fn the_report_says_which_places_its_card_memory_covers() {
+    let mut r = frames(0, 2, 2000);
+    r.extend([
+        chunk_of(1, 0xE1, GIB, 0, Entry::Committed, 0),
+        made(1, 0, CopyPlace::CpuSide, GIB),
+        made(1, 0, CopyPlace::CardCopy, GIB),
+    ]);
+    let mut inputs = of(vec![scene("a.vre", "play", r.clone())]);
+    inputs.framelog = Some(Framelog::parse("vram_used_mb\n20480\n10240\n"));
+    let markdown = build(&inputs).markdown();
+    assert!(
+        markdown.contains(
+            "No HostCopy record of these sessions names these places: BAR window; staging; host texture; pool \
+             piece; target, own memory; target, shared pages; twin; upload or scratch; read-back buffer; snapshot."
+        ),
+        "{markdown}"
+    );
+    assert!(markdown.contains("are a lower bound"));
+    assert!(markdown.contains("(the framelog's vram_used_mb) reaches 20.00 GiB; the copies recorded here are 1.00 GiB of it."));
+    // Every place named: no such paragraph.
+    r.extend(
+        crate::report::data::PLACES
+            .iter()
+            .map(|place| made(1, 0, *place, MIB)),
+    );
+    let markdown = build(&of(vec![scene("a.vre", "play", r)])).markdown();
+    assert!(!markdown.contains("No HostCopy record of these sessions names"));
 }

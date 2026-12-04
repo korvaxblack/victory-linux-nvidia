@@ -46,6 +46,8 @@ Own bytes: the memory a chunk holds itself, counted once. Physical pages hold th
 
 Own bytes are committed or allocated memory, not memory in use: no record says which of a chunk's pages the title touched (a count of resident pages per chunk, sampled from the process's working set, would). Nor do the records say which pages a range shows at a moment (Map records are merged by frame), so a range that is partly committed memory and partly mapped pages counts as mapped, and the target leaves pages where their own row puts them: where the card uses a range, its card copies stay in the target beside the pages, which makes the target an upper bound.
 
+Card memory today is what the HostCopy records name, and no more. No HostCopy record of these sessions names these places: BAR window; pool piece; target, shared pages. Either the layer holds nothing there or it does not record what it holds (the hooks record a refresh copy as it is first seen: its CPU side or BAR window, and its card copy). So card memory today, the card views and "fits" are a lower bound: what the layer holds on the card outside the recorded places is in none of them. The driver's own figure for the whole process (the framelog's vram_used_mb) reaches 20.50 GiB; the copies recorded here are 20.50 GiB of it.
+
 **Copies of each byte, by area**
 
 *Built from: Chunk, ChunkEnd, HostCopy; the class from the classifier (Access, View, Map, ReadFault, AccessSample); 2 sessions.*
@@ -76,7 +78,7 @@ Of the stored-once target, 1.00 GiB of PC memory and 2.50 GiB of card memory are
 
 *Built from: HostCopy (card places); budgets: the framelog's vram_budget_mb where a framelog was given, else the card's nominal size.*
 
-| View | Budget | Card memory today (m) | Fits today (d) | Stored-once target (d) | Fits at the target (d) | Held without the card using it (m) |
+| View | Budget | Card memory today (m) | Fits today (d) | Stored-once target (d) | Fits at the target (d) | Held without the card being seen to use it (d) |
 |---|---|---|---|---|---|---|
 | 32 GB card | 30.00 GiB (m) | 20.50 GiB | yes: 9.50 GiB to spare | 14.50 GiB | yes: 15.50 GiB to spare | 4.00 GiB |
 | 16 GB card | 16.00 GiB (d) | 20.50 GiB | no: 4.50 GiB over | 14.50 GiB | yes: 1.50 GiB to spare | 4.00 GiB |
@@ -85,7 +87,7 @@ Of the stored-once target, 1.00 GiB of PC memory and 2.50 GiB of card memory are
 
 *Built from: HostCopy (card places), Access and View (whether the card uses the area).*
 
-| Area | Class (d) | Card memory (m) | The card uses it (m) | Fits (d) |
+| Area | Class (d) | Card memory (m) | The card was seen to use it (d) | Fits (d) |
 |---|---|---|---|---|
 | 0000000000000011 (streamed textures) | 1 (card-only) | 10.00 GiB | yes | yes |
 | 0000000000000033 | 5 (not read by the card) | 4.00 GiB | no | yes |
@@ -99,7 +101,7 @@ Of the stored-once target, 1.00 GiB of PC memory and 2.50 GiB of card memory are
 
 *Built from: HostCopy (card places), Access and View (whether the card uses the area).*
 
-| Area | Class (d) | Card memory (m) | The card uses it (m) | Fits (d) |
+| Area | Class (d) | Card memory (m) | The card was seen to use it (d) | Fits (d) |
 |---|---|---|---|---|
 | 0000000000000033 | 5 (not read by the card) | 4.00 GiB | no | no |
 | 0000000000000011 (streamed textures) | 1 (card-only) | 10.00 GiB | yes | yes |
