@@ -1,3 +1,21 @@
+# What session J decided, and what comes next (2026-12-04)
+
+Session J's results are in `PLAYTEST-2026-11-30-5090.md` ("Session J").
+- **Stay off:** `SMALL_COPY` (faster in 13 of 22 cycles) and `RANGE_MEMO` (10 of 22): neither reached three quarters.
+- **The harness recorded five sessions** with nothing dropped. Its first report must not be used yet. Its accounting
+  is wrong in five places:
+  1. Every frame counts as play: the recorder always passes `Phase::Play`.
+  2. Link bytes back count the declared ranges the card compares, not the pieces fetched across the link: 154 MiB a
+     frame where a few MiB cross.
+  3. Memory counts reserved address ranges, and views of physical pages, as stored bytes: a 24 GiB range the game
+     maps pages into made "PC memory today" 83 GiB and the stored-once target 55 GiB.
+  4. The ranking lists steps that grow a resource as closing its gap.
+  5. Per-frame averages include title-screen frames.
+- **Next:** the fixed report runs over the same five recordings: a new diag build, then `victory.sh re report` again,
+  with no new sessions. The placement work starts from that report.
+
+---
+
 # What session I decided, and session J (2026-12-03)
 
 Session I's results are in `PLAYTEST-2026-11-30-5090.md` ("Session I").
