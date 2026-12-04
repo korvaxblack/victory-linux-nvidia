@@ -41,7 +41,7 @@ DIR=""
 DRY=0
 MEM=0
 FRAME=0
-FRAMES=""
+FRAME_LIST=""
 READ=""
 READ_OPEN_MS=""
 READ_FORCE=0
@@ -58,7 +58,7 @@ while [ $# -gt 0 ]; do
         --dry-run) DRY=1 ;;
         --mem) MEM=1 ;;
         --frame) FRAME=1 ;;
-        --frames) need "$@"; FRAME=1; FRAMES="$2"; shift ;;
+        --frames) need "$@"; FRAME=1; FRAME_LIST="$2"; shift ;;
         --read) need "$@"; READ="$2"; shift ;;
         --read-open-ms) need "$@"; READ_OPEN_MS="$2"; shift ;;
         --read-force) READ_FORCE=1 ;;
@@ -75,7 +75,7 @@ re_label_ok "$SPOT" || usage "--spot needs a label: lower-case letters, digits a
 re_label_ok "$SCENE" || usage "--scene needs a label: lower-case letters, digits and dashes, up to 32"
 [ "$MEM" = 1 ] || [ "$FRAME" = 1 ] || [ -n "$READ" ] || [ -n "$TABLE" ] \
     || usage "no recorder: name at least one of --mem, --frame, --frames, --read, --table"
-[ -z "$FRAMES" ] || [[ "$FRAMES" =~ ^([0-9]+(,[0-9]+)*|every:[1-9][0-9]*)$ ]] \
+[ -z "$FRAME_LIST" ] || [[ "$FRAME_LIST" =~ ^([0-9]+(,[0-9]+)*|every:[1-9][0-9]*)$ ]] \
     || usage "--frames takes frame numbers n,m,... or every:k"
 [ -z "$READ_OPEN_MS" ] || [[ "$READ_OPEN_MS" =~ ^[1-9][0-9]{0,6}$ ]] || usage "--read-open-ms takes milliseconds"
 { [ -z "$READ_OPEN_MS" ] && [ "$READ_FORCE" = 0 ]; } || [ -n "$READ" ] || usage "--read-open-ms and --read-force go with --read"
@@ -105,7 +105,7 @@ if [ -n "$CHAIN_DEPTH" ]; then SWITCHES+=("VICTORY_RE_CHAIN_DEPTH=$CHAIN_DEPTH")
 if [ "$CHAIN_MAPS" = 1 ]; then SWITCHES+=("VICTORY_RE_CHAIN_MAPS=1"); fi
 if [ -n "$TABLE" ]; then SWITCHES+=("VICTORY_RE_CHECK=1"); RECORDERS+=(table); fi
 if [ "$FRAME" = 1 ]; then SWITCHES+=("VICTORY_RE_FRAME=1"); RECORDERS+=(frame); fi
-if [ -n "$FRAMES" ]; then SWITCHES+=("VICTORY_RE_FRAMES=$FRAMES"); fi
+if [ -n "$FRAME_LIST" ]; then SWITCHES+=("VICTORY_RE_FRAMES=$FRAME_LIST"); fi
 if [ "$MEM" = 1 ]; then SWITCHES+=("VICTORY_RE_MEM=1"); RECORDERS+=(mem); fi
 if [ -n "$READ" ]; then SWITCHES+=("VICTORY_RE_READ=$READ"); RECORDERS+=(read); fi
 if [ "$READ_FORCE" = 1 ]; then SWITCHES+=("VICTORY_RE_READ_FORCE=1"); fi
