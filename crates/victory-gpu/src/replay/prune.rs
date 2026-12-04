@@ -9,10 +9,25 @@
 //! knows, a list that was not recorded, an indirect signature that binds views), [`Derived::unknown`] counts it
 //! and [`plan`] removes nothing.
 //!
+//! A root signature may let its shaders index the descriptor heaps directly (`ResourceDescriptorHeap[i]`, the
+//! flag `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`); every shader our layer translates does. Which slots such a shader
+//! reads is in its code and its constants, which the capture does not take apart, so a command run with such a
+//! root signature is taken to touch every view of the heaps bound then: it reads what any view shows and
+//! writes what any writing view shows ([`Reach`]). Before 2026-12-04 these commands were taken to touch only
+//! what tables, root views and targets named, and the barriers between two dispatches that pass a texture from
+//! one to the other through the heap were called redundant: the owner's replay proof of one frame found 145
+//! written subresources different without them.
+//!
 //! A transition barrier is more than a wait: it sets the state the next use needs. So a transition the
 //! interpreter calls redundant is only taken out when nothing uses its resource before the next transition of
-//! the same subresources, which then starts from the state the removed one started from. The others stay, and
-//! are counted ([`Plan::kept_for_state`]).
+//! the same subresources, which then starts from the state the removed one started from, and only when that
+//! next one starts from the state the removed one set (where it does not, something the barriers do not show
+//! changed the state between, as the decay at a submission's end does). The others stay, and are counted
+//! ([`Plan::kept_for_state`]).
+//!
+//! An aliasing barrier stays whatever its verdict: it stands between the touches of two resources that share
+//! memory, which the records hold as touches of two resources and the interpreter does not set against each
+//! other.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -47,18 +62,52 @@ pub struct Derived {
     pub sites: Vec<(usize, Site)>,
     /// What could not be said of the frame's touches; above 0 the verdicts are not to be acted on.
     pub unknown: u32,
+    /// For each command that may index the descriptor heaps directly (by the place of its Command record in
+    /// `records`): what the heaps bound then show. Its Touch records hold only a part of this (see
+    /// [`Deriver::through_heaps`]); whether such a command uses a resource is asked here.
+    pub reaches: Vec<(usize, Arc<Reach>)>,
+}
+
+/// What the views of descriptor heaps show, as one submission finds them.
+#[derive(Debug, Default)]
+pub struct Reach {
+    /// Every resource (a capture's id) a view shows.
+    ids: HashSet<u32>,
+    /// Those of them that some command of the frame may write, each once, by id: read, or read and written
+    /// where a writing view shows it. These are the touches that can meet a write.
+    meets: Vec<(u32, TouchHow)>,
+}
+
+impl Reach {
+    /// Whether a view shows the resource of this record id.
+    fn shows(&self, record_id: u32) -> bool {
+        self.ids.contains(&(record_id & !HOST))
+    }
+}
+
+/// How a capture is read. `BlindToHeaps` is the deliberately broken deriver the tests must catch, which is the
+/// deriver as it was: a shader that indexes the descriptor heaps directly touches nothing through them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    Sound,
+    #[cfg_attr(not(test), allow(dead_code))]
+    BlindToHeaps,
+    /// The plain reading the tests hold `Sound` against: every command gets a Touch record for every resource
+    /// the heaps show.
+    #[cfg(test)]
+    EveryTouch,
 }
 
 /// The descriptor ranges of each root parameter that is a table: (first slot from the table's start, slots;
 /// `u32::MAX` slots: to the heap's end).
 type Tables = Vec<Vec<(u32, u32)>>;
 
-/// The tables of a serialized root signature, or None if it is not laid out as expected (then a table is taken
-/// to reach to its heap's end).
-pub(super) fn root_tables(blob: &[u8]) -> Option<Tables> {
-    let u32_at = |bytes: &[u8], at: usize| -> Option<u32> {
-        Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
-    };
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+
+/// The root signature part of a serialized root signature.
+fn root_body(blob: &[u8]) -> Option<&[u8]> {
     if blob.get(..4)? != b"DXBC" {
         return None;
     }
@@ -71,7 +120,24 @@ pub(super) fn root_tables(blob: &[u8]) -> Option<Tables> {
             body = blob.get(at + 8..(at + 8).checked_add(len)?);
         }
     }
-    let body = body?;
+    body
+}
+
+/// `D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`.
+const DIRECTLY_INDEXED: u32 = 0x400;
+
+/// Whether a serialized root signature lets its shaders index the view heap directly, or None if it is not
+/// laid out as expected (then it is taken to).
+pub(super) fn root_direct(blob: &[u8]) -> Option<bool> {
+    let body = root_body(blob)?;
+    matches!(u32_at(body, 0)?, 1..=3).then_some(())?;
+    Some(u32_at(body, 20)? & DIRECTLY_INDEXED != 0)
+}
+
+/// The tables of a serialized root signature, or None if it is not laid out as expected (then a table is taken
+/// to reach to its heap's end).
+pub(super) fn root_tables(blob: &[u8]) -> Option<Tables> {
+    let body = root_body(blob)?;
     let version = u32_at(body, 0)?;
     // 1: ranges of five fields; 2 and 3: six (flags before the offset).
     let (range_len, offset_at) = match version {
@@ -119,6 +185,8 @@ struct Bound {
     vertex: HashMap<u32, (Va, u32)>,
     colors: Vec<u32>,
     depth: u32,
+    /// The descriptor heaps set.
+    heaps: Vec<u32>,
 }
 
 /// (resource, subresource, how, first byte, bytes; 0 bytes: all of it).
@@ -128,6 +196,17 @@ struct Deriver<'a> {
     frame: &'a Frame,
     heaps: HashMap<u32, Vec<Slot>>,
     roots: HashMap<u32, Option<Tables>>,
+    /// The root signatures (of those the capture holds) that do not let shaders index the heaps directly.
+    tabled: HashSet<u32>,
+    reading: Reading,
+    /// The first pass's [`Deriver::written`]; None in the first pass, which writes no touch through heaps.
+    contended: Option<&'a HashSet<u32>>,
+    /// Every resource (a capture's id) some command of the frame may write.
+    written: HashSet<u32>,
+    /// What the heaps bound show, by the heaps, for the submission at hand.
+    shown: HashMap<Vec<u32>, Arc<Reach>>,
+    /// The touches through heaps written since the last barrier: the resource, and whether it is written.
+    since_barrier: HashSet<(u32, bool)>,
     /// Per pipeline: its program's hash and whose it is.
     pipelines: HashMap<u32, (u64, Origin)>,
     /// What a table reaches, by (heap, slot, root, parameter), for the submission at hand.
@@ -179,6 +258,61 @@ impl Deriver<'_> {
         let all = Arc::new(all);
         self.reach.insert(key, all.clone());
         all
+    }
+
+    /// What the views of these heaps show now. A heap the capture does not hold is counted unknown.
+    fn shown(&mut self, heaps: &[u32]) -> Arc<Reach> {
+        if let Some(known) = self.shown.get(heaps) {
+            return known.clone();
+        }
+        let mut seen: HashMap<u32, TouchHow> = HashMap::new();
+        for heap in heaps {
+            let Some(slots) = self.heaps.get(heap) else {
+                self.out.unknown += 1;
+                continue;
+            };
+            for s in slots {
+                match s.kind {
+                    slot::CBV | slot::SRV if s.res != NONE => {
+                        seen.entry(s.res).or_insert(TouchHow::Read);
+                    }
+                    slot::UAV => {
+                        for res in [s.res, s.counter] {
+                            if res != NONE {
+                                seen.insert(res, TouchHow::ReadWrite);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut all: Vec<(u32, TouchHow)> = seen.into_iter().collect();
+        all.sort_unstable_by_key(|t| t.0);
+        self.written.extend(all.iter().filter(|t| t.1 != TouchHow::Read).map(|t| t.0));
+        #[cfg(test)]
+        let every = self.reading == Reading::EveryTouch;
+        #[cfg(not(test))]
+        let every = false;
+        let meets = match self.contended {
+            Some(contended) => all.iter().filter(|t| every || contended.contains(&t.0)).copied().collect(),
+            None => Vec::new(),
+        };
+        let reach = Arc::new(Reach { ids: all.iter().map(|t| t.0).collect(), meets });
+        self.shown.insert(heaps.to_vec(), reach.clone());
+        reach
+    }
+
+    /// What a command run with this side's root signature may touch through the heaps bound, if the root
+    /// signature lets its shaders index them directly (one the capture does not hold, or cannot be read, is
+    /// taken to). With no heap set nothing can be indexed.
+    fn through_heaps(&mut self, bound: &Bound, graphics: bool) -> Option<Arc<Reach>> {
+        let root = bound.sides[usize::from(graphics)].root;
+        if self.reading == Reading::BlindToHeaps || root == NONE || self.tabled.contains(&root) || bound.heaps.is_empty()
+        {
+            return None;
+        }
+        Some(self.shown(&bound.heaps))
     }
 
     fn va(&mut self, va: &Va, how: TouchHow, len: u64, to: &mut Vec<Touched>) {
@@ -235,6 +369,7 @@ impl Deriver<'_> {
     }
 
     fn barrier(&mut self, site: Site, kind: BarrierKind, resource: u32, sub: u32, from: u32, to: u32) {
+        self.since_barrier.clear();
         self.out.sites.push((self.out.records.len(), site));
         self.out.records.push(Record::Barrier {
             frame: self.number,
@@ -258,15 +393,19 @@ impl Deriver<'_> {
         };
         use TouchHow::{Read, ReadWrite, Write};
         let mut shaded = false;
+        // The side (graphics or compute) of a command that runs shaders.
+        let mut ran: Option<bool> = None;
         let kind = match cmd {
             Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DispatchMesh { .. } => {
                 self.side(bound, true, &mut touched);
                 shaded = true;
+                ran = Some(true);
                 CommandKind::Draw
             }
             Cmd::Dispatch { .. } => {
                 self.side(bound, false, &mut touched);
                 shaded = true;
+                ran = Some(false);
                 CommandKind::Dispatch
             }
             Cmd::Indirect { signature, most, args, at, count, count_at } => {
@@ -282,6 +421,7 @@ impl Deriver<'_> {
                 }
                 let compute = kinds.contains(&2);
                 self.side(bound, !compute, &mut touched);
+                ran = Some(!compute);
                 let (producer, producer_program) =
                     self.last_writer.get(args).copied().unwrap_or((u32::MAX, 0));
                 self.out.records.push(Record::IndirectArgs {
@@ -341,6 +481,10 @@ impl Deriver<'_> {
         } else {
             (0, Origin::Title)
         };
+        let reach = ran.and_then(|graphics| self.through_heaps(bound, graphics));
+        if let Some(reach) = &reach {
+            self.out.reaches.push((self.out.records.len(), reach.clone()));
+        }
         self.out.records.push(Record::Command {
             frame: self.number,
             index: self.index,
@@ -363,11 +507,36 @@ impl Deriver<'_> {
             let key = if fits { (res, sub, at, len) } else { (res, sub, 0, 0) };
             merged.entry(key).and_modify(|h| *h = if *h == how { how } else { ReadWrite }).or_insert(how);
         }
+        // Through the heaps: every resource a view shows. Two things keep these from being one touch for
+        // every view and command (a heap may show every texture the title has loaded, to every one of the
+        // frame's commands).
+        // A resource no command of the frame may write is left out: reads alone are no hazard (whether a
+        // command uses it is asked of `Derived::reaches`). And between two barriers a touch is written once,
+        // with the first command that makes it: a barrier is judged by whether touches stand on both sides
+        // of it, not by how many, and both sides of every barrier keep each of theirs. (So these records are
+        // for judging barriers; overlaps and dead work are not to be read from them.)
+        if let Some(reach) = &reach {
+            #[cfg(test)]
+            let every = self.reading == Reading::EveryTouch;
+            #[cfg(not(test))]
+            let every = false;
+            for &(res, how) in &reach.meets {
+                match merged.get_mut(&(res, ALL, 0, 0)) {
+                    Some(h) => *h = if *h == how { how } else { ReadWrite },
+                    None => {
+                        if self.since_barrier.insert((res, how != Read)) || every {
+                            merged.insert((res, ALL, 0, 0), how);
+                        }
+                    }
+                }
+            }
+        }
         let mut merged: Vec<_> = merged.into_iter().collect();
         merged.sort_unstable_by_key(|t| t.0);
         for ((res, sub, at, len), how) in merged {
             if how != Read {
                 self.last_writer.insert(res, (self.index, program));
+                self.written.insert(res);
             }
             self.touches += 1;
             if self.touches <= MOST_TOUCHES {
@@ -392,7 +561,22 @@ fn sub16(sub: u32) -> u16 {
 
 /// The frame records of a capture: every command that works, with all it touches, and every barrier.
 pub fn derive(frame: &Frame) -> Result<Derived> {
+    derive_as(frame, Reading::Sound)
+}
+
+fn derive_as(frame: &Frame, reading: Reading) -> Result<Derived> {
     let commands = commands_of(frame)?;
+    // Once for what the frame may write at all, then with the touches through heaps that can meet a write.
+    let (_, written) = derive_pass(frame, &commands, reading, None);
+    Ok(derive_pass(frame, &commands, reading, Some(&written)).0)
+}
+
+fn derive_pass(
+    frame: &Frame,
+    commands: &[Vec<Cmd>],
+    reading: Reading,
+    contended: Option<&HashSet<u32>>,
+) -> (Derived, HashSet<u32>) {
     let mut heaps = HashMap::new();
     for h in &frame.descriptor_heaps {
         let mut slots = vec![Slot::EMPTY; h.count as usize];
@@ -425,10 +609,16 @@ pub fn derive(frame: &Frame) -> Result<Derived> {
         frame,
         heaps,
         roots: frame.roots.iter().map(|(id, blob)| (*id, root_tables(&blob.0))).collect(),
+        tabled: frame.roots.iter().filter(|(_, blob)| root_direct(&blob.0) == Some(false)).map(|(id, _)| *id).collect(),
+        reading,
+        contended,
+        written: HashSet::new(),
+        shown: HashMap::new(),
+        since_barrier: HashSet::new(),
         pipelines,
         reach: HashMap::new(),
         last_writer: HashMap::new(),
-        out: Derived { records: Vec::new(), sites: Vec::new(), unknown: 0 },
+        out: Derived { records: Vec::new(), sites: Vec::new(), unknown: 0, reaches: Vec::new() },
         touches: 0,
         index: 0,
         pass: (0, Vec::new(), Vec::new()),
@@ -442,6 +632,7 @@ pub fn derive(frame: &Frame) -> Result<Derived> {
             }
         }
         d.reach.clear();
+        d.shown.clear();
         for &list in &submit.lists {
             let Some(cmds) = (list != MISSING).then(|| commands.get(list as usize)).flatten() else {
                 d.out.unknown += 1;
@@ -452,6 +643,7 @@ pub fn derive(frame: &Frame) -> Result<Derived> {
                 let site = |barrier: u32| Site { list, command: at as u32, barrier };
                 match cmd {
                     Cmd::Pipeline { pso } => bound.pipeline = *pso,
+                    Cmd::Heaps { heaps } => bound.heaps = heaps.iter().copied().filter(|h| *h != NONE).collect(),
                     Cmd::RootSignature { graphics, root } => {
                         bound.sides[usize::from(*graphics)] = Side { root: *root, ..Side::default() };
                     }
@@ -510,7 +702,7 @@ pub fn derive(frame: &Frame) -> Result<Derived> {
     if d.touches > MOST_TOUCHES {
         d.out.unknown += 1;
     }
-    Ok(d.out)
+    (d.out, d.written)
 }
 
 fn commands_of(frame: &Frame) -> Result<Vec<Vec<Cmd>>> {
@@ -527,15 +719,29 @@ pub struct Plan {
     /// Barriers found needed, and redundant.
     pub needed: usize,
     pub redundant: usize,
-    /// Redundant as waits, kept: transitions whose state the next use needs, and barriers of lists that run
-    /// more than once and are needed in one of the runs.
+    /// Redundant as waits, kept: transitions whose state the next use needs, barriers of lists that run more
+    /// than once and are needed in one of the runs, and aliasing barriers.
     pub kept_for_state: usize,
 }
 
 /// Judges a capture's barriers and takes out those that can go. With anything unknown about the frame's
 /// touches nothing is taken out.
 pub fn plan(frame: &Frame) -> Result<Plan> {
-    let derived = derive(frame)?;
+    plan_as(frame, Reading::Sound, Chains::Unbroken)
+}
+
+/// Which transitions may be joined. `Any` is the deliberately broken planner the tests must catch, which is
+/// the planner as it was: a transition is joined to the next of its resource whatever state that one starts
+/// from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chains {
+    Unbroken,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Any,
+}
+
+fn plan_as(frame: &Frame, reading: Reading, chains: Chains) -> Result<Plan> {
+    let derived = derive_as(frame, reading)?;
     let analysis = hazard::analyse(&derived.records);
     let verdict: HashMap<usize, Verdict> = analysis.barriers.iter().map(|b| (b.record, b.verdict)).collect();
     let redundant_at = |at: usize| verdict.get(&at) == Some(&Verdict::Redundant);
@@ -558,12 +764,20 @@ pub fn plan(frame: &Frame) -> Result<Plan> {
         struct Last {
             site: Site,
             from: u32,
+            to: u32,
             may_go: bool,
             used: bool,
         }
         let mut last: HashMap<(u32, u16), Last> = HashMap::new();
         let mut subs_of: HashMap<u32, Vec<u16>> = HashMap::new();
+        let mut reaches = derived.reaches.iter().peekable();
         for (at, record) in derived.records.iter().enumerate() {
+            // A command that may index the heaps uses every resource a view shows.
+            if let Some((_, reach)) = reaches.next_if(|(command, _)| *command == at) {
+                for (key, l) in last.iter_mut() {
+                    l.used = l.used || reach.shows(key.0);
+                }
+            }
             match *record {
                 Record::Touch { resource, .. } => {
                     for sub in subs_of.get(&resource).map_or(&[][..], Vec::as_slice) {
@@ -588,6 +802,7 @@ pub fn plan(frame: &Frame) -> Result<Plan> {
                         && l.may_go
                         && !l.used
                         && once(&site)
+                        && (l.to == from || chains == Chains::Any)
                     {
                         if l.from != to {
                             removed.insert(l.site);
@@ -606,8 +821,9 @@ pub fn plan(frame: &Frame) -> Result<Plan> {
                     if !subs.contains(&subresource) {
                         subs.push(subresource);
                     }
-                    last.insert((resource, subresource), Last { site, from: start, may_go, used: false });
+                    last.insert((resource, subresource), Last { site, from: start, to, may_go, used: false });
                 }
+                Record::Barrier { kind: BarrierKind::Aliasing, .. } => {}
                 Record::Barrier { .. } => {
                     let site = site_of[&at];
                     if always_redundant(&site) {
@@ -682,7 +898,7 @@ impl Outcome {
     pub fn text(&self) -> String {
         let p = &self.plan;
         let mut text = format!(
-            "barriers: {} needed, {} redundant; {} taken out, {} kept for the state they set\n",
+            "barriers: {} needed, {} redundant; {} taken out, {} kept (for the state they set, or for what the records do not show)\n",
             p.needed,
             p.redundant,
             p.removed.len(),
@@ -1066,6 +1282,340 @@ mod tests {
         let f = frame(vec![list(&cmds)], &[0, 0]);
         let p = plan(&f).unwrap();
         assert_eq!((p.needed, p.redundant, p.removed.len(), p.kept_for_state), (1, 1, 0, 1));
+    }
+
+    /// A serialized root signature with no parameters and these flags.
+    fn root_blob(flags: u32) -> wire::Blob {
+        let mut blob = b"DXBC".to_vec();
+        blob.extend_from_slice(&[0; 16]);
+        let body = [2u32, 0, 24, 0, 0, flags];
+        for v in [1u32, 0, 1, 36] {
+            blob.extend_from_slice(&v.to_le_bytes());
+        }
+        blob.extend_from_slice(b"RTS0");
+        blob.extend_from_slice(&(body.len() as u32 * 4).to_le_bytes());
+        body.iter().for_each(|v| blob.extend_from_slice(&v.to_le_bytes()));
+        wire::Blob(blob)
+    }
+
+    const DIRECT: u32 = 5;
+    const TABLED: u32 = 6;
+    const HEAP: u32 = 8;
+
+    /// Gives the frame root signature 5, whose shaders index the heaps directly, root signature 6, whose do
+    /// not, and descriptor heap 8 with these views (kind, resource), one a slot.
+    fn with_heap(mut f: Frame, views: &[(u8, u32)]) -> Frame {
+        f.roots = vec![(DIRECT, root_blob(DIRECTLY_INDEXED | 1)), (TABLED, root_blob(1))];
+        f.descriptor_heaps = vec![wire::DescriptorHeap {
+            id: HEAP,
+            kind: 0,
+            count: views.len() as u32,
+            flags: 1,
+            runs: views.iter().enumerate().map(|(at, &(kind, res))| (at as u32, 1, Slot { kind, res, ..Slot::EMPTY })).collect(),
+        }];
+        f
+    }
+
+    fn heaps() -> Cmd {
+        Cmd::Heaps { heaps: vec![HEAP] }
+    }
+    fn compute_root(root: u32) -> Cmd {
+        Cmd::RootSignature { graphics: false, root }
+    }
+    fn dispatch() -> Cmd {
+        Cmd::Dispatch { groups: [1, 1, 1] }
+    }
+
+    fn touches_of(derived: &Derived, command: u32) -> Vec<(u32, TouchHow)> {
+        derived
+            .records
+            .iter()
+            .filter_map(|r| match *r {
+                Record::Touch { command: c, resource, how, .. } if c == command => Some((resource & !HOST, how)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_root_signature_says_whether_heaps_are_indexed() {
+        assert_eq!(root_direct(&root_blob(DIRECTLY_INDEXED | 1).0), Some(true));
+        assert_eq!(root_direct(&root_blob(0x800 | 1).0), Some(false), "the sampler heap's flag alone");
+        assert_eq!(root_direct(&root_blob(0).0), Some(false));
+        assert_eq!(root_direct(&root_blob(DIRECTLY_INDEXED).0[..50]), None);
+        assert_eq!(root_tables(&root_blob(DIRECTLY_INDEXED).0), Some(Vec::new()));
+    }
+
+    /// What the owner's frame showed (2026-12-04), built small: translated shaders reach their textures by
+    /// indexing the heap, so two dispatches that pass a buffer from one to the other name it nowhere in the
+    /// list. The barrier between them is needed and stays. The deriver as it was sees no touch of either
+    /// dispatch, calls the barrier redundant and takes it out.
+    #[test]
+    fn a_shader_that_indexes_the_heap_touches_what_its_views_show() {
+        use TouchHow::{Read, ReadWrite};
+        let cmds = [heaps(), compute_root(DIRECT), dispatch(), uav(NONE), dispatch(), dispatch()];
+        // Views: buffer 1 read, buffer 2 written, buffer 3 read; a copy writes buffer 3 elsewhere in the frame.
+        let views = [(slot::SRV, 1), (slot::UAV, 2), (slot::CBV, 3)];
+        let f = with_heap(frame(vec![list(&cmds), list(&[copy(3, 1)])], &[0, 1]), &views);
+        let p = plan(&f).unwrap();
+        assert_eq!(p.derived.unknown, 0);
+        assert_eq!((p.needed, p.redundant, p.removed.len()), (1, 0, 0));
+        let needed = p.analysis.barriers[0];
+        assert_eq!((needed.verdict, needed.pair, needed.pair_resource), (Verdict::Needed, Some((0, 1)), 2 | HOST));
+        // Each dispatch may touch all three; buffer 1 is written by nothing, so its reads are in no record;
+        // and of the two dispatches behind the barrier the first carries the touches.
+        assert_eq!(touches_of(&p.derived, 0), [(2, ReadWrite), (3, Read)]);
+        assert_eq!(touches_of(&p.derived, 1), [(2, ReadWrite), (3, Read)]);
+        assert_eq!(touches_of(&p.derived, 2), []);
+        assert_eq!(p.derived.reaches.len(), 3);
+        assert!(p.derived.reaches.iter().all(|(_, r)| r.shows(1 | HOST) && r.shows(2 | HOST) && !r.shows(9 | HOST)));
+        // What a check compares: what the copy writes, and what a shader may write through the heap.
+        assert_eq!(written(&f, &p.derived.records), [(2, 0), (3, 0)]);
+
+        // The wrong verdict, reproduced.
+        let blind = plan_as(&f, Reading::BlindToHeaps, Chains::Unbroken).unwrap();
+        assert_eq!((blind.needed, blind.redundant, blind.removed.len()), (0, 1, 1));
+        assert!(touches_of(&blind.derived, 0).is_empty() && blind.derived.reaches.is_empty());
+
+        // A root signature without the flag reaches nothing through the heap, nor does one with it while no
+        // heap is set; a root signature the capture does not hold is taken to index the heaps.
+        for (cmds, reached) in [
+            (vec![heaps(), compute_root(TABLED), dispatch()], false),
+            (vec![compute_root(DIRECT), dispatch()], false),
+            (vec![heaps(), compute_root(77), dispatch()], true),
+            (vec![heaps(), Cmd::RootSignature { graphics: true, root: DIRECT }, dispatch()], false),
+            (vec![heaps(), Cmd::RootSignature { graphics: true, root: DIRECT }, Cmd::Draw { vertices: 3, instances: 1, first: 0, first_instance: 0 }], true),
+        ] {
+            let d = derive(&with_heap(frame(vec![list(&cmds)], &[0]), &views)).unwrap();
+            assert_eq!(d.unknown, 0);
+            assert_eq!(!d.reaches.is_empty(), reached, "{cmds:?}");
+            assert_eq!(touches_of(&d, 0), if reached { vec![(2, ReadWrite)] } else { Vec::new() });
+        }
+        // A heap the capture does not hold: unknown, and nothing goes.
+        let cmds = [Cmd::Heaps { heaps: vec![77] }, compute_root(DIRECT), copy(2, 1), uav(3), dispatch()];
+        let p = plan(&with_heap(frame(vec![list(&cmds)], &[0]), &views)).unwrap();
+        assert_eq!((p.derived.unknown, p.redundant, p.removed.len()), (1, 1, 0));
+    }
+
+    /// One list of the owner's frame, built small: a chain of dispatches down a texture's mips, each reading the mip
+    /// the one before wrote, with a wait for all and a transition of each mip between. Every one of them
+    /// stays: the waits are needed, and the transitions set the state the next dispatch uses. The deriver as
+    /// it was calls every one redundant and takes the waits out.
+    #[test]
+    fn a_chain_of_dispatches_through_the_heap_keeps_its_barriers() {
+        const UAV: i32 = 8;
+        let mip = |sub: u32, before: i32, after: i32| Barrier::Transition { flags: 0, res: 9, sub, before, after };
+        let mut cmds = vec![heaps(), compute_root(DIRECT), Cmd::Barriers { all: vec![mip(1, SHADER, UAV)] }];
+        for step in 1..4u32 {
+            cmds.push(dispatch());
+            cmds.push(uav(NONE));
+            cmds.push(Cmd::Barriers { all: vec![mip(step, UAV, SHADER)] });
+            cmds.push(Cmd::Barriers { all: vec![mip(step + 1, SHADER, UAV)] });
+        }
+        cmds.push(dispatch());
+        let f = with_heap(frame(vec![list(&cmds)], &[0]), &[(slot::SRV, 9), (slot::UAV, 9), (slot::SRV, 1)]);
+        let p = plan(&f).unwrap();
+        assert_eq!(p.derived.unknown, 0);
+        assert!(p.removed.is_empty(), "{:?}", p.removed);
+        assert_eq!(p.pruned.lists[0].commands.0, f.lists[0].commands.0);
+        // Each wait for all stands between a dispatch that writes the texture and one that reads it. The
+        // transitions behind a wait are redundant as waits, and kept: the next dispatch uses the texture.
+        assert_eq!((p.needed, p.redundant, p.kept_for_state), (3, 7, 7));
+        let waits = |p: &Plan| -> Vec<Verdict> {
+            p.analysis.barriers.iter().filter(|b| b.resource == 0).map(|b| b.verdict).collect()
+        };
+        assert_eq!(waits(&p), [Verdict::Needed; 3]);
+        let blind = plan_as(&f, Reading::BlindToHeaps, Chains::Unbroken).unwrap();
+        // With no touch in the frame's records the interpreter leaves the frame unjudged; with one write
+        // somewhere (a copy between two buffers) it judges, and finds nothing between the dispatches.
+        assert_eq!((blind.needed, blind.redundant, blind.removed.len()), (0, 0, 0));
+        let mut with_copy = cmds.clone();
+        with_copy.insert(0, copy(2, 3));
+        let f = with_heap(frame(vec![list(&with_copy)], &[0]), &[(slot::SRV, 9), (slot::UAV, 9), (slot::SRV, 1)]);
+        assert_eq!(waits(&plan(&f).unwrap()), [Verdict::Needed; 3]);
+        let blind = plan_as(&f, Reading::BlindToHeaps, Chains::Unbroken).unwrap();
+        assert_eq!(waits(&blind), [Verdict::Redundant; 3]);
+        assert_eq!(blind.needed, 0);
+        assert!(blind.removed.len() >= 3, "the waits for all go: {:?}", blind.removed);
+    }
+
+    /// A transition is used by a command that may read its resource through the heap, though no record of the
+    /// frame's holds that read (nothing writes the resource): it stays. The deriver as it was takes it out and
+    /// has the next start from the state before it, so the dispatch finds the buffer in the wrong state.
+    #[test]
+    fn a_transition_used_through_the_heap_stays() {
+        let cmds = [
+            heaps(),
+            compute_root(DIRECT),
+            Cmd::Barriers { all: vec![moved(1, COMMON, SHADER)] },
+            dispatch(),
+            Cmd::Barriers { all: vec![moved(1, SHADER, SOURCE)] },
+            copy(2, 1),
+        ];
+        let f = with_heap(frame(vec![list(&cmds)], &[0]), &[(slot::SRV, 1)]);
+        let p = plan(&f).unwrap();
+        assert!(touches_of(&p.derived, 0).is_empty(), "buffer 1 is only read");
+        assert_eq!((p.needed, p.redundant, p.removed.len(), p.kept_for_state), (0, 2, 0, 2));
+        let blind = plan_as(&f, Reading::BlindToHeaps, Chains::Unbroken).unwrap();
+        let left = Cmd::all(&blind.pruned.lists[0].commands.0).unwrap();
+        assert_eq!(left[2..], [dispatch(), Cmd::Barriers { all: vec![moved(1, COMMON, SOURCE)] }, copy(2, 1)]);
+    }
+
+    /// A transition is joined to the next of its resource only if that one starts from the state it set. Here
+    /// the second submission's transition starts from the common state, not from the one the first
+    /// submission's last transition set (the buffer decayed between): both stay as they are. The planner as it
+    /// was takes the unused one out and has the next start from a state the buffer is not in.
+    #[test]
+    fn transitions_are_joined_only_in_an_unbroken_chain() {
+        let first = [
+            Cmd::Barriers { all: vec![moved(1, COMMON, SOURCE)] },
+            copy(2, 1),
+            Cmd::Barriers { all: vec![moved(1, SOURCE, SHADER)] },
+        ];
+        let second = [Cmd::Barriers { all: vec![moved(1, COMMON, DEST)] }, copy(1, 3)];
+        let mut f = frame(vec![list(&first), list(&second)], &[0]);
+        f.submits.push(wire::Submit { frame: 7, lists: vec![1], deltas: Vec::new(), views: Vec::new() });
+        let p = plan(&f).unwrap();
+        assert!(p.removed.is_empty());
+        assert_eq!(p.pruned.lists, f.lists);
+        let broken = plan_as(&f, Reading::Sound, Chains::Any).unwrap();
+        assert_eq!(broken.removed.len(), 1);
+        let left = Cmd::all(&broken.pruned.lists[1].commands.0).unwrap();
+        assert_eq!(left[0], Cmd::Barriers { all: vec![moved(1, SOURCE, DEST)] }, "from a state it is not in");
+    }
+
+    /// An aliasing barrier stays though the interpreter finds it redundant: the write of one resource before
+    /// it and the write of the other after it meet in memory the two share, which no record says.
+    #[test]
+    fn an_aliasing_barrier_stays() {
+        let alias = Cmd::Barriers { all: vec![Barrier::Alias { flags: 0, before: 1, after: 2 }] };
+        let cmds = [copy(1, 3), alias.clone(), copy(2, 3), uav(3)];
+        let f = frame(vec![list(&cmds)], &[0]);
+        let p = plan(&f).unwrap();
+        assert_eq!((p.needed, p.redundant, p.removed.len(), p.kept_for_state), (0, 2, 1, 1));
+        assert_eq!(Cmd::all(&p.pruned.lists[0].commands.0).unwrap(), [copy(1, 3), alias, copy(2, 3)]);
+    }
+
+    /// Seeded frames of copies, dispatches that index a heap, and barriers of every kind, on up to three
+    /// lists, held against a reference that knows nothing of the deriver or the interpreter: it lists what
+    /// each command touches (a copy its two buffers; a dispatch what the heap's views show) and every pair of
+    /// commands that meet on a buffer with a write among them. Every pair that had a barrier over its buffer
+    /// between its commands still has one in the pruned frame. The deriver as it was is caught by it; and the
+    /// records with one touch between two barriers give the same plan as the records with every touch.
+    #[test]
+    fn seeded_frames_with_heaps_keep_every_pair_apart() {
+        /// Per working command: (buffer, writes). Per barrier: the command it stands before, the buffer it is
+        /// over (`NONE`: all).
+        fn reference(f: &Frame) -> (Vec<Vec<(u32, bool)>>, Vec<(usize, u32)>) {
+            let shown: Vec<(u32, bool)> = f.descriptor_heaps[0]
+                .runs
+                .iter()
+                .filter(|(_, _, s)| s.kind != slot::EMPTY)
+                .map(|(_, _, s)| (s.res, s.kind == slot::UAV))
+                .collect();
+            let (mut commands, mut barriers) = (Vec::new(), Vec::new());
+            for &l in &f.submits[0].lists {
+                for cmd in Cmd::all(&f.lists[l as usize].commands.0).unwrap() {
+                    match cmd {
+                        Cmd::CopyBuffer { dst, src, .. } => commands.push(vec![(dst, true), (src, false)]),
+                        Cmd::Dispatch { .. } => commands.push(shown.clone()),
+                        Cmd::GlobalSync {} => barriers.push((commands.len(), NONE)),
+                        Cmd::Barriers { all } => {
+                            for b in all {
+                                match b {
+                                    Barrier::Uav { res, .. } | Barrier::Transition { res, .. } => {
+                                        barriers.push((commands.len(), res));
+                                    }
+                                    Barrier::Alias { .. } => unreachable!(),
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (commands, barriers)
+        }
+        /// The pairs of commands that meet on a buffer with a write among them and a barrier over it between.
+        fn apart(f: &Frame) -> HashSet<(usize, usize, u32)> {
+            let (commands, barriers) = reference(f);
+            let mut all = HashSet::new();
+            for (y, later) in commands.iter().enumerate() {
+                for (x, earlier) in commands[..y].iter().enumerate() {
+                    for &(res, writes) in later {
+                        let meets = earlier.iter().any(|&(r, w)| r == res && (w || writes));
+                        let between = barriers.iter().any(|&(at, over)| at > x && at <= y && (over == NONE || over == res));
+                        if meets && between {
+                            all.insert((x, y, res));
+                        }
+                    }
+                }
+            }
+            all
+        }
+        let mut seed = 0x0bad_5eed_1234_5679u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let (mut gone, mut caught, mut fewer) = (0, 0, 0);
+        for _ in 0..2000 {
+            let mut state = [COMMON; 4];
+            let mut lists = Vec::new();
+            for _ in 0..1 + next(3) {
+                let mut cmds = vec![heaps(), compute_root(DIRECT)];
+                for _ in 0..next(12) {
+                    let res = 1 + next(3) as u32;
+                    cmds.push(match next(8) {
+                        0 => Cmd::GlobalSync {},
+                        1 => uav(if next(3) == 0 { NONE } else { res }),
+                        2 | 3 => {
+                            let to = [COMMON, SOURCE, DEST, SHADER][next(4) as usize];
+                            let from = std::mem::replace(&mut state[res as usize], to);
+                            if from == to {
+                                continue;
+                            }
+                            Cmd::Barriers { all: vec![moved(res, from, to)] }
+                        }
+                        4 | 5 => dispatch(),
+                        _ => copy(res, 1 + next(3) as u32),
+                    });
+                }
+                lists.push(list(&cmds));
+            }
+            let order: Vec<u32> = (0..lists.len() as u32).collect();
+            // Each buffer: no view, a reading one, or a writing one.
+            let views: Vec<(u8, u32)> =
+                (1..=3).map(|res| ([slot::EMPTY, slot::SRV, slot::UAV][next(3) as usize], res)).collect();
+            let f = with_heap(frame(lists, &order), &views);
+            let p = plan(&f).unwrap();
+            assert_eq!(p.derived.unknown, 0);
+            gone += p.removed.len();
+            let before = apart(&f);
+            assert!(before.is_subset(&apart(&p.pruned)), "a pair is no longer kept apart");
+            let (was, now) = (states(&f), states(&p.pruned));
+            for (key, state) in &was {
+                assert_eq!(now.get(key).copied().unwrap_or(COMMON), *state);
+            }
+            let blind = plan_as(&f, Reading::BlindToHeaps, Chains::Unbroken).unwrap();
+            caught += usize::from(!before.is_subset(&apart(&blind.pruned)));
+            let touches = |d: &Derived| d.records.iter().filter(|r| matches!(r, Record::Touch { .. })).count();
+            if touches(&p.derived) == 0 {
+                // Nothing in the frame may write anything: its records hold no touch, and the interpreter
+                // leaves a frame of commands without touches unjudged.
+                continue;
+            }
+            let every = plan_as(&f, Reading::EveryTouch, Chains::Unbroken).unwrap();
+            assert_eq!(every.removed, p.removed);
+            assert_eq!(every.pruned, p.pruned);
+            assert_eq!((every.needed, every.redundant), (p.needed, p.redundant));
+            fewer += touches(&every.derived) - touches(&p.derived);
+        }
+        assert!(gone > 1000, "{gone}");
+        assert!(caught > 100, "the deriver that is blind to heaps must be caught: {caught}");
+        assert!(fewer > 1000, "{fewer}");
     }
 
     /// A draw touches what its tables reach (by the root signature's ranges), its targets and its buffers; a

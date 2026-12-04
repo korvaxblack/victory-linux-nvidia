@@ -66,8 +66,12 @@ fn a_run_from_the_switch_to_the_file() {
             .unwrap()
             .push(format!("{name} on {:?}", std::thread::current().name()));
     });
-    // A second start is refused and leaves no second file.
+    // A second start is refused and leaves no second file. In another folder, so its file's name differs and
+    // only the refusal can stop it: it makes no file and no thread (the hook below is called once).
     assert!(victory_re::start(&dir).is_err());
+    let other = tmp.path().join("other");
+    assert!(victory_re::start(&other).is_err());
+    assert!(!other.exists() || std::fs::read_dir(&other).unwrap().next().is_none());
     assert_eq!(victory_re::start_from_env(), None);
 
     victory_re::put(&end(3));

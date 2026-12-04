@@ -468,7 +468,11 @@ mappings.
 redundant, writes the capture again without the redundant ones into `pruned` in its folder, plays the capture
 twice as it is and once pruned, and compares every resource the frame writes. It prints each verdict, the
 counts, the resources that already differ between two plain runs (left out of the verdict), and those that
-differ only without the barriers; it fails if any do. Barriers kept for the state they set are counted apart.
+differ only without the barriers; it fails if any do. Barriers kept for the state they set, or for what the
+records do not show (aliasing barriers), are counted apart. A command whose root signature lets shaders index
+the descriptor heaps directly, as every translated shader does, is taken to read every resource a view of the
+bound heaps shows and to write every one a writing view shows: the capture does not say which slots a shader
+indexes.
 It needs a D3D12 device.
 
 ## Function fingerprints

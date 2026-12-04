@@ -429,6 +429,9 @@ static IMAGE_BASE: AtomicU64 = AtomicU64::new(0);
 static IMAGE_SIZE: AtomicU32 = AtomicU32::new(0);
 /// The run's writer, once started.
 static WRITER: OnceLock<writer::Writer> = OnceLock::new();
+/// Held while [`start`] runs: one start at a time, so a start that would be refused is refused before it makes a
+/// file or a thread.
+static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// The sinks, and how many there are (so a put with none takes no lock).
 static SINKS: RwLock<Vec<&'static dyn Sink>> = RwLock::new(Vec::new());
 static SINK_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -495,6 +498,13 @@ pub fn start_from_env() -> Option<PathBuf> {
 /// Starts the run's writer on a new `re-<stamp>.vre` in `dir`, and turns [`recording`] on. It refuses a folder
 /// inside a directory that holds `.victory-root` (the source tree), and a second start.
 pub fn start(dir: &Path) -> std::io::Result<PathBuf> {
+    // Refused before anything is made: a second writer's thread, though finished at once, ran a turn and called
+    // the launcher's thread hook (Windows CI, 2026-12-04: the hook twice, when the two starts fell in different
+    // seconds and so their files' names differed).
+    let _one = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+    if WRITER.get().is_some() {
+        return Err(std::io::Error::other("the run's writer has already started"));
+    }
     let start_us =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
     let (file, path) = writer::create(dir, start_us)?;

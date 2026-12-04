@@ -150,6 +150,20 @@ pub(super) unsafe fn ours(this: *mut c_void) -> bool {
     MADE.lock().unwrap_or_else(|e| e.into_inner()).contains(&at)
 }
 
+/// The object's own method table: where it points, or, if that is a shim
+/// of ours, the table the shim was copied from.
+///
+/// # Safety
+/// `this` is a live COM object.
+pub(super) unsafe fn own_table(this: *mut c_void) -> usize {
+    let made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the caller's; a shim keeps its object's table.
+    unsafe {
+        let at = table(this);
+        if made.contains(&at) { (*shim(this)).orig as usize } else { at }
+    }
+}
+
 /// After a method that may have set the object's table pointer anew: it
 /// points at its shim (`before`, where it pointed) again. A table it did
 /// not have before gets a shim of its own.
