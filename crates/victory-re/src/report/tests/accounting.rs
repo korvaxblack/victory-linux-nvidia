@@ -778,7 +778,7 @@ fn link_bytes_back_are_the_link_back_records() {
     assert_eq!((steps[0].link_back, steps[0].span_back, steps[0].score), (4 * 65536, 4 << 20, 2.0));
     let doc = build(&inputs);
     let gap = table_of(&doc, "The end-state gap", "Today against");
-    assert_eq!(cell(&gap, "Link bytes", "Today"), "4.00 KiB to the card; back: 65.00 KiB (m)");
+    assert_eq!(cell(&gap, "Link bytes", "Today"), "4.00 KiB to the card; back: at least 65.00 KiB (m)");
     assert_eq!(cell(&gap, "Link bytes", "Stored-once"), "4.00 KiB to the card; back: 1.00 KiB (d)");
     assert_eq!(cell(&gap, "Link bytes", "Gap"), "0 B to the card; back: 64.00 KiB (d)");
     assert!(cell(&gap, "Link bytes", "The ranked steps").starts_with("1. defer the read-back"));
@@ -809,6 +809,6 @@ fn link_bytes_back_are_the_link_back_records() {
     assert_eq!((data.world_frames, counted.sessions, counted.frames), (8, 1, 4));
     let doc = build(&both);
     let gap = table_of(&doc, "The end-state gap", "Today against");
-    assert_eq!(cell(&gap, "Link bytes", "Today"), "4.00 KiB to the card; back: 65.00 KiB (m)");
+    assert_eq!(cell(&gap, "Link bytes", "Today"), "4.00 KiB to the card; back: at least 65.00 KiB (m)");
     assert!(doc.markdown().contains("over the 4 frames of the 1 of 2 sessions whose recorder counted them"));
 }

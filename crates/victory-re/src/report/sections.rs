@@ -155,21 +155,24 @@ pub fn gap(
         table.row(row);
         let mut row = vec![Cell::text("Link bytes a frame, each way")];
         if has_access {
-            // (Bytes back: where a session's recorder counted them; see the paragraph under the table.)
-            let each = |up: f64, back: Option<f64>, unknown: &str| Cell {
+            // (Bytes back: where a session's recorder counted them; see the paragraph under the table. Today's
+            // count leaves out what shaders write straight into copies held in PC memory, so it is a floor.)
+            let each = |up: f64, back: Option<f64>, unknown: &str, floor: bool| Cell {
                 text: format!(
                     "{} to the card; back: {}",
                     bytes(up as i128),
-                    back.map_or(unknown.to_owned(), |b| bytes(b as i128))
+                    back.map_or(unknown.to_owned(), |b| {
+                        format!("{}{}", if floor { "at least " } else { "" }, bytes(b as i128))
+                    })
                 ),
                 sort: Some(up + back.unwrap_or(0.0)),
                 basis: None,
             };
             let back = gap.back;
-            row.push(each(gap.up.0, back.map(|b| b.0), "not recorded").on(Basis::Measured));
-            row.push(each(gap.up.1, back.map(|b| b.1), "not recorded").on(Basis::Derived));
+            row.push(each(gap.up.0, back.map(|b| b.0), "not recorded", true).on(Basis::Measured));
+            row.push(each(gap.up.1, back.map(|b| b.1), "not recorded", false).on(Basis::Derived));
             row.push(
-                each(gap.up.0 - gap.up.1, back.map(|b| b.0 - b.1), "not known").on(Basis::Derived),
+                each(gap.up.0 - gap.up.1, back.map(|b| b.0 - b.1), "not known", false).on(Basis::Derived),
             );
         } else {
             row.extend(absent("no Access records"));
