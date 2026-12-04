@@ -523,7 +523,12 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in that folder (VICTORY_STREAMLINE_DIR)"));
     }
-    verify_signature(&path)?;
+    let digest = || std::fs::read(&path).ok().and_then(|bytes| sha256(&bytes)).map(|d| d.iter().map(|b| format!("{b:02X}")).collect::<String>());
+    if signed_or_pinned(verify_signature(&path), digest, pinned_in(FETCH_SCRIPT, INTERPOSER))? == Checked::Pinned {
+        tracing::info!(
+            "Streamline: {INTERPOSER}'s signature could not be checked on this system; its bytes are NVIDIA's release (the SHA-256 scripts/get-nvidia-sdks.ps1 pins), so it is loaded"
+        );
+    }
     let sl = load(&path)?;
     let sl = SL.get_or_init(|| sl);
     let dir_wide: Vec<u16> = wide(&asked.dir);
@@ -825,6 +830,42 @@ pub fn load_mod_pinned(what: &str, path: &Path, pinned: &str) -> Result<(), Stri
         ));
     }
     load_mod(what, path).map_err(|code| format!("{what}: did not load (Windows error {code})"))
+}
+
+/// The script that fetches NVIDIA's files (`victory get-dlss`, `scripts/linux/get-dlss.sh`),
+/// for the SHA-256 it pins for each file of NVIDIA's release.
+const FETCH_SCRIPT: &str = include_str!("../../../scripts/get-nvidia-sdks.ps1");
+
+/// The SHA-256 `script` pins for the file `name`: a line `'<name>' = '<64 hex digits>'`.
+fn pinned_in<'a>(script: &'a str, name: &str) -> Option<&'a str> {
+    script.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix('\'')?.strip_prefix(name)?.strip_prefix('\'')?;
+        let pin = rest.trim_start().strip_prefix('=')?.trim().strip_prefix('\'')?.strip_suffix('\'')?;
+        (pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit())).then_some(pin)
+    })
+}
+
+/// How [`signed_or_pinned`] found a file to be NVIDIA's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Checked {
+    Signed,
+    Pinned,
+}
+
+/// Whether a file of NVIDIA's may be loaded: its signature is valid (`signed`,
+/// [`verify_signature`]), or, where that check fails, its SHA-256 (`digest`, asked only then)
+/// is the one pinned for NVIDIA's release (`pin`). The second is for Wine: there the trust check
+/// depends on the root certificates Wine takes from the host, which a PC may lack (the files are
+/// signed through DigiCert's Trusted Root G4), while the release's bytes are the same wherever
+/// they run and are what `get-nvidia-sdks.ps1` and `scripts/linux/get-dlss.sh` keep. A file
+/// that is neither is refused, with both reasons.
+fn signed_or_pinned(signed: Result<(), String>, digest: impl FnOnce() -> Option<String>, pin: Option<&str>) -> Result<Checked, String> {
+    let Err(unsigned) = signed else { return Ok(Checked::Signed) };
+    match (digest(), pin) {
+        (Some(got), Some(pin)) if got.eq_ignore_ascii_case(pin) => Ok(Checked::Pinned),
+        (Some(got), Some(_)) => Err(format!("{unsigned}, and it is not NVIDIA's pinned release either (SHA-256 {got})")),
+        _ => Err(unsigned),
+    }
 }
 
 /// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
@@ -2881,6 +2922,45 @@ mod failing_tests {
         assert!(!dlss_failing(89, 89));
         assert!(!dlss_failing(120, 1000));
         assert!(!dlss_failing(500, 600));
+    }
+}
+
+#[cfg(test)]
+mod signed_or_pinned_tests {
+    use super::{Checked, FETCH_SCRIPT, INTERPOSER, pinned_in, signed_or_pinned};
+
+    /// The fetch script pins the interposer (and every other file it keeps) by 64 hex digits;
+    /// a name it does not pin, or a line that is not a pin, gives none.
+    #[test]
+    fn the_fetch_script_pins_the_interposer() {
+        let pin = pinned_in(FETCH_SCRIPT, INTERPOSER).expect("pinned");
+        assert_eq!(pin.len(), 64);
+        for name in ["sl.common.dll", "sl.dlss.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlss.dll", "nvngx_dlssg.dll"] {
+            let other = pinned_in(FETCH_SCRIPT, name).unwrap_or_else(|| panic!("{name} is pinned"));
+            assert_ne!(other, pin, "{name}");
+        }
+        assert_eq!(pinned_in(FETCH_SCRIPT, "sl.interposer"), None);
+        assert_eq!(pinned_in(FETCH_SCRIPT, "another.dll"), None);
+        let a = "A".repeat(64);
+        assert_eq!(pinned_in(&format!("    'x.dll'   = '{a}'\n"), "x.dll"), Some(a.as_str()));
+        assert_eq!(pinned_in("'x.dll' = 'ABC'\n", "x.dll"), None);
+        assert_eq!(pinned_in(&format!("$x = '{a}'\n"), "x.dll"), None);
+    }
+
+    /// A valid signature is enough and the bytes are not read; without one, only the pinned
+    /// bytes are taken (either case of the digits), and anything else is refused with why.
+    #[test]
+    fn a_file_is_taken_signed_or_as_the_pinned_bytes_only() {
+        let pin = "ab".repeat(32);
+        let unsigned = || Err::<(), String>("x.dll is not validly signed (0x800b0109)".to_owned());
+        assert_eq!(signed_or_pinned(Ok(()), || panic!("not hashed when signed"), Some(&pin)), Ok(Checked::Signed));
+        assert_eq!(signed_or_pinned(unsigned(), || Some(pin.to_ascii_uppercase()), Some(&pin)), Ok(Checked::Pinned));
+        let refused = signed_or_pinned(unsigned(), || Some("cd".repeat(32)), Some(&pin)).unwrap_err();
+        assert!(refused.starts_with("x.dll is not validly signed (0x800b0109), and it is not NVIDIA's pinned release"), "{refused}");
+        assert!(refused.contains(&"cd".repeat(32)), "{refused}");
+        // No pin to compare with, or no digest: the signature's own refusal stands.
+        assert_eq!(signed_or_pinned(unsigned(), || Some(pin.clone()), None), unsigned().map(|()| Checked::Signed));
+        assert_eq!(signed_or_pinned(unsigned(), || None, Some(&pin)), unsigned().map(|()| Checked::Signed));
     }
 }
 

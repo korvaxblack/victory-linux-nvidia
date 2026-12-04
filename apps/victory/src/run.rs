@@ -10,6 +10,62 @@ mod native_1440p;
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
+/// Who makes the picture out of the scene (the run's `picture` line).
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum By {
+    /// The title's own temporal pass (renderer 6): Series X as it ships.
+    Temporal,
+    /// The title's own FidelityFX upscaler at the title's own sizes: Series S as it ships.
+    FidelityFx,
+    /// The title's FidelityFX path patched to a mode's scale, upscaled by the title's own
+    /// FidelityFX (`VICTORY_FSR_PATH=1`, or frame generation without DLSS).
+    FidelityFxAt(victory_hle::streamline::Mode),
+    /// The same path, the upscaling done by DLSS.
+    Dlss(victory_hle::streamline::Mode),
+}
+
+/// The size the title presents at: 1920x1080 on Series S, on Series X 3840x2160, or
+/// 2560x1440 with the 1440p output (`native_1440p::prepare`).
+#[cfg(any(windows, test))]
+fn picture_output(series_s: bool, native_1440p: bool) -> [u32; 2] {
+    match (series_s, native_1440p) {
+        (true, _) => [1920, 1080],
+        (false, true) => [native_1440p::WIDTH, native_1440p::HEIGHT],
+        (false, false) => [3840, 2160],
+    }
+}
+
+/// The scene's size and who scales it up where no patch of ours set them. Series X: the
+/// temporal scene scale's share of the output (`temporal_scale`, as the image holds it: stock
+/// 2/3, or 1 with `VICTORY_SCENE_NATIVE=1`), truncated as the title does, by its own temporal
+/// pass. Series S: two thirds of the output (1280x720) by its own FidelityFX, or by its
+/// temporal pass with `VICTORY_RENDERER_TEMPORAL=1` (`temporal_forced`). Without a scale
+/// (not the known build) the scene's size is not known.
+#[cfg(any(windows, test))]
+fn stock_picture(series_s: bool, temporal_forced: bool, output: [u32; 2], temporal_scale: Option<f32>) -> (Option<[u32; 2]>, By) {
+    if series_s {
+        let scene = temporal_scale.map(|_| victory_hle::streamline::Mode::Quality.render_size(output));
+        (scene, if temporal_forced { By::Temporal } else { By::FidelityFx })
+    } else {
+        (temporal_scale.map(|scale| output.map(|v| (v as f32 * scale) as u32)), By::Temporal)
+    }
+}
+
+/// The run's `picture` line: the output's size, the scene's and who makes the one from the
+/// other. `scripts/bench/frames.py` reads it into the run's report (its `PICTURE`).
+#[cfg(any(windows, test))]
+fn picture_line(output: [u32; 2], scene: Option<[u32; 2]>, by: By) -> String {
+    let scene = scene.map_or_else(|| "of a size not known (not the known build)".to_owned(), |[w, h]| format!("{w}x{h}"));
+    let by = match by {
+        By::Temporal => "the title's own temporal pass".to_owned(),
+        By::FidelityFx => "the title's own FidelityFX".to_owned(),
+        By::FidelityFxAt(mode) => format!("the title's own FidelityFX ({})", mode.name()),
+        By::Dlss(mode) => format!("DLSS ({})", mode.name()),
+    };
+    format!("picture        output {}x{}, scene {scene}, by {by}", output[0], output[1])
+}
+
 #[cfg(any(windows, test))]
 fn skip_cpu_check(value: Option<&str>) -> bool {
     value == Some("1")
@@ -173,6 +229,22 @@ pub fn run(
     // patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    // `VICTORY_SCENE_NATIVE=1`: the scene at the 3840x2160 output's size with the title's own
+    // temporal pass (`native_1440p::prepare_scene_native`); Series X, the stock output, no DLSS.
+    let scene_native = std::env::var("VICTORY_SCENE_NATIVE").as_deref() == Ok("1");
+    let series_s = matches!(console, Console::SeriesS);
+    if scene_native && (native_1440p || upscaler.is_some() || series_s) {
+        println!(
+            "display        VICTORY_SCENE_NATIVE is left out: it is for the Series X profile's own output without DLSS \
+             (a 1440p output's scene is the output's size already; with DLSS, VICTORY_DLSS_MODE=dlaa is)"
+        );
+    }
+    // The picture's size, the scene's and who makes the one from the other, for the `picture`
+    // line below: set by the branch that patches them, else the title's own (`stock_picture`).
+    let output = picture_output(series_s, native_1440p);
+    let upscaled_by = |mode| if available.dlss { By::Dlss(mode) } else { By::FidelityFxAt(mode) };
+    let mut drawn: Option<([u32; 2], By)> = None;
+    let mut temporal_forced = false;
     let images = if native_1440p {
         anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
         if upscaler.is_some() && render_1080p {
@@ -196,6 +268,7 @@ pub fn run(
                     native_1440p::HEIGHT,
                     mode.name()
                 );
+                drawn = Some(([rw, rh], upscaled_by(mode)));
                 cfg.cache_subdir(&format!("images/native-1440p-upscaler-{}-sdr", mode.name()))?
             }
             other => {
@@ -203,6 +276,7 @@ pub fn run(
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
                 println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
+                drawn = Some(([w, h], By::Temporal));
                 cfg.cache_subdir(if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" })?
             }
         }
@@ -210,6 +284,7 @@ pub fn run(
         match native_1440p::prepare_upscaler(&mut prepared, mode) {
             Ok(()) => {
                 println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
+                drawn = Some((mode.render_size(output), upscaled_by(mode)));
                 cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
             }
             Err(e) => {
@@ -217,10 +292,22 @@ pub fn run(
                 cfg.cache_subdir("images")?
             }
         }
+    } else if scene_native && !series_s {
+        match native_1440p::prepare_scene_native(&mut prepared) {
+            Ok(()) => {
+                println!("display        the title's output, scene at its size, the title's own temporal pass (VICTORY_SCENE_NATIVE=1)");
+                cfg.cache_subdir("images/scene-native")?
+            }
+            Err(e) => {
+                println!("display        the scene's size was not patched: {e:#}");
+                cfg.cache_subdir("images")?
+            }
+        }
     } else if std::env::var("VICTORY_RENDERER_TEMPORAL").as_deref() == Ok("1") {
         match native_1440p::prepare_temporal(&mut prepared) {
             Ok(()) => {
                 println!("display        the title's own temporal pass (renderer 6), not its FidelityFX path (VICTORY_RENDERER_TEMPORAL=1)");
+                temporal_forced = true;
                 cfg.cache_subdir("images/renderer-temporal")?
             }
             Err(e) => {
@@ -231,6 +318,13 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
+    // What this run draws, said in every run (scripts/bench/frames.py reads it into the
+    // report): the sizes as the image now holds them, patched or stock.
+    let (scene, by) = match drawn {
+        Some((scene, by)) => (Some(scene), by),
+        None => stock_picture(series_s, temporal_forced, output, native_1440p::temporal_scale(&mut prepared)),
+    };
+    println!("{}", picture_line(output, scene, by));
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -825,6 +919,73 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         let expected_ok = true;
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+    use victory_hle::streamline::Mode;
+
+    /// What a run with no picture switch draws (scripts/linux/play.sh's default): Series X
+    /// presents 3840x2160 from a 2560x1440 scene through the title's own temporal pass, Series S
+    /// 1920x1080 from 1280x720 through its own FidelityFX.
+    #[test]
+    fn a_run_with_no_switch_is_the_titles_own_picture() {
+        let stock = Some(2.0f32 / 3.0);
+        let output = picture_output(false, false);
+        assert_eq!(output, [3840, 2160]);
+        let (scene, by) = stock_picture(false, false, output, stock);
+        assert_eq!((scene, by), (Some([2560, 1440]), By::Temporal));
+        assert_eq!(
+            picture_line(output, scene, by),
+            "picture        output 3840x2160, scene 2560x1440, by the title's own temporal pass"
+        );
+        let output = picture_output(true, false);
+        let (scene, by) = stock_picture(true, false, output, stock);
+        assert_eq!(picture_line(output, scene, by), "picture        output 1920x1080, scene 1280x720, by the title's own FidelityFX");
+        // VICTORY_RENDERER_TEMPORAL=1 on Series S: the same scene, the temporal pass.
+        assert_eq!(stock_picture(true, true, output, stock), (Some([1280, 720]), By::Temporal));
+    }
+
+    /// VICTORY_SCENE_NATIVE=1 leaves the scale at 1: the scene is the output.
+    #[test]
+    fn the_scene_at_the_outputs_size() {
+        assert_eq!(stock_picture(false, false, [3840, 2160], Some(1.0)), (Some([3840, 2160]), By::Temporal));
+    }
+
+    /// Another build's scale is not known, and the line says so rather than a size.
+    #[test]
+    fn an_unknown_builds_scene_is_not_named() {
+        let (scene, by) = stock_picture(false, false, [3840, 2160], None);
+        assert_eq!(scene, None);
+        assert_eq!(
+            picture_line([3840, 2160], scene, by),
+            "picture        output 3840x2160, scene of a size not known (not the known build), by the title's own temporal pass"
+        );
+        assert_eq!(stock_picture(true, false, [1920, 1080], None).0, None);
+    }
+
+    /// With DLSS, the scene is the mode's share of the output, as the title sizes it
+    /// (`Mode::render_size`): at 4K, 2560x1440, 2227x1252 and 1920x1080.
+    #[test]
+    fn dlss_names_its_mode_and_the_scene_it_takes() {
+        let output = picture_output(false, false);
+        for (mode, scene, line) in [
+            (Mode::Dlaa, [3840, 2160], "picture        output 3840x2160, scene 3840x2160, by DLSS (dlaa)"),
+            (Mode::Quality, [2560, 1440], "picture        output 3840x2160, scene 2560x1440, by DLSS (quality)"),
+            (Mode::Balanced, [2227, 1252], "picture        output 3840x2160, scene 2227x1252, by DLSS (balanced)"),
+            (Mode::Performance, [1920, 1080], "picture        output 3840x2160, scene 1920x1080, by DLSS (performance)"),
+        ] {
+            assert_eq!(mode.render_size(output), scene);
+            assert_eq!(picture_line(output, Some(scene), By::Dlss(mode)), line);
+        }
+        // The same path with the title's own upscaler (VICTORY_FSR_PATH=1) names it, not DLSS.
+        assert_eq!(
+            picture_line([2560, 1440], Some([1706, 960]), By::FidelityFxAt(Mode::Quality)),
+            "picture        output 2560x1440, scene 1706x960, by the title's own FidelityFX (quality)"
+        );
+        assert_eq!(picture_output(false, true), [2560, 1440]);
     }
 }
 

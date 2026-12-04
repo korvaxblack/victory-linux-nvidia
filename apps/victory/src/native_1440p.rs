@@ -190,6 +190,36 @@ pub(super) fn prepare_temporal(image: &mut PreparedImage) -> Result<()> {
     Ok(())
 }
 
+/// `VICTORY_SCENE_NATIVE=1`, on Series X with the title's own 3840x2160 output
+/// and no DLSS: the scene drawn at the output's size, not at two thirds of it
+/// (2560x1440), with the title's own temporal pass (renderer 6) left as its
+/// anti-aliasing. The one field `prepare` sets for a 1440p output's scene
+/// (1 for 2560x1440, 0.75 for 1920x1080) and `prepare_upscaler` sets to a
+/// DLSS mode's scale (1 for DLAA), here set to 1 with nothing else changed.
+/// For the playtest that asks what the pixels alone cost a card
+/// (`scripts/linux/playtest.sh`, `4knative`): 2.25 times the stock scene's.
+pub(super) fn prepare_scene_native(image: &mut PreparedImage) -> Result<()> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the temporal scene scale is only known for the retail build {RETAIL_BUILD}"
+    );
+    let scale = field::<4>(image, TEMPORAL_SCALE)?;
+    ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
+    *scale = 1.0f32.to_le_bytes();
+    Ok(())
+}
+
+/// The temporal scene scale `image` holds now (stock: 2/3), for the run's
+/// `picture` line: the scene's share of the output where the title's own
+/// temporal pass scales it up. `None` for another build than the retail one,
+/// whose field is not known.
+pub(super) fn temporal_scale(image: &mut PreparedImage) -> Option<f32> {
+    if image.original_hash.to_hex().as_str() != RETAIL_BUILD {
+        return None;
+    }
+    field::<4>(image, TEMPORAL_SCALE).ok().map(|scale| f32::from_le_bytes(*scale))
+}
+
 /// Makes the title render through its FidelityFX upscaler path (renderer 7,
 /// as Series S does) with the scene at `mode`'s scale of the output, so that
 /// DLSS can take its upscale dispatches over (`victory_hle::modules::fidelityfx`).
@@ -290,6 +320,28 @@ mod tests {
         prepare_temporal(&mut image).unwrap();
         assert_eq!(*field::<8>(&mut image, RENDERER_SELECTION).unwrap(), [0xb8, 6, 0, 0, 0, 0x90, 0x90, 0x90]);
         assert!(prepare_temporal(&mut image).is_err());
+    }
+
+    /// With the retail executable (as above): the scene at the output's size
+    /// is the temporal scale at 1 and nothing else (the renderer and the
+    /// FidelityFX path's sizing stay stock), read back as the `picture` line
+    /// reads it; a second patch, or one after the 1440p patch, is refused.
+    #[test]
+    fn patches_the_scene_to_the_outputs_size() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let mut image = victory_loader::prepare(&bytes).unwrap();
+        assert_eq!(temporal_scale(&mut image), Some(2.0 / 3.0));
+        prepare_scene_native(&mut image).unwrap();
+        assert_eq!(temporal_scale(&mut image), Some(1.0));
+        assert!(same(&field::<8>(&mut image, RENDERER_SELECTION).unwrap()[..], STOCK_RENDERER_SELECTION));
+        assert!(same(&field::<14>(&mut image, UPSCALER_SIZING).unwrap()[..], STOCK_UPSCALER_SIZING));
+        assert!(prepare_scene_native(&mut image).is_err());
+        let mut image = victory_loader::prepare(&bytes).unwrap();
+        prepare(&mut image, false).unwrap();
+        assert!(prepare_scene_native(&mut image).is_err());
     }
 
     /// With the retail executable (as above): the upscaler path at each
