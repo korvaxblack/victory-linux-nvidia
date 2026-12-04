@@ -43,17 +43,18 @@ pub fn removed_by(class: Class) -> [bool; 6] {
     }
 }
 
-/// The nanoseconds, by mechanism, that stop existing for an area of `class` with evidence `e` under the
+/// Of an area's nanoseconds by mechanism (`spent`), those that stop existing for an area of `class` under the
 /// recommended step: [`removed_by`], and fetching and landing too where nothing was seen to consume what is
-/// fetched (for a mixed area that alone: its read-back is deferred).
-pub fn removed_nanos(class: Class, e: &crate::classify::Evidence) -> [u64; 6] {
+/// handed back (`consumed`: the processor was seen to read the area; for a mixed area that alone: its read-back
+/// is deferred).
+pub fn removed_nanos(class: Class, consumed: bool, spent: &[u64; 6]) -> [u64; 6] {
     let removed = removed_by(class);
     let mut nanos = [0; 6];
     for i in 0..6 {
-        nanos[i] = if removed[i] { e.nanos[i] } else { 0 };
+        nanos[i] = if removed[i] { spent[i] } else { 0 };
     }
-    if class != Class::Unknown && !e.cpu_reads() {
-        nanos[5] = e.nanos[5];
+    if class != Class::Unknown && !consumed {
+        nanos[5] = spent[5];
     }
     nanos
 }
@@ -284,7 +285,8 @@ pub fn console_budget(data: &Data) -> (&'static str, u64) {
 /// The processor ledger.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Processor {
-    /// Nanoseconds by mechanism, over every session: all of it, and what the recommended placements remove.
+    /// Nanoseconds by mechanism, over the frames the per-frame figures are over ([`Data::amount`]): all of
+    /// it, and what the recommended placements remove.
     pub mechanisms: [u64; 6],
     pub removable: [u64; 6],
     /// Per thread group: processor nanoseconds, run-queue wait nanoseconds, frames spanned.
@@ -317,9 +319,10 @@ pub fn processor(data: &Data) -> Processor {
         } else {
             verdict.class
         };
-        let removed = removed_nanos(class, &verdict.evidence);
+        let spent = &data.amount(*key).nanos;
+        let removed = removed_nanos(class, verdict.evidence.cpu_reads(), spent);
         for i in 0..6 {
-            p.mechanisms[i] += verdict.evidence.nanos[i];
+            p.mechanisms[i] += spent[i];
             p.removable[i] += removed[i];
         }
     }
@@ -361,8 +364,8 @@ pub fn group_name(group: u8) -> &'static str {
     }
 }
 
-/// One candidate change, with what it moves in each ledger (totals over every session; the sections show them
-/// a frame).
+/// One candidate change, with what it moves in each ledger (times and link bytes: totals over the frames the
+/// per-frame figures are over, [`Data::amount`]; the sections show them a frame).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Step {
     pub what: String,
@@ -384,7 +387,8 @@ pub struct Step {
     pub score: f64,
 }
 
-/// Link bytes over every session: sent to the card and fetched back, today and under the target.
+/// Link bytes over the frames the per-frame figures are over: sent to the card and fetched back, today and
+/// under the target.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Link {
     pub up: u64,
@@ -439,26 +443,27 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
     let mut link = Link::default();
     let mut steps = Vec::new();
     for (&key, verdict) in &data.verdicts.keys {
-        let e = &verdict.evidence;
+        // The class and what was seen: every record. The amounts: the frames the per-frame figures are over.
+        let (e, a) = (&verdict.evidence, data.amount(key));
         let class = if key.0 == 0 {
             Class::Unknown
         } else {
             verdict.class
         };
-        link.up += e.sent;
-        link.down += e.fetched;
+        link.up += a.sent;
+        link.down += a.fetched;
         // To the card: what the processor newly wrote and the card read, once. Back: what the title consumed.
-        let written = e.cpu_written_at_creation + e.cpu_written_after + e.storage_written;
+        let written = a.cpu_written_at_creation + a.cpu_written_after + a.storage_written;
         let up_target = match class {
-            Class::Mixed | Class::Unknown => e.sent,
+            Class::Mixed | Class::Unknown => a.sent,
             Class::NotReadByCard => 0,
-            _ => e.sent.min(written),
+            _ => a.sent.min(written),
         };
         let consumed = e.cpu_reads();
         let down_target = if class == Class::CardOnly || (class != Class::Unknown && !consumed) {
             0
         } else {
-            e.fetched
+            a.fetched
         };
         link.up_target += up_target;
         link.down_target += down_target;
@@ -486,12 +491,12 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
         );
         if matches!(class, Class::Mixed | Class::Unknown) {
             // A read-back nothing was seen to consume can still be deferred.
-            let nanos = removed_nanos(class, e);
-            if class == Class::Mixed && (e.fetched > 0 || nanos[5] > 0) && !consumed {
+            let nanos = removed_nanos(class, consumed, &a.nanos);
+            if class == Class::Mixed && (a.fetched > 0 || nanos[5] > 0) && !consumed {
                 steps.push(Step {
                     what: format!("defer the read-back of area {}", data.name(Some(key))),
                     nanos,
-                    link_down: e.fetched,
+                    link_down: a.fetched,
                     evidence,
                     unproved: missing.join("; "),
                     ..Step::default()
@@ -500,7 +505,7 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
             continue;
         }
         // (For classes 2 to 5 fetching stays, unless nothing was seen to consume it.)
-        let nanos = removed_nanos(class, e);
+        let nanos = removed_nanos(class, consumed, &a.nanos);
         let row = rows.get(&Some(key));
         let step = Step {
             what: format!(
@@ -518,8 +523,8 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
                 _ => "its sends, compares and alias copies".into(),
             },
             own_count: 0,
-            link_up: e.sent - up_target,
-            link_down: e.fetched - down_target,
+            link_up: a.sent - up_target,
+            link_down: a.fetched - down_target,
             evidence,
             unproved: missing.join("; "),
             score: 0.0,
@@ -818,7 +823,7 @@ pub struct Gap {
 }
 
 pub fn gap(data: &Data, memory: &Memory, processor: &Processor, link: &Link) -> Gap {
-    let frames = data.frames as f64;
+    let frames = data.per_frame();
     let removable = processor.removable_total() as f64 / frames;
     let threads = processor.thread_ns_a_frame();
     let today = threads.unwrap_or(processor.total() as f64 / frames);
@@ -836,9 +841,10 @@ pub fn gap(data: &Data, memory: &Memory, processor: &Processor, link: &Link) -> 
 pub fn placed_share_of_sends(data: &Data) -> Option<f64> {
     let (mut placed, mut all) = (0u64, 0u64);
     for (key, v) in &data.verdicts.keys {
-        all += v.evidence.sent;
+        let sent = data.amount(*key).sent;
+        all += sent;
         if key.0 != 0 && matches!(v.class as u8, 1..=3) {
-            placed += v.evidence.sent;
+            placed += sent;
         }
     }
     (all > 0).then(|| placed as f64 / all as f64)

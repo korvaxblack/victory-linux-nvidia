@@ -3,10 +3,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::classify::{Class, Verdict, Verdicts, classify};
+use crate::classify::{Class, Evidence, Rules, Verdict, Verdicts, classify, evidence_in};
 use crate::format::File;
 use crate::table::Table;
-use crate::{ContextKey, CopyEvent, CopyPlace, Record};
+use crate::{ContextKey, CopyEvent, CopyPlace, Phase, Record};
+
+/// A frame with fewer draws than this is not in the world (a loading screen, a menu, the title screen): the
+/// threshold `scripts/bench/frames.py` compares runs with (`AB_WORLD_DRAWS`).
+pub const WORLD_DRAWS: u32 = 1000;
 
 /// One recorded session.
 #[derive(Clone, Debug, Default)]
@@ -19,11 +23,38 @@ pub struct Session {
     pub scene: String,
 }
 
-/// A framelog (`play.sh`'s per-interval CSV): each column's mean and largest value over its rows.
+impl Session {
+    /// Where in the run a frame was. The layer has no signal of loading or cutscenes and records every frame
+    /// as play, so a frame recorded as play is read off what the records do say: under [`WORLD_DRAWS`] draws it
+    /// is load; an in-world frame of a session whose `session.toml` scene is `cutscene` is cutscene. A phase a
+    /// producer did record (anything but play) is kept.
+    pub fn phase(&self, recorded: Phase, draws: u32) -> Phase {
+        if recorded != Phase::Play {
+            recorded
+        } else if draws < WORLD_DRAWS {
+            Phase::Load
+        } else if self.scene.trim().eq_ignore_ascii_case("cutscene") {
+            Phase::Cutscene
+        } else {
+            Phase::Play
+        }
+    }
+}
+
+/// A framelog (`play.sh`'s CSV, a row for every window of the frame meter, about a second): each column's mean
+/// and largest value over its rows, and its per-frame mean. The log's columns are per frame over their window
+/// (`victory_gpu::framelog`), so a mean a frame weighs each window by its `frames`, and is over the in-world
+/// windows where the log says which they are (its `draws` column, [`WORLD_DRAWS`] a frame or more).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Framelog {
     pub rows: usize,
     pub columns: BTreeMap<String, (f64, f64)>,
+    /// The rows a per-frame mean is over, and whether they are the in-world ones (else: every row, for want of
+    /// a `draws` column or of a row in the world).
+    pub frame_rows: usize,
+    pub in_world: bool,
+    /// Each column's mean over those rows, weighted by their frames (by 1 without a `frames` column).
+    pub a_frame: BTreeMap<String, f64>,
 }
 
 impl Framelog {
@@ -40,14 +71,16 @@ impl Framelog {
             .map(str::trim)
             .collect();
         let mut sums: Vec<(f64, f64, usize)> = vec![(0.0, f64::MIN, 0); names.len()];
-        let mut rows = 0;
+        let mut table: Vec<Vec<Option<f64>>> = Vec::new();
         for line in lines {
-            rows += 1;
-            for (field, sum) in line.split(',').zip(&mut sums) {
+            let mut row = vec![None; names.len()];
+            for ((field, sum), value) in line.split(',').zip(&mut sums).zip(&mut row) {
                 if let Ok(v) = field.trim().parse::<f64>() {
                     *sum = (sum.0 + v, sum.1.max(v), sum.2 + 1);
+                    *value = Some(v);
                 }
             }
+            table.push(row);
         }
         let columns = names
             .iter()
@@ -55,7 +88,62 @@ impl Framelog {
             .filter(|(_, s)| s.2 > 0)
             .map(|(name, s)| ((*name).to_owned(), (s.0 / s.2 as f64, s.1)))
             .collect();
-        Framelog { rows, columns }
+        let at = |column: &str| names.iter().position(|n| *n == column);
+        let (draws, frames) = (at("draws"), at("frames"));
+        let world = |row: &Vec<Option<f64>>| {
+            draws
+                .and_then(|d| row[d])
+                .is_some_and(|d| d >= f64::from(WORLD_DRAWS))
+        };
+        let in_world = table.iter().any(world);
+        let over: Vec<&Vec<Option<f64>>> = table
+            .iter()
+            .filter(|row| !in_world || world(row))
+            .collect();
+        let weight = |row: &Vec<Option<f64>>| match frames {
+            Some(f) => row[f].unwrap_or(0.0).max(0.0),
+            None => 1.0,
+        };
+        let mut a_frame = BTreeMap::new();
+        for (i, name) in names.iter().enumerate() {
+            let (mut sum, mut weights) = (0.0, 0.0);
+            for row in &over {
+                if let Some(v) = row[i] {
+                    sum += v * weight(row);
+                    weights += weight(row);
+                }
+            }
+            if weights > 0.0 {
+                a_frame.insert((*name).to_owned(), sum / weights);
+            }
+        }
+        Framelog {
+            rows: table.len(),
+            columns,
+            frame_rows: over.len(),
+            in_world,
+            a_frame,
+        }
+    }
+
+    /// A per-frame column's mean a frame (see the type's doc).
+    pub fn a_frame(&self, column: &str) -> Option<f64> {
+        self.a_frame.get(column).copied()
+    }
+
+    /// The rows [`Framelog::a_frame`] is over, in words.
+    pub fn frame_rows_words(&self) -> String {
+        if self.in_world {
+            format!(
+                "its {} in-world windows ({WORLD_DRAWS} draws a frame or more; of {} rows), each weighed by its frames",
+                self.frame_rows, self.rows
+            )
+        } else {
+            format!(
+                "all its {} windows (the log does not say which are in the world), each weighed by its frames",
+                self.rows
+            )
+        }
     }
 
     /// A column's mean over the rows that hold a number in it.
@@ -409,6 +497,14 @@ fn held_at(records: &[Record], frame: u32) -> BTreeMap<AreaKey, Held> {
     held
 }
 
+/// How the records are read. The default is the report's reading; each switch is a deliberately wrong reading
+/// the tests set to show that their figures tell the two apart.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Reading {
+    /// Wrong: a per-frame figure is over every Frame record and every frame's records, in the world or not.
+    pub every_frame: bool,
+}
+
 /// The inputs with what every section shares worked out once.
 pub struct Data<'a> {
     pub inputs: &'a Inputs,
@@ -418,12 +514,27 @@ pub struct Data<'a> {
     pub frames: u64,
     /// Whether `frames` is a count of Frame records.
     pub frames_measured: bool,
+    /// The frames every "a frame" figure is over: the in-world frames ([`Session::phase`] is not load), or
+    /// every frame where no Frame record says which are in the world or none is.
+    pub world_frames: u64,
+    /// Whether `world_frames` are in-world frames (else: all of `frames`).
+    pub world_only: bool,
+    /// Per session, by frame number, whether the frame is in the world (`None`: every frame counts).
+    world: Vec<Option<Vec<bool>>>,
+    /// Each key's Access sums over the frames the per-frame figures are over ([`Data::amount`]).
+    amounts: BTreeMap<ContextKey, Evidence>,
+    nothing: Evidence,
     /// Every session's chunks by id.
     pub chunks: Vec<HashMap<u32, ChunkInfo>>,
 }
 
 impl<'a> Data<'a> {
     pub fn new(inputs: &'a Inputs) -> Data<'a> {
+        Data::read(inputs, Reading::default())
+    }
+
+    /// [`Data::new`] under `reading`.
+    pub fn read(inputs: &'a Inputs, reading: Reading) -> Data<'a> {
         let mut sets: Vec<&[Record]> = inputs
             .sessions
             .iter()
@@ -464,13 +575,104 @@ impl<'a> Data<'a> {
             .iter()
             .map(|s| chunks_of(&s.file.records))
             .collect();
+        // Which frames are in the world, by session; and whether any is.
+        let mut world: Vec<Option<Vec<bool>>> = inputs
+            .sessions
+            .iter()
+            .map(|session| {
+                let mut frames: Vec<bool> = Vec::new();
+                let mut any = false;
+                for record in &session.file.records {
+                    if let Record::Frame {
+                        frame,
+                        draws,
+                        phase,
+                        ..
+                    } = *record
+                    {
+                        any = true;
+                        let at = frame as usize;
+                        if frames.len() <= at {
+                            frames.resize(at + 1, false);
+                        }
+                        frames[at] = session.phase(phase, draws) != Phase::Load;
+                    }
+                }
+                any.then_some(frames)
+            })
+            .collect();
+        let in_world: u64 = world
+            .iter()
+            .flatten()
+            .map(|frames| frames.iter().filter(|w| **w).count() as u64)
+            .sum();
+        let world_only = counted > 0 && in_world > 0 && !reading.every_frame;
+        if !world_only {
+            world.iter_mut().for_each(|w| *w = None);
+        }
+        let frames = if counted > 0 { counted } else { spanned.max(1) };
+        let mut amounts: BTreeMap<ContextKey, Evidence> = BTreeMap::new();
+        for (session, world) in inputs.sessions.iter().zip(&world) {
+            let keep = |frame: u32| {
+                world
+                    .as_ref()
+                    .is_none_or(|w| w.get(frame as usize) == Some(&true))
+            };
+            for (key, evidence) in evidence_in(&session.file.records, Rules::default(), &keep) {
+                amounts.entry(key).or_default().merge(&evidence);
+            }
+        }
         Data {
             inputs,
             verdicts,
             snapshot,
-            frames: if counted > 0 { counted } else { spanned.max(1) },
+            frames,
             frames_measured: counted > 0,
+            world_frames: if world_only { in_world } else { frames },
+            world_only,
+            world,
+            amounts,
+            nothing: Evidence::default(),
             chunks,
+        }
+    }
+
+    /// The number every "a frame" figure divides by.
+    pub fn per_frame(&self) -> f64 {
+        self.world_frames as f64
+    }
+
+    /// Whether a session's frame is one the per-frame figures are over.
+    pub fn in_world(&self, session: usize, frame: u32) -> bool {
+        match self.world.get(session) {
+            Some(Some(world)) => world.get(frame as usize) == Some(&true),
+            _ => true,
+        }
+    }
+
+    /// A key's Access sums over the frames the per-frame figures are over: the amounts (bytes, counts, times)
+    /// the reports show a frame. The class and what decided it come from every record ([`Data::verdict`]).
+    pub fn amount(&self, key: ContextKey) -> &Evidence {
+        self.amounts.get(&key).unwrap_or(&self.nothing)
+    }
+
+    /// The frames the per-frame figures are over, in words.
+    pub fn per_words(&self) -> String {
+        if self.world_only {
+            format!(
+                "{} in-world frames ({WORLD_DRAWS} draws or more; of {} Frame records)",
+                self.world_frames, self.frames
+            )
+        } else if self.frames_measured {
+            format!(
+                "all {} Frame records (none has {WORLD_DRAWS} draws: no in-world frame)",
+                self.frames
+            )
+        } else {
+            format!(
+                "the {} frames the records span (no Frame records)",
+                self.frames
+            )
         }
     }
 

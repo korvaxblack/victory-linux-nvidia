@@ -2,7 +2,9 @@
 //! Markdown of that set, the HTML holding the same numbers, and what a report says when records are absent.
 //! Every record here is made by this file: nothing of any title.
 
-use super::data::{Data, Framelog, Hazards, Inputs, PassVerdicts, Profile, Session};
+use super::data::{
+    Data, Framelog, Hazards, Inputs, PassVerdicts, Profile, Reading, Session,
+};
 use super::doc::{Block, bytes, escape};
 use super::{build, ledger};
 use crate::classify::Class;
@@ -13,6 +15,8 @@ use crate::{
     MapKind, Origin, OwnWorkKind, Phase, QueueEventKind, ReadBackWhy, Record, StorageEvent,
     TextureEvent, ThreadGroup, TouchHow, ViewAs,
 };
+
+mod accounting;
 
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
@@ -309,7 +313,7 @@ fn frame_records() -> Vec<Record> {
         r.push(Record::Frame {
             frame,
             time_us: u64::from(frame) * 16_000,
-            draws: 900,
+            draws: 1900,
             submissions: 3,
             phase: Phase::Play,
             dropped: u32::from(frame == 3) * 5,
@@ -571,7 +575,8 @@ fn full_inputs() -> Inputs {
         table: Some(Table::from_verdicts(&[0xAB; 16], &verdicts)),
         console: None,
         framelog: Some(Framelog::parse(
-            "at_s,frames,ask_ms,refresh_ms,texture_ms,vram_used_mb,vram_budget_mb\n1,60,2.5,1.5,4,20992,30720\n2,60,3.5,2.5,6,20992,30720\n",
+            "at_s,frames,draws,ask_ms,refresh_ms,texture_ms,vram_used_mb,vram_budget_mb\n\
+             1,400,12,0.5,0.5,1,20992,30720\n2,60,2400,2.5,1.5,4,20992,30720\n3,60,2600,3.5,2.5,6,20992,30720\n",
         )),
         profile: Some(Profile::parse(
             "thread 7 0x1 900 1000 frame\nthread 8 0x2 100 200 ours\n\
@@ -785,14 +790,17 @@ fn the_ledgers_add_up() {
             .sum::<u64>(),
         processor.removable_total()
     );
-    // Link bytes: 400,000 + 4 x 100,000 + 10,000 sent, 6,144 fetched. The target: 11 sends what was written
-    // (4,096); 22 what it wrote (all of it); 55, mixed, as today; 44's fetches are consumed.
+    // Link bytes, over the eight in-world frames (2 to 9; frames 0 and 1 are recorded as load): 400,000 +
+    // 4 x 100,000 + 10,000 sent, 6,144 fetched. The target: 11 wrote nothing in those frames (its 4,096 bytes
+    // were written while loading), so it sends nothing; 22 sends what it wrote (all of it); 55, mixed, as
+    // today; 44's fetches are consumed.
+    assert_eq!((data.world_frames, data.world_only), (8, true));
     assert_eq!(
         link,
         ledger::Link {
             up: 810_000,
             down: 6144,
-            up_target: 4096 + 400_000 + 10_000,
+            up_target: 400_000 + 10_000,
             down_target: 6144
         }
     );
@@ -817,9 +825,10 @@ fn the_ledgers_add_up() {
     let gap = ledger::gap(&data, &memory, &processor, &link);
     assert_eq!(gap.card, (memory.card_today, memory.card_target));
     assert_eq!(gap.pc, (memory.pc_today, memory.pc_target));
-    assert_eq!(gap.cpu, (1_057_500.0, 70_000.0));
+    // A frame: an eighth of the sums (10,575,000 ns spent, 700,000 of it staying).
+    assert_eq!(gap.cpu, (1_321_875.0, 87_500.0));
     assert!(!gap.cpu_from_threads);
-    assert_eq!((gap.up, gap.down), ((81_000.0, 41_409.6), (614.4, 614.4)));
+    assert_eq!((gap.up, gap.down), ((101_250.0, 51_250.0), (768.0, 768.0)));
     // And the report shows them: the gap table's cells are those totals as the ledger's own tables print them.
     let doc = build(&inputs);
     let gap_cells = cells_of(&doc, "The end-state gap", 0);
@@ -837,9 +846,9 @@ fn the_ledgers_add_up() {
     );
     assert_eq!(
         gap_cells[2][1..4],
-        ["1.058 ms (m)", "0.070 ms (d)", "0.988 ms (d)"]
+        ["1.322 ms (m)", "0.087 ms (d)", "1.234 ms (d)"]
     );
-    assert_eq!(gap_cells[3][1], "79.10 KiB to the card, 614 B back (m)");
+    assert_eq!(gap_cells[3][1], "98.88 KiB to the card, 768 B back (m)");
     let totals = cells_of(&doc, "The memory ledger", 1);
     assert_eq!(totals[1][1..4], ["20.50 GiB", "14.50 GiB", "6.00 GiB"]);
     assert_eq!(

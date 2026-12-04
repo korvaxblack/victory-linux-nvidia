@@ -66,9 +66,9 @@ pub fn gap(
     let mut table = Table::new(
         "Today against the stored-once target",
         &format!(
-            "the memory ledger (Chunk, HostCopy), the processor ledger (Access, Thread), Access sums; {}, {} frames",
+            "the memory ledger (Chunk, HostCopy), the processor ledger (Access, Thread), Access sums; {}; a frame: one of the {}",
             data.sessions(),
-            data.frames
+            data.per_words()
         ),
         &[
             "Resource",
@@ -102,7 +102,7 @@ pub fn gap(
         table.row(memory_row("Card memory", gap.card, top(&|s| s.card as f64)));
         table.row(memory_row("PC memory", gap.pc, top(&|s| s.pc as f64)));
         let mut row = vec![Cell::text(if gap.cpu_from_threads {
-            "Processor time a frame (every thread group)"
+            "Processor time a frame (every thread group, over the frames each Thread row spans)"
         } else {
             "Processor time a frame (our mechanisms only: no Thread records)"
         })];
@@ -150,13 +150,13 @@ pub fn gap(
     section.table(table);
     section.text(format!(
         "(m): measured, read off the records. (d): derived from them by the rules each section states. Every \
-         figure rests on {}; a frame is one of the {} {}. The processor's target is the title's own work plus \
-         the layer's floor (translation of its list calls, sends of the writes it really makes). The link's \
-         target is the bytes the title's processor newly wrote and the card read, once, and the read-backs the \
-         title consumed.",
+         figure rests on {}. A figure \"a frame\" is a sum over the {}, divided by their number: the records \
+         of other frames (loading screens, menus, the title screen) are in no per-frame figure. The \
+         processor's target is the title's own work plus the layer's floor (translation of its list calls, \
+         sends of the writes it really makes). The link's target is the bytes the title's processor newly \
+         wrote and the card read, once, and the read-backs the title consumed.",
         data.sessions(),
-        data.frames,
-        if data.frames_measured { "Frame records" } else { "frames the records span (no Frame records)" }
+        data.per_words()
     ));
     let mut table = Table::new(
         "The first steps, and the evidence still missing before each is safe",
@@ -443,7 +443,7 @@ fn module_of(frame: &str) -> Module {
 
 pub fn processor(data: &Data, processor: &Processor, steps: &[Step]) -> Section {
     let mut section = Section::new("The processor ledger");
-    let frames = data.frames as f64;
+    let frames = data.per_frame();
     let mut threads = Table::new(
         "Title against layer, by thread group",
         "Thread records (the sampler's side file, from /proc/<pid>/task/*/stat and schedstat)",
@@ -500,8 +500,8 @@ pub fn processor(data: &Data, processor: &Processor, steps: &[Step]) -> Section 
     let mut mechanisms = Table::new(
         "Our layer by mechanism",
         &format!(
-            "Access time fields over {} frames; the framelog's split where a framelog was given",
-            data.frames
+            "Access time fields over the {}; the framelog's split where a framelog was given",
+            data.per_words()
         ),
         &[
             "Mechanism",
@@ -535,19 +535,19 @@ pub fn processor(data: &Data, processor: &Processor, steps: &[Step]) -> Section 
             ("thin_ms", "list translation"),
             ("texture_ms", "texture detile and hashing"),
         ] {
-            if let Some(mean) = log.mean(column) {
+            if let Some(mean) = log.a_frame(column) {
                 mechanisms.row(vec![
                     Cell::text(what),
                     Cell {
-                        text: format!("{mean:.3} ms a framelog row"),
+                        text: format!("{mean:.3} ms a frame"),
                         sort: Some(mean * 1e6),
                         basis: Some(Basis::Measured),
                     },
                     Cell::text("-"),
                     Cell::text("-"),
                     Cell::text(format!(
-                        "framelog column {column}, mean of {} rows",
-                        log.rows
+                        "framelog column {column} (per frame in each window): {}",
+                        log.frame_rows_words()
                     )),
                 ]);
             }
@@ -556,13 +556,15 @@ pub fn processor(data: &Data, processor: &Processor, steps: &[Step]) -> Section 
     section.table(mechanisms);
     section.text(
         "Not recorded by any record or framelog column: storage decompression. Descriptor mirroring, list \
-         translation and texture work appear only with a framelog.",
+         translation and texture work appear only with a framelog. A framelog is one run's: its frames are \
+         not the sessions' frames, and its columns are the meter's, per frame over each window of about a \
+         second.",
     );
     let mut areas = Table::new(
         "Our layer by memory area",
         &format!(
-            "Access, summed by the chunk's key over {} frames",
-            data.frames
+            "Access, summed by the chunk's key over the {}",
+            data.per_words()
         ),
         &[
             "Area",
@@ -580,15 +582,16 @@ pub fn processor(data: &Data, processor: &Processor, steps: &[Step]) -> Section 
         ],
         "no Access record carries a time",
     );
+    let spent = |key: &ContextKey| data.amount(*key).nanos.iter().sum::<u64>();
     let mut ranked: Vec<(&ContextKey, &crate::classify::Verdict)> = data
         .verdicts
         .keys
         .iter()
-        .filter(|(_, v)| v.evidence.nanos.iter().sum::<u64>() > 0)
+        .filter(|(k, _)| spent(k) > 0)
         .collect();
-    ranked.sort_by_key(|(k, v)| (std::cmp::Reverse(v.evidence.nanos.iter().sum::<u64>()), **k));
+    ranked.sort_by_key(|(k, _)| (std::cmp::Reverse(spent(k)), **k));
     for (key, v) in ranked.into_iter().take(MOST_ROWS) {
-        let e = &v.evidence;
+        let e = data.amount(*key);
         let moved = e.gpu_read_copied + e.sent;
         let mut row = vec![Cell::text(data.name(Some(*key))), class_cell(v.class)];
         row.extend(e.nanos.iter().map(|&ns| Cell::ms(ns as f64 / frames)));
@@ -828,7 +831,7 @@ fn coverage(data: &Data) -> Section {
             "Spot",
             "Scene",
             "Frames (m)",
-            "Load / play / cutscene (m)",
+            "Load / play / cutscene (d)",
             "Records (m)",
             "Dropped by a full queue (m)",
             "Skipped (unknown to this reader) (m)",
@@ -840,8 +843,8 @@ fn coverage(data: &Data) -> Section {
         let file = &session.file;
         let mut phases = [0u64; 3];
         for record in &file.records {
-            if let Record::Frame { phase, .. } = record {
-                phases[*phase as usize] += 1;
+            if let Record::Frame { phase, draws, .. } = *record {
+                phases[session.phase(phase, draws) as usize] += 1;
             }
         }
         let h = &file.header;
@@ -1166,40 +1169,43 @@ fn classes(data: &Data) -> Section {
 
 fn card_could_do(data: &Data) -> Section {
     let mut section = Section::new("4. What the card could do that the processor does now");
-    let frames = data.frames as f64;
+    let frames = data.per_frame();
     let mut sums = [0u64; 5];
-    for v in data.verdicts.keys.values() {
-        let e = &v.evidence;
+    for key in data.verdicts.keys.keys() {
+        let e = data.amount(*key);
         sums[0] += e.gpu_read_copied;
         sums[1] += e.sent;
         sums[2] += e.fetched + e.landed;
     }
     let mut clamps = 0u64;
-    for (_, record) in data.records() {
+    for (s, record) in data.records() {
         match *record {
             Record::Texture {
                 event: TextureEvent::Detiled,
+                frame,
                 bytes,
                 ..
-            } => sums[3] += u64::from(bytes),
+            } if data.in_world(s, frame) => sums[3] += u64::from(bytes),
             Record::OwnWork {
                 kind: crate::OwnWorkKind::Compare,
+                frame,
                 bytes,
                 ..
-            } => sums[4] += u64::from(bytes),
+            } if data.in_world(s, frame) => sums[4] += u64::from(bytes),
             Record::OwnWork {
                 kind: crate::OwnWorkKind::ClampPass,
+                frame,
                 count,
                 ..
-            } => clamps += u64::from(count),
+            } if data.in_world(s, frame) => clamps += u64::from(count),
             _ => {}
         }
     }
     let mut table = Table::new(
         "Bytes the processor handles a frame, by mechanism",
         &format!(
-            "Access, Texture (detiled), OwnWork (compares, clamps) over {} frames",
-            data.frames
+            "Access, Texture (detiled), OwnWork (compares, clamps) over the {}",
+            data.per_words()
         ),
         &[
             "Mechanism",
@@ -1259,9 +1265,9 @@ fn card_could_do(data: &Data) -> Section {
     }
     section.table(table);
     if let Some(log) = &data.inputs.framelog
-        && let Some(texture) = log.mean("texture_ms")
+        && let Some(texture) = log.a_frame("texture_ms")
     {
-        section.text(format!("The framelog's texture_ms (detile and hashing) is {texture:.3} ms a row, the mean of {} rows.", log.rows));
+        section.text(format!("The framelog's texture_ms (detile and hashing) is {texture:.3} ms a frame: {}.", log.frame_rows_words()));
     } else {
         section.text(
             "Hashing is not in any record; with a framelog its texture_ms column carries it.",
@@ -1272,12 +1278,12 @@ fn card_could_do(data: &Data) -> Section {
 
 fn load_by_area(data: &Data) -> Section {
     let mut section = Section::new("5. Processor load by area");
-    let frames = data.frames as f64;
+    let frames = data.per_frame();
     let mut table = Table::new(
         "Discovery against bytes moved, by area",
         &format!(
-            "Access over {} frames; ranked by discovery time per byte actually moved",
-            data.frames
+            "Access over the {}; ranked by discovery time per byte actually moved",
+            data.per_words()
         ),
         &[
             "Area",
@@ -1299,9 +1305,9 @@ fn load_by_area(data: &Data) -> Section {
         .verdicts
         .keys
         .iter()
-        .filter(|(_, v)| v.evidence.frames > 0)
+        .filter(|(k, _)| data.amount(**k).frames > 0)
         .map(|(k, v)| {
-            let e = &v.evidence;
+            let e = data.amount(*k);
             let moved = e.gpu_read_copied + e.sent + e.fetched;
             let discovery = (e.nanos[0] + e.nanos[1]) as f64;
             (
@@ -1322,7 +1328,7 @@ fn load_by_area(data: &Data) -> Section {
         basis: None,
     };
     for (per_byte, key, v) in ranked.into_iter().take(MOST_ROWS) {
-        let e = &v.evidence;
+        let e = data.amount(*key);
         let moved = e.gpu_read_copied + e.sent + e.fetched;
         table.row(vec![
             Cell::text(data.name(Some(*key))),
@@ -1644,7 +1650,7 @@ fn assets(data: &Data) -> Section {
 
 fn read_backs(data: &Data) -> Section {
     let mut section = Section::new("9. Read-backs");
-    let frames = data.frames as f64;
+    let frames = data.per_frame();
     #[derive(Default)]
     struct Back {
         count: u64,
@@ -1671,12 +1677,13 @@ fn read_backs(data: &Data) -> Section {
     for (s, record) in data.records() {
         if let Record::ReadBack {
             chunk,
+            frame,
             time_us,
             bytes: size,
             pieces,
             why,
-            ..
         } = *record
+            && data.in_world(s, frame)
             && let Some(key) = data.key_of(s, chunk.0)
         {
             let back = backs.entry(key).or_default();
@@ -1696,8 +1703,8 @@ fn read_backs(data: &Data) -> Section {
     let mut table = Table::new(
         "Areas shaders write and the processor reads",
         &format!(
-            "ReadBack, Access (shader writes, fetched bytes), ReadFault and AccessSample (who reads); {} frames",
-            data.frames
+            "ReadBack, Access (shader writes, fetched bytes), ReadFault and AccessSample (who reads); over the {}",
+            data.per_words()
         ),
         &[
             "Area",
@@ -1717,9 +1724,9 @@ fn read_backs(data: &Data) -> Section {
     keys.extend(
         data.verdicts
             .keys
-            .iter()
-            .filter(|(_, v)| v.evidence.shader_written > 0 || v.evidence.fetched > 0)
-            .map(|(k, _)| *k),
+            .keys()
+            .filter(|k| data.amount(**k).shader_written > 0 || data.amount(**k).fetched > 0)
+            .copied(),
     );
     let mut unconsumed = Vec::new();
     for key in keys.into_iter().take(MOST_ROWS) {
@@ -1728,7 +1735,8 @@ fn read_backs(data: &Data) -> Section {
         let Some(v) = data.verdicts.keys.get(&key) else {
             continue;
         };
-        let e = &v.evidence;
+        // What was seen (every record), and the amounts (the frames the per-frame figures are over).
+        let (e, a) = (&v.evidence, data.amount(key));
         let mut delays = back.delays.clone();
         delays.sort_unstable();
         if !e.cpu_reads() {
@@ -1738,13 +1746,13 @@ fn read_backs(data: &Data) -> Section {
             Cell::text(data.name(Some(key))),
             class_cell(v.class),
             Cell::count(back.count),
-            Cell::bytes((back.size.max(e.fetched) as f64 / frames) as i128),
+            Cell::bytes((back.size.max(a.fetched) as f64 / frames) as i128),
             Cell::count(back.pieces),
             Cell::text(format!(
                 "{} / {} / {}",
                 back.why[0], back.why[1], back.why[2]
             )),
-            Cell::bytes((e.shader_written as f64 / frames) as i128),
+            Cell::bytes((a.shader_written as f64 / frames) as i128),
             Cell::count(e.read_sites.len() as u64),
             if delays.is_empty() {
                 Cell::text("no read seen after a landing")
@@ -2050,12 +2058,12 @@ fn contradictions(data: &Data) -> Section {
 
 fn recommendations(data: &Data, steps: &[Step], link: &Link) -> Section {
     let mut section = Section::new("15. Totals and ranked recommendations");
-    let frames = data.frames as f64;
+    let frames = data.per_frame();
     let mut table = Table::new(
         "Each candidate change and what it moves",
         &format!(
-            "the memory ledger, the processor ledger, the GPU ledger, Access sums ({} frames), the classifier; ordered by the share of the end-state gap closed",
-            data.frames
+            "the memory ledger, the processor ledger, the GPU ledger, Access sums (over the {}), the classifier; ordered by the share of the end-state gap closed",
+            data.per_words()
         ),
         &[
             "Rank",
