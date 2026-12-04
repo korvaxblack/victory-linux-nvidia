@@ -868,6 +868,9 @@ class Playtest(unittest.TestCase):
             "sweepfirst0": ["VICTORY_SWEEP_FIRST=0"], "texatonce0": ["VICTORY_TEXTURES_AT_ONCE=0"],
             "abheap": ["VICTORY_AB=10,VICTORY_SWEEP_FIRST,VICTORY_TEXTURES_AT_ONCE"],
         })
+        # The picture session of 2026-12-04: the texture pool off, for whether miscoloured or garbled textures
+        # are the pool's (on in the code, set by nothing in play.sh).
+        session_i.update({"pool0": ["VICTORY_TEXTURE_POOL=0"]})
         for turned in runs["abheap"][0].split("=", 1)[1].split(",")[1:]:
             self.assertIn(f'toggled!("{turned}")', sources, turned)
         for name in ("abfaults", "abcopy", "abguards", "abconst"):

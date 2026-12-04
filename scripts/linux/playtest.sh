@@ -67,6 +67,8 @@
 #             off by default
 #   pageslots DirectStorage writes make the texture slots under them due again:
 #             stand-in assets and textures that stay stale (the picture)
+#   pool0     every texture an allocation of its own, none cut from a block: do
+#             miscoloured or garbled textures go away without the pool (the picture)
 #   alias1    short-lived targets sharing pages, the layer's default on a card of
 #             20 GB or less: what memory of their own buys on a larger one
 #   alias0    memory of their own on a card of 20 GB or less: the picture, against
@@ -177,6 +179,7 @@ sweepfirst0|VICTORY_SWEEP_FIRST=0|no|the heap buffer refreshes back in the list 
 texatonce0|VICTORY_TEXTURES_AT_ONCE=0|no|slots written after the frame texture passes wait for the next frame again, as before (on since: made by the next list that picks views, a pass of at most 4 ms, ReVIctory dddc21cb): grey stand-ins, white faces and late colours in the prologue against base; the report grey stand-in line and preparing
 abheap|VICTORY_AB=10,VICTORY_SWEEP_FIRST,VICTORY_TEXTURES_AT_ONCE|no|inside one run, the two heap timing fixes on and off every 10 s: what they cost the processor (most of all on a six-core one): stay 5 minutes in the world; the A/B turns lines of the report
 cardall|VICTORY_CARD_ALL=1|no|every title buffer given a copy on the card, not only those of 64 KiB and up (in upstream 11-30 benchmark set; session G: 1.1 percent more fps, within the noise, left off for the card memory a 16 GB card lacks): fps, card memory
+pool0|VICTORY_TEXTURE_POOL=0|no|every texture the title fills an allocation of its own again, none cut from a 64 MiB block (pool.rs; a piece used again holds what the texture before it left there until every level of the new one is uploaded, an allocation of its own starts empty): do miscoloured or garbled textures, or a face with the lettering of another texture, go away against base at the same spot; slower while the world loads (an allocation a texture), so judge the picture, not the fps; the report stand-ins by cause line
 pageslots|VICTORY_PAGE_WRITES=1|no|a DirectStorage write also makes the placed textures picked by index under it due again, not only the guarded blocks (watch.rs page_writes, bits 1 and 2; by default a texture slot is checked again only 4, 12, 40, 120 and 400 frames after its upload): grey stand-in assets, missing walls, a cutscene outfit that comes and goes; the report texture queue lines, since bit 2 once flooded the queue
 waterlight0|VICTORY_WATER_LIGHT=0|no|the water two tiled light programs left out (upstream default on 32-lane cards since 11-29): fps at the boat, and how much darker the water looks
 hostfloat0|VICTORY_HOST_FLOAT=0|no|max, min, med3 and the legacy multiply in the console form again, as before session H (play.sh writes them as plain host operations on NVIDIA: +8.1 and +6.4 percent on its second start): its first start, translating again

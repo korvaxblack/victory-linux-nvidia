@@ -1,3 +1,53 @@
+# Stand-ins by cause, and the pool's warning (2026-12-04)
+
+For the white and grey stand-ins, the models that sharpen late and the miscoloured or garbled textures that the
+fixes so far reduced and did not end. No default changes; a diagnostics build counts, another build is as it was.
+
+**The stand-in by cause.** Every place that leaves a slot with the grey stand-in now says why, finer than the
+seven reasons: 14 causes (the table in `docs/reverse-engineering.md`, "Stand-ins by cause"). The framelog has the
+slots of each cause at every window's end and the age of the oldest of each (`standin_cause_*`, the last 28
+columns); the report's line is "stand-ins by cause (last N s, ...)", right after "the grey stand-in". What each
+answers:
+
+| The line names | It means | Where to look next |
+|---|---|---|
+| `queued` with a high oldest | slots the texture pass never takes: the queue is longer than a pass (4096 slots) or the slot is not made due | the texture queue lines of the report |
+| `pass_time`, `pass_bytes` | the pass stops before them every frame: its 250 ms or its bytes a frame are the limit | `VICTORY_TEXTURE_STAGE_MS`, `VICTORY_TEXTURE_STAGE_MB` |
+| `pass_room`, `card_full`, `evicted` | the card is full | card memory in the report; `alias1`, a smaller render size |
+| `pass_memory` | the PC's commit reserve, a staging buffer or a pool block refused | RAM and commit in the report |
+| `unmapped` with a high oldest | the title has not mapped the texture's memory: storage, not our upload | `pageslots`, `texlook0` |
+| `gone` | shown, then its memory went (streamed out); the view is let go after 3 s | `VICTORY_TEXTURE_AWAY_MS` |
+| `object` | a texture object nothing has used yet | (expected while small) |
+| `upload`, `lists` | waits for a list to run: a frame or two | `texatonce0` |
+| `refused` | the host makes no view of it: a format, kind or size we do not make | the log's lines on refused views |
+| `stale` | its memory holds another texture's view now | |
+
+With `--mem` the harness also records each stand-in's end with its cause and how long it lasted (StandIn records;
+the report's section 8, "Stand-ins by cause").
+
+**The pool's warning was a false alarm.** "POOL: the card reads a pooled texture's first level past the end of the
+piece it was placed in" (56 lines in every `gputiming` run, the only runs with device-removed data on, which the
+check needs) measured two wrong things. Its address came from a descriptor's bytes read as an AMD card's, and
+under Proton a descriptor heap's memory is vkd3d-proton's own records, on any card: not an address. And it
+measured the level by `GetCopyableFootprints`, the layout of a copy in a buffer (rows at multiples of 256 bytes),
+which is larger than the level in memory for every texture whose rows are not a multiple of 256 bytes, up to
+more than the whole allocation. By D3D12's rules a placed texture takes the bytes `GetResourceAllocationInfo`
+gives for its description from its offset, and the pool cuts exactly that at that alignment: no sizing bug was
+found (model test over 6,000 seeded descriptions). The check now checks that rule on every card, and reads a
+descriptor's address only on an AMD card under Windows, with the level's bytes in memory.
+
+So the face with another texture's lettering is not explained by the warning. What the pool does do: a piece
+used again holds what the texture before it left there, and a level that is not uploaded (a texture streaming
+in) would show it. Not proven: `pool0` tests it by eye.
+
+**Runs:** base, `pool0`, base2, at the spot and save where miscoloured textures were seen; a diagnostics build.
+- `pool0` against base: do the miscoloured or garbled textures go away. If yes, the pool's reused pieces are
+  the cause and the fix is to show a level only once it is uploaded; if no, the pool is cleared.
+- In every run's report: "the grey stand-in" and "stand-ins by cause". The cause with the most slots and the
+  highest oldest is the one to fix first.
+
+---
+
 # What session J decided, and what comes next (2026-12-04)
 
 Session J's results are in `PLAYTEST-2026-11-30-5090.md` ("Session J").
