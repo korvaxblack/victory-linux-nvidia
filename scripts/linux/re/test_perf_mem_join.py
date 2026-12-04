@@ -235,6 +235,24 @@ class Main(Files):
         self.assertEqual(pmj.read_side_file(os.path.join(self.dir, "re-1.samples.vre"))[1], [(0x44, 0xA, 1, 0)])
         self.assertIn("1 malformed lines", out.getvalue())
 
+    def test_the_offset_file_of_perf_mem_sh_reads_as_its_offset(self):
+        # perf's own clock (monotonic) with the offset perf_mem.sh wrote: as --offset-us with its value.
+        run = self.write("re-1.vre", header() + chunk(1, 0xA, 0x10_0000, 0x1000) + frame(1, START + 1))
+        perf = self.write("perf.txt", sample(5, 0x10_0010, BASE + 0x44))
+        offset = self.write("perf-mem-t.data.offset", f"# Unix time minus perf's clock\nbefore {START - 2}\n"
+                                                      f"after {START + 2}\noffset_us {START}\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pmj.main([run, perf, "--offset-file", offset, "-o", os.path.join(self.dir, "a.vre")]), 0)
+            self.assertEqual(pmj.main([run, perf, "--offset-us", str(START), "-o", os.path.join(self.dir, "b.vre")]), 0)
+        with open(os.path.join(self.dir, "a.vre"), "rb") as a, open(os.path.join(self.dir, "b.vre"), "rb") as b:
+            self.assertEqual(a.read(), b.read())
+        self.assertEqual(pmj.read_side_file(os.path.join(self.dir, "a.vre"))[1], [(0x44, 0xA, 1, 0)])
+        bad = self.write("bad.offset", "before 1\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(pmj.main([run, perf, "--offset-file", bad]), 1)
+        self.assertIn("no offset_us line", err.getvalue())
+
     def test_a_side_file_in_the_checkout_is_refused(self):
         self.write(".victory-root", "")
         os.mkdir(os.path.join(self.dir, "runs"))

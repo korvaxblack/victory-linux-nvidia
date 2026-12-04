@@ -75,7 +75,7 @@ the processor ledger's thread rows) the thread reader:
 
 ```sh
 FRAMES=1 scripts/linux/re/session.sh --spot street --scene play --mem          # terminal 1
-scripts/linux/re/perf_mem.sh --dir $S --seconds 60 -- -k CLOCK_REALTIME        # terminal 2
+scripts/linux/re/perf_mem.sh --dir $S --seconds 60                             # terminal 2
 scripts/linux/re/threads.sh --dir $S --seconds 60 \
   --frametime ~/.local/share/victory-linux/logs/play-<stamp>.frametime.csv     # terminal 2, after it
 ```
@@ -84,7 +84,8 @@ After the session, the join (it writes `re-<stamp>.samples.vre` beside the recor
 
 ```sh
 perf script -i $S/perf-mem-<stamp>.data -F tid,time,event,addr,data_src,ip > $S/perf.txt
-python3 scripts/linux/re/perf_mem_join.py $S/re-<stamp>.vre $S/perf.txt
+python3 scripts/linux/re/perf_mem_join.py $S/re-<stamp>.vre $S/perf.txt --offset-file $S/perf-mem-<stamp>.data.offset
+rm $S/perf.txt                                   # large, and it holds the title's addresses
 ```
 
 The join's last lines say how many samples it placed and how many it left out, and why. Give the side files
@@ -328,8 +329,12 @@ python3 scripts/linux/re/perf_mem_join.py <dir>/re-<stamp>.vre <dir>/perf.txt
 ```
 
 It writes `<dir>/re-<stamp>.samples.vre`, a side file of the record file's format. Samples are matched to the
-chunk that held the address at that time when perf's times are Unix times (`-- -k CLOCK_REALTIME` after
-`perf_mem.sh`'s own options) or `--offset-us` gives the difference; otherwise over the whole run.
+chunk that held the address at that time. perf records on the monotonic clock unless options after `--` name one
+(`-k`, `--clockid`): some kernels refuse `CLOCK_REALTIME` for every event. `perf_mem.sh` then writes Unix time
+minus the monotonic clock, read before and after the span, to `<dir>/perf-mem-<stamp>.data.offset`, and the join
+takes it with `--offset-file` (or the number itself with `--offset-us`). With `-- -k CLOCK_REALTIME`, where the
+kernel takes it, perf's times are Unix times and need neither. Without a time, samples are matched over the whole
+run.
 
 ## Reading the reports
 
