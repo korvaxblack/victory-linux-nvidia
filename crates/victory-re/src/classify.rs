@@ -135,6 +135,8 @@ pub struct Evidence {
     pub view_kinds: u8,
     pub views: u32,
     pub shader_written: u64,
+    /// The span handed back from copies in the card's memory, and the span or bytes landed from copies in PC
+    /// memory ([`crate::Access::fetched_bytes`], `landed_bytes`): neither is what crossed the link.
     pub fetched: u64,
     pub landed: u64,
     /// Map records after the frame of creation (their merged calls summed).
@@ -362,6 +364,17 @@ pub struct Rules {
 /// One session's evidence by key. A record that names a chunk no Chunk record of the session describes is left
 /// out. A chunk described twice keeps its first key and its earliest frame.
 pub fn evidence_of(records: &[Record], rules: Rules) -> BTreeMap<ContextKey, Evidence> {
+    evidence_in(records, rules, &|_| true)
+}
+
+/// [`evidence_of`], with only the Access records of the frames `keep` accepts: what the reports' per-frame
+/// figures sum when they are over some of a session's frames (its in-world frames). Chunk, View, Map and fault
+/// records are all read, whatever their frame.
+pub fn evidence_in(
+    records: &[Record],
+    rules: Rules,
+    keep: &dyn Fn(u32) -> bool,
+) -> BTreeMap<ContextKey, Evidence> {
     let mut chunks: HashMap<u32, (ContextKey, u32)> = HashMap::new();
     let mut out: BTreeMap<ContextKey, Evidence> = BTreeMap::new();
     for record in records {
@@ -402,6 +415,9 @@ pub fn evidence_of(records: &[Record], rules: Rules) -> BTreeMap<ContextKey, Evi
                 let Some(&(key, created)) = chunks.get(&a.chunk.0) else {
                     continue;
                 };
+                if !keep(a.frame) {
+                    continue;
+                }
                 let e = out.entry(key).or_default();
                 e.frames += 1;
                 if a.frame > created {

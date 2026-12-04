@@ -2,7 +2,9 @@
 //! Markdown of that set, the HTML holding the same numbers, and what a report says when records are absent.
 //! Every record here is made by this file: nothing of any title.
 
-use super::data::{Data, Framelog, Hazards, Inputs, PassVerdicts, Profile, Session};
+use super::data::{
+    Data, Framelog, Hazards, Inputs, PassVerdicts, Profile, Reading, Session,
+};
 use super::doc::{Block, bytes, escape};
 use super::{build, ledger};
 use crate::classify::Class;
@@ -13,6 +15,8 @@ use crate::{
     MapKind, Origin, OwnWorkKind, Phase, QueueEventKind, ReadBackWhy, Record, StorageEvent,
     TextureEvent, ThreadGroup, TouchHow, ViewAs,
 };
+
+mod accounting;
 
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
@@ -33,7 +37,8 @@ fn chunk(
         frame,
         key: ContextKey(key),
         entry,
-        kind: 3,
+        // (A virtual allocation is asked for committed and reserved; the other entries' kind is their own.)
+        kind: if entry == Entry::VirtualAlloc { 0x3000 } else { 3 },
         flags: 0,
         address: 0x10_0000_0000 + u64::from(id) * 0x10_0000_0000,
         size,
@@ -75,14 +80,14 @@ fn access(id: u32, frame: u32, f: impl FnOnce(&mut Access)) -> Record {
 /// The memory session: seven areas whose copies are known (the figures are worked out in
 /// `the_ledgers_add_up`), ten frames.
 ///
-/// | Key | What | Title | PC copies | Card copies | Class |
+/// | Key | What | Own bytes | PC copies | Card copies | Class |
 /// |---|---|---|---|---|---|
 /// | 11 | a texture | 8 GiB | CPU side 8 | host texture 10 (a wider host format: 2 of it expansion) | 1 |
 /// | 22 | a buffer the processor writes | 2 GiB | snapshot 2, staging 1 | card copy 2 | 2 |
-/// | 33 | memory the card never reads | 4 GiB | none | card copy 4 | 5 |
+/// | 33 | a 4 GiB range pages are mapped into, that the card never reads | none (address space) | none | card copy 4 | 5 |
 /// | 44 | shader-written, read back | 1 GiB | read-back buffer 1 MiB | card copy 1 | 4 |
 /// | 55 | written, read by both | 1 GiB | none | card copy 1 | 6 |
-/// | 66 | a resource inside 22's chunk | 1 GiB (in 22's) | none | host texture 1 | 1 |
+/// | 66 | a resource inside 22's chunk | none (1 GiB of 22's) | none | host texture 1 | 1 |
 /// | none | host-only targets and twins | - | none | target 1, twin 0.5 | - |
 ///
 /// Not held at the reference frame (5): 11's scratch chunk (made in frame 2, dropped in 4) and area 77 (ended
@@ -309,7 +314,7 @@ fn frame_records() -> Vec<Record> {
         r.push(Record::Frame {
             frame,
             time_us: u64::from(frame) * 16_000,
-            draws: 900,
+            draws: 1900,
             submissions: 3,
             phase: Phase::Play,
             dropped: u32::from(frame == 3) * 5,
@@ -570,8 +575,10 @@ fn full_inputs() -> Inputs {
         ],
         table: Some(Table::from_verdicts(&[0xAB; 16], &verdicts)),
         console: None,
+        card: None,
         framelog: Some(Framelog::parse(
-            "at_s,frames,ask_ms,refresh_ms,texture_ms,vram_used_mb,vram_budget_mb\n1,60,2.5,1.5,4,20992,30720\n2,60,3.5,2.5,6,20992,30720\n",
+            "at_s,frames,draws,ask_ms,refresh_ms,texture_ms,vram_used_mb,vram_budget_mb\n\
+             1,400,12,0.5,0.5,1,20992,30720\n2,60,2400,2.5,1.5,4,20992,30720\n3,60,2600,3.5,2.5,6,20992,30720\n",
         )),
         profile: Some(Profile::parse(
             "thread 7 0x1 900 1000 frame\nthread 8 0x2 100 200 ours\n\
@@ -622,7 +629,7 @@ fn the_ledgers_add_up() {
             .find(|r| r.area == key.map(ContextKey))
             .unwrap()
     };
-    // Area by area: class; title, PC copies, card; copies per byte; today and target, PC and card.
+    // Area by area: class; own bytes, PC copies, card; copies per byte; today and target, PC and card.
     let expect: [(Option<u64>, Class, [u64; 3], Option<f64>, [u64; 4]); 7] = [
         (
             Some(0x11),
@@ -638,19 +645,23 @@ fn the_ledgers_add_up() {
             Some(3.5),
             [5 * GIB, 2 * GIB, 0, 2 * GIB],
         ),
+        // A range pages are mapped into: 4 GiB of address space and no bytes of its own, so only its copy
+        // counts, and that goes (the card never reads it).
         (
             Some(0x33),
             Class::NotReadByCard,
-            [4 * GIB, 0, 4 * GIB],
-            Some(2.0),
-            [4 * GIB, 4 * GIB, 4 * GIB, 0],
+            [0, 0, 4 * GIB],
+            None,
+            [0, 4 * GIB, 0, 0],
         ),
         (
             Some(0x44),
             Class::ShaderWritesCpuReads,
             [GIB, MIB, GIB],
             Some((2 * GIB + MIB) as f64 / GIB as f64),
-            [GIB + MIB, GIB, 4096, GIB],
+            // Its read-back window: the largest span handed back in one frame, 4,096 bytes from its copy in
+            // the card's memory and 4,096 from the one in PC memory (frame 5).
+            [GIB + MIB, GIB, 8192, GIB],
         ),
         (
             Some(0x55),
@@ -659,12 +670,12 @@ fn the_ledgers_add_up() {
             Some(2.0),
             [GIB, GIB, GIB, GIB],
         ),
-        // Inside 22's chunk: its title bytes are in that row, so only its copy counts, today and at the target.
+        // Inside 22's chunk: its bytes are in that row, so only its copy counts, today and at the target.
         (
             Some(0x66),
             Class::CardOnly,
-            [GIB, 0, GIB],
-            Some(2.0),
+            [0, 0, GIB],
+            None,
             [0, GIB, 0, GIB],
         ),
         (
@@ -687,7 +698,7 @@ fn the_ledgers_add_up() {
         let r = row(key);
         assert_eq!(r.class, class, "{key:x?}");
         assert_eq!(
-            (r.held.title, r.held.pc_copies(), r.held.card()),
+            (r.held.own, r.held.pc_copies(), r.held.card()),
             (title, pc_copies, card),
             "{key:x?}"
         );
@@ -704,11 +715,16 @@ fn the_ledgers_add_up() {
         row(Some(0x11)).held.place[CopyPlace::UploadScratch as usize],
         0
     );
-    assert_eq!(row(Some(0x66)).held.title_root, 0);
-    // The totals are the rows' sums, and the numbers worked by hand.
-    assert_eq!(memory.pc_today, 27 * GIB + MIB);
+    // The address spans: 33's range and 66's resource are address space, in no total.
+    assert_eq!(
+        (row(Some(0x33)).held.span, row(Some(0x66)).held.span),
+        (4 * GIB, GIB)
+    );
+    // The totals are the rows' sums, and the numbers worked by hand: 8 + 2 + 1 + 1 GiB of own bytes and
+    // 8 + 3 GiB + 1 MiB of copies in PC memory.
+    assert_eq!(memory.pc_today, 23 * GIB + MIB);
     assert_eq!(memory.card_today, 20 * GIB + GIB / 2);
-    assert_eq!(memory.pc_target, 5 * GIB + 4096);
+    assert_eq!(memory.pc_target, GIB + 8192);
     assert_eq!(memory.card_target, 14 * GIB + GIB / 2);
     assert_eq!(
         memory.rows.iter().map(|r| r.pc_today).sum::<u64>(),
@@ -758,7 +774,7 @@ fn the_ledgers_add_up() {
 
     // The processor ledger: every Access time, and what the placements remove (all of 11's and 22's; 44 keeps
     // its fetching, which the processor was seen to read; 55, mixed, keeps everything).
-    let processor = ledger::processor(&data);
+    let processor = ledger::processor(&data, &memory);
     assert_eq!(
         processor.mechanisms,
         [6_000_000, 1_000_000, 500_000, 2_350_000, 125_000, 600_000]
@@ -785,17 +801,22 @@ fn the_ledgers_add_up() {
             .sum::<u64>(),
         processor.removable_total()
     );
-    // Link bytes: 400,000 + 4 x 100,000 + 10,000 sent, 6,144 fetched. The target: 11 sends what was written
-    // (4,096); 22 what it wrote (all of it); 55, mixed, as today; 44's fetches are consumed.
+    // Link bytes, over the eight in-world frames (2 to 9; frames 0 and 1 are recorded as load): 400,000 +
+    // 4 x 100,000 + 10,000 sent. The target: 11 wrote nothing in those frames (its 4,096 bytes were written
+    // while loading), so it sends nothing; 22 sends what it wrote (all of it); 55, mixed, as today. Back: a
+    // span of 6,144 bytes was handed back from 44's copy in the card's memory, and 44 is consumed; the span is
+    // no link figure.
+    assert_eq!((data.world_frames, data.world_only), (8, true));
     assert_eq!(
         link,
         ledger::Link {
             up: 810_000,
-            down: 6144,
-            up_target: 4096 + 400_000 + 10_000,
-            down_target: 6144
+            up_target: 400_000 + 10_000,
+            span_back: 6144,
+            span_back_target: 6144
         }
     );
+    assert!(steps.iter().all(|s| s.span_back == 0));
     assert_eq!(
         steps.iter().map(|s| s.link_up).sum::<u64>(),
         link.up - link.up_target
@@ -817,9 +838,13 @@ fn the_ledgers_add_up() {
     let gap = ledger::gap(&data, &memory, &processor, &link);
     assert_eq!(gap.card, (memory.card_today, memory.card_target));
     assert_eq!(gap.pc, (memory.pc_today, memory.pc_target));
-    assert_eq!(gap.cpu, (1_057_500.0, 70_000.0));
+    // A frame: an eighth of the sums (10,575,000 ns spent, 700,000 of it staying).
+    assert_eq!(gap.cpu, (1_321_875.0, 87_500.0));
     assert!(!gap.cpu_from_threads);
-    assert_eq!((gap.up, gap.down), ((81_000.0, 41_409.6), (614.4, 614.4)));
+    assert_eq!(
+        (gap.up, gap.span_back),
+        ((101_250.0, 51_250.0), (768.0, 768.0))
+    );
     // And the report shows them: the gap table's cells are those totals as the ledger's own tables print them.
     let doc = build(&inputs);
     let gap_cells = cells_of(&doc, "The end-state gap", 0);
@@ -830,30 +855,37 @@ fn the_ledgers_add_up() {
     assert_eq!(
         gap_cells[1][1..4],
         [
-            format!("{} (m)", bytes(memory.pc_today.into())),
-            "5.00 GiB (d)".into(),
+            format!("{} (d)", bytes(memory.pc_today.into())),
+            "1.00 GiB (d)".into(),
             "22.00 GiB (d)".into()
         ]
     );
     assert_eq!(
         gap_cells[2][1..4],
-        ["1.058 ms (m)", "0.070 ms (d)", "0.988 ms (d)"]
+        ["1.322 ms (m)", "0.087 ms (d)", "1.234 ms (d)"]
     );
-    assert_eq!(gap_cells[3][1], "79.10 KiB to the card, 614 B back (m)");
+    assert_eq!(
+        gap_cells[3][1..4],
+        [
+            "98.88 KiB to the card; back: not recorded (m)",
+            "50.05 KiB to the card; back: not recorded (d)",
+            "48.83 KiB to the card; back: not known (d)"
+        ]
+    );
     let totals = cells_of(&doc, "The memory ledger", 1);
-    assert_eq!(totals[1][1..4], ["20.50 GiB", "14.50 GiB", "6.00 GiB"]);
+    assert_eq!(totals[1][1..4], ["20.50 GiB (m)", "14.50 GiB", "6.00 GiB"]);
     assert_eq!(
         totals[0][1..4],
         [
-            bytes(memory.pc_today.into()),
-            "5.00 GiB".into(),
+            format!("{} (d)", bytes(memory.pc_today.into())),
+            "1.00 GiB".into(),
             "22.00 GiB".into()
         ]
     );
-    // Against the larger console's 13.5 GiB line: 47.5 GiB held today, 19.5 at the target.
+    // Against the larger console's 13.5 GiB line: 43.5 GiB held today, 15.5 at the target.
     assert_eq!(
         totals[2][4..7],
-        ["13.50 GiB", "34.00 GiB over", "6.00 GiB over"]
+        ["13.50 GiB", "30.00 GiB over", "2.00 GiB over"]
     );
     let cards = cells_of(&doc, "The memory ledger", 2);
     assert_eq!(cards[0][3], "yes: 11.50 GiB to spare");
@@ -1077,8 +1109,8 @@ fn the_sections_figures_are_the_records() {
     // Read-backs: area 44, two of them, read 2 ms after the first landed.
     let backs = cells_of(&doc, "9. Read-backs", 0);
     assert_eq!(backs[0][2], "2");
-    assert_eq!(backs[0][8], "2.000 ms");
-    assert_eq!(backs[0][9], "yes");
+    assert_eq!(backs[0][11], "2.000 ms");
+    assert_eq!(backs[0][12], "yes");
     // Indirect arguments, contradictions, coverage, the frame's structure, the steps.
     assert_eq!(
         cells_of(&doc, "12. Indirect", 0)[0][..3],
@@ -1096,8 +1128,13 @@ fn the_sections_figures_are_the_records() {
     assert!(unconfirmed[0][5].contains("VICTORY_RE_READ_FORCE=1"));
     // The write-combined bit the title asked for is counted per area.
     let map = cells_of(&doc, "2. The memory map", 0);
-    let combined = |key: &str| map.iter().find(|r| r[0].starts_with(key)).unwrap()[10].clone();
-    assert_eq!((combined("0000000000000033"), combined("0000000000000022")), ("1".to_owned(), "0".to_owned()));
+    let of = |key: &str, column: usize| map.iter().find(|r| r[0].starts_with(key)).unwrap()[column].clone();
+    assert_eq!((of("0000000000000033", 12), of("0000000000000022", 12)), ("1".to_owned(), "0".to_owned()));
+    // And the map tells address space from own bytes: 33 is a range pages are mapped into.
+    assert_eq!(
+        (of("0000000000000033", 5), of("0000000000000033", 6), of("0000000000000033", 11)),
+        ("4.00 GiB".to_owned(), "0 B".to_owned(), "1".to_owned())
+    );
     let coverage = cells_of(&doc, "1. Sessions", 0);
     assert_eq!(coverage[0][6..8], ["10", "2 / 8 / 0"]);
     assert_eq!(

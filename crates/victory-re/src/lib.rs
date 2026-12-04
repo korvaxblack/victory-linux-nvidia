@@ -235,7 +235,12 @@ pub struct Access {
     pub gpu_read_copied_bytes: u32,
     pub sent_bytes: u32,
     pub shader_write_declared_bytes: u64,
+    /// Of copies in the card's memory: the span a relay landing handed back (the ranges the flights declared,
+    /// each byte once). The card compares that span and only the pieces it flags are fetched over the link:
+    /// this is NOT what crossed the link, which no field counts.
     pub fetched_bytes: u32,
+    /// Of copies in PC memory: the declared span a relay landing looked through, or (a landing in step with
+    /// the submission) the bytes that differed and were put into title memory.
     pub landed_bytes: u32,
     pub storage_written_bytes: u32,
     pub askings: u16,
@@ -321,7 +326,9 @@ pub enum Record {
     },
     /// 14: a texture's life.
     Texture { chunk: ChunkId, frame: u32, time_us: u64, event: TextureEvent, bytes: u32 },
-    /// 15: GPU results landed back in title memory.
+    /// 15: GPU results landed back in title memory, per chunk and frame. `bytes`: for `why` relay, the span
+    /// the flights declared (compared, not fetched: see [`Access::fetched_bytes`]); for sync, the bytes that
+    /// differed and were written. `pieces`: the ranges landed.
     ReadBack { chunk: ChunkId, frame: u32, time_us: u64, bytes: u32, pieces: u16, why: ReadBackWhy },
     /// 16: the read watch could not confirm who reads `key`'s memory: code outside the title's image (our own
     /// layer, the system) touched `chunk`, so the chunk was given back unwatched (`VICTORY_RE_READ_FORCE=1`
