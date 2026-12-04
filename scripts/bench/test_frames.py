@@ -356,7 +356,7 @@ class Report(unittest.TestCase):
         read += ["sync_wait_n", "heap_alloc_n", "heap_free_n", "refresh_asked_mb", "copy_mb"]
         read += list(frames.WAIT_COLUMNS) + list(frames.MEMORY_COLUMNS)
         read += list(frames.SUBMIT_COLUMNS) + list(frames.FINER_COLUMNS) + list(frames.LINE_COLUMNS)
-        read += list(frames.STANDIN_COLUMNS)
+        read += list(frames.STANDIN_COLUMNS) + list(frames.STANDIN_CAUSE_COLUMNS)
         self.assertEqual([name for name in read if name not in columns], [])
         # What was added last is at the end: an older file's columns keep their places.
         self.assertEqual(columns[62], "vram_textures_mb")
@@ -365,10 +365,18 @@ class Report(unittest.TestCase):
         self.assertEqual(columns[79], "line_busy_ms")
         self.assertEqual(columns[90], "line_busy_copy_ms")
         # The grey stand-in's, in the order frames.py reads them (standin.rs NAMES).
-        self.assertEqual(columns[91:], list(frames.STANDIN_COLUMNS))
+        self.assertEqual(columns[91:108], list(frames.STANDIN_COLUMNS))
         with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "standin.rs")) as f:
-            names = re.search(r"pub\(crate\) const NAMES: \[&str; 7\] = \[(.*?)\];", f.read(), re.S).group(1)
+            standin = f.read()
+        names = re.search(r"pub\(crate\) const NAMES: \[&str; 7\] = \[(.*?)\];", standin, re.S).group(1)
         self.assertEqual(tuple(re.findall(r'"([a-z]+)"', names)), frames.STANDIN_REASONS)
+        # And by cause, the last columns (standin.rs CAUSE_NAMES; the harness's names are the same).
+        self.assertEqual(columns[108:], list(frames.STANDIN_CAUSE_COLUMNS))
+        names = re.search(r"pub\(crate\) const CAUSE_NAMES: \[&str; 14\] = \[(.*?)\];", standin, re.S).group(1)
+        self.assertEqual(tuple(re.findall(r'"([a-z_]+)"', names)), frames.STANDIN_CAUSES)
+        with open(os.path.join(here, "..", "..", "crates", "victory-re", "src", "lib.rs")) as f:
+            names = re.search(r"pub const STAND_IN_CAUSES: .*? = \[(.*?)\n\];", f.read(), re.S).group(1)
+        self.assertEqual(tuple(re.findall(r'^    \("([a-z_]+)", ', names, re.M)), frames.STANDIN_CAUSES)
 
     def test_the_submitting_thread_and_the_line_are_reported(self):
         cols = ["at_s", "frames", "frame_ms"] + list(frames.SUBMIT_COLUMNS)
@@ -449,6 +457,54 @@ class Report(unittest.TestCase):
         write(self.dir.name, "play.framelog.csv", "at_s,frames,frame_ms\n11,5,90\n12,1,90\n13,1,90\n")
         text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
         self.assertNotIn("grey stand-in", text)
+
+    def test_stand_ins_are_reported_by_cause(self):
+        cols = ["at_s", "frames", "frame_ms"] + list(frames.STANDIN_COLUMNS) + list(frames.STANDIN_CAUSE_COLUMNS)
+        def row(at, n_frames, slots, causes):  # noqa: E306
+            values = {c: 0 for c in cols}
+            values.update(at_s=at, frames=n_frames, frame_ms=37, standin_slots=slots)
+            for cause, (n, oldest) in causes.items():
+                values[f"standin_cause_{cause}"] = n
+                values[f"standin_cause_{cause}_ms"] = oldest
+            return ",".join(str(values[c]) for c in cols)
+        noise = {cause: (999, 99999) for cause in frames.STANDIN_CAUSES}
+        def csv_of(*rows):  # noqa: E306
+            return "\n".join([",".join(cols), row(1, 6, 999, noise), *rows, row(73, 1, 999, noise),
+                              row(74, 1, 999, noise)]) + "\n"
+        # The run's last minute: three windows of 6, 2 and 4 frames. A cause's slots are the mean of the
+        # windows, each counted once whatever its frames (a level), with the most of one; its oldest is the
+        # most of any window; a cause with no slot at any window's end is not named; in the columns' order.
+        write(self.dir.name, "play.framelog.csv", csv_of(
+            row(70, 6, 46, dict(queued=(40, 300), unmapped=(6, 5200))),
+            row(71, 2, 13, dict(queued=(10, 120), pass_bytes=(3, 64))),
+            row(72, 4, 13, dict(queued=(10, 4100), unmapped=(3, 900))),
+        ))
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertIn("stand-ins by cause (last 3 s, ending 2 s before the end): slots that showed it at a window's end, "
+                      "queued 20.0 (most 40, oldest 4100 ms); pass_bytes 1.0 (most 3, oldest 64 ms); "
+                      "unmapped 3.0 (most 6, oldest 5200 ms)\n", text)
+        # Right after the grey stand-in's line.
+        after = text[text.index("the grey stand-in ("):].split("\n")[1]
+        self.assertTrue(after.startswith("stand-ins by cause ("), after)
+        # Negative control: the frame-weighted mean the per-frame lines use would give queued 25.0.
+        self.assertNotIn("queued 25.0", text)
+        # A build that does not count them (slots showed it, no cause has one), and a run with none.
+        write(self.dir.name, "play.framelog.csv", csv_of(row(70, 6, 46, {}), row(71, 2, 0, {})))
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertIn("stand-ins by cause (last 2 s, ending 2 s before the end): not counted (a diagnostics build counts "
+                      "them)\n", text)
+        write(self.dir.name, "play.framelog.csv", csv_of(row(70, 6, 0, {}), row(71, 2, 0, {})))
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertIn("stand-ins by cause (last 2 s, ending 2 s before the end): no slot showed it at a window's end\n",
+                      text)
+        # A build before these columns: the grey stand-in's line alone.
+        old = ["at_s", "frames", "frame_ms"] + list(frames.STANDIN_COLUMNS)
+        write(self.dir.name, "play.framelog.csv",
+              "\n".join([",".join(old)] + [",".join(["%d" % at, "5"] + ["1"] * (len(old) - 2)) for at in (11, 12, 13)])
+              + "\n")
+        text = self.run_report(["# proton /p/q (GE-Proton10-34), prefix /p/r, console x"])
+        self.assertIn("the grey stand-in (", text)
+        self.assertNotIn("stand-ins by cause", text)
 
     def test_ab_turns_are_judged_within_each_cycle(self):
         # VICTORY_AB=10 with two switches: X (bit 1) and Y (bit 2), a cycle of four phases. The first cycle is the

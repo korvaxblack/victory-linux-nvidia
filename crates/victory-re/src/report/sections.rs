@@ -1824,8 +1824,13 @@ fn assets(data: &Data) -> Section {
     let mut requests: HashMap<(usize, u32), [Option<u64>; 2]> = HashMap::new();
     let mut finished: HashMap<(usize, u32), u64> = HashMap::new();
     let mut textures: BTreeMap<(usize, u32), [Option<u64>; 4]> = BTreeMap::new();
+    // Per cause: for how long each slot that stopped showing the stand-in had shown it (ms).
+    let mut stood_in: BTreeMap<u8, Vec<u64>> = BTreeMap::new();
     for (s, record) in data.records() {
         match *record {
+            Record::StandIn { cause, shown_ms, .. } => {
+                stood_in.entry(cause).or_default().push(u64::from(shown_ms));
+            }
             Record::Storage {
                 request,
                 time_us,
@@ -1918,7 +1923,49 @@ fn assets(data: &Data) -> Section {
             ms(p95 as f64 * 1000.0)
         ));
     }
+    section.table(stand_ins(stood_in));
     section
+}
+
+/// Why slots showed the grey stand-in and for how long, from the StandIn records by cause (the causes in the
+/// order of their numbers).
+fn stand_ins(stood_in: BTreeMap<u8, Vec<u64>>) -> Table {
+    let mut table = Table::new(
+        "Stand-ins by cause",
+        &format!(
+            "StandIn (one for each slot that stopped showing the grey stand-in: the cause it had at its end and \
+             for how long it had shown it); {} stand-ins",
+            stood_in.values().map(Vec::len).sum::<usize>()
+        ),
+        &[
+            "Cause",
+            "What it says of the slot",
+            "Ended (m)",
+            "Median shown (m)",
+            "95th percentile (m)",
+            "Longest (m)",
+        ],
+        "no StandIn records: a session recorded with VICTORY_RE_MEM=1 by a layer that writes them gives one for \
+         each slot that stopped showing the stand-in",
+    );
+    for (cause, mut shown) in stood_in {
+        shown.sort_unstable();
+        let named = usize::from(cause).checked_sub(1).and_then(|i| crate::STAND_IN_CAUSES.get(i));
+        let (name, says) = match named {
+            Some(&(name, says)) => (name.to_string(), says),
+            None => (format!("cause {cause}"), "a cause of a later recorder"),
+        };
+        let of = |ms: u64| Cell::ms(ms as f64 * 1e6);
+        table.row(vec![
+            Cell::text(name),
+            Cell::text(says),
+            Cell::count(shown.len() as u64),
+            of(percentile(&shown, 50.0)),
+            of(percentile(&shown, 95.0)),
+            of(*shown.last().unwrap_or(&0)),
+        ]);
+    }
+    table
 }
 
 fn read_backs(data: &Data) -> Section {

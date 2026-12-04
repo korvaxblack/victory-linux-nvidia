@@ -3921,11 +3921,29 @@ impl State {
         let mut served = true;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
         use crate::descriptor::host::Told;
+        // For the frame log's count of the stand-in by cause
+        // (`crate::standin::Cause`): the slots taken, how many of them the
+        // loop came to, and where and why it stopped, if it did. Only while
+        // a slot shows the stand-in.
+        #[cfg(feature = "diagnostics")]
+        let taken: Vec<u32> =
+            if crate::standin::COUNTS.any_showing() { due.iter().map(|&(index, _)| index).collect() } else { Vec::new() };
+        #[cfg(feature = "diagnostics")]
+        let (mut reached, mut cut) = (0usize, None::<(crate::standin::Cause, usize)>);
         for ((index, write), knew) in due.into_iter().zip(known) {
+            #[cfg(feature = "diagnostics")]
+            {
+                reached += 1;
+            }
             let at_time = began.elapsed() > span;
             if at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
                 served = false;
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::standin::Cause;
+                    cut = Some((if at_time { Cause::PassTime } else { Cause::PassBytes }, reached - 1));
+                }
                 break;
             }
             let mark = if queue_batch() { host.texture_slot_write(index) } else { None };
@@ -4091,9 +4109,18 @@ impl State {
                             // goes on, within a count that bounds one pass.
                             tells.tell(index, write, Told::Held(frame + most));
                             if refused > 1024 {
+                                // (This one was told; those after it not.)
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    cut = Some((crate::standin::Cause::PassRoom, reached));
+                                }
                                 break;
                             }
                         } else if refused > 256 {
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                cut = Some((crate::standin::Cause::PassRoom, reached - 1));
+                            }
                             break;
                         }
                         continue;
@@ -4123,6 +4150,10 @@ impl State {
             // before mirroring a slot to an unuploaded texture.
             if !rest(6, || crate::residency::admit_texture_pass(required)) {
                 served = false;
+                #[cfg(feature = "diagnostics")]
+                {
+                    cut = Some((crate::standin::Cause::PassMemory, reached - 1));
+                }
                 break;
             }
             // A slot that shows the texture by an earlier view of it (one
@@ -4166,6 +4197,10 @@ impl State {
             let placed = timed(6, || view.as_ref().and_then(crate::descriptor::host::placed_texture));
             if crate::residency::upload_refused() {
                 served = false;
+                #[cfg(feature = "diagnostics")]
+                {
+                    cut = Some((crate::standin::Cause::PassMemory, reached - 1));
+                }
                 break;
             }
             let resource = match placed.as_ref().or(view.as_ref()) {
@@ -4194,6 +4229,10 @@ impl State {
             let texture = timed(5, || crate::resource::host_resource(resource));
             if crate::residency::upload_refused() {
                 served = false;
+                #[cfg(feature = "diagnostics")]
+                {
+                    cut = Some((crate::standin::Cause::PassMemory, reached - 1));
+                }
                 break;
             }
             let title_fills = rest(6, || texture.is_some_and(crate::texture::title_written));
@@ -4279,6 +4318,10 @@ impl State {
             }
             if ahead.is_none() && crate::residency::upload_refused() {
                 served = false;
+                #[cfg(feature = "diagnostics")]
+                {
+                    cut = Some((crate::standin::Cause::PassMemory, reached - 1));
+                }
                 break;
             }
             let late = late && ahead.is_none();
@@ -4299,6 +4342,10 @@ impl State {
                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
             {
                 served = false;
+                #[cfg(feature = "diagnostics")]
+                {
+                    cut = Some((crate::standin::Cause::PassMemory, reached - 1));
+                }
                 break;
             }
             if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
@@ -4390,6 +4437,11 @@ impl State {
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
+        // (After what the pass told of the slots it came to.)
+        #[cfg(feature = "diagnostics")]
+        if let Some((cause, from)) = cut {
+            host.texture_slots_cut(taken.get(from..).unwrap_or(&[]), cause);
+        }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }

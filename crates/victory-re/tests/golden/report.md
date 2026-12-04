@@ -208,7 +208,7 @@ Which of ours can go is the last column: by a placement (sends, compares and ali
 | Session | Build | Console profile | Build kind | Spot | Scene | Frames (m) | Load / play / cutscene (d) | Records (m) | Dropped by a full queue (m) | Skipped (unknown to this reader) (m) | Cut-short tail (m) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | re-memory.vre | abababababababababababababababab | larger console | diagnostics | spot one | day | 10 | 2 / 8 / 0 | 62 | 0 | 0 | none |
-| re-frames.vre | abababababababababababababababab | larger console | diagnostics | spot two | - | 4 | 0 / 4 / 0 | 56 | 5 | 0 | none |
+| re-frames.vre | abababababababababababababababab | larger console | diagnostics | spot two | - | 4 | 0 / 4 / 0 | 61 | 5 | 0 | none |
 
 11 keys were seen; 1 of them in every session. A key is trusted by default when it is seen in each of at least four sessions covering two world spots, one interior, one cutscene and one loading transition.
 
@@ -387,6 +387,16 @@ The framelog's own columns: vram_used_mb at most 20992, vram_budget_mb 30720 (th
 | slot due to shown (the whole way on our side) | 1 | 30.000 ms | 30.000 ms | 30.000 ms |
 
 The worst hop by its 95th percentile: uploaded to shown (15.000 ms).
+
+**Stand-ins by cause**
+
+*Built from: StandIn (one for each slot that stopped showing the grey stand-in: the cause it had at its end and for how long it had shown it); 5 stand-ins.*
+
+| Cause | What it says of the slot | Ended (m) | Median shown (m) | 95th percentile (m) | Longest (m) |
+|---|---|---|---|---|---|
+| queued | a placed texture's view, written and not looked at by the texture pass since | 3 | 120.000 ms | 2000.000 ms | 2000.000 ms |
+| unmapped | none of its memory was mapped (not streamed in yet) | 1 | 6500.000 ms | 6500.000 ms | 6500.000 ms |
+| cause 40 | a cause of a later recorder | 1 | 16.000 ms | 16.000 ms | 16.000 ms |
 
 ## 9. Read-backs
 

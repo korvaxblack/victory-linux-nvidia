@@ -538,6 +538,13 @@ fn frame_records() -> Vec<Record> {
             frame: 3,
             why: 1,
         },
+        // Three slots that waited in the queue (40, 120 and 2000 ms), one whose memory was not mapped, and
+        // one with a cause this version has no name for.
+        Record::StandIn { frame: 1, time_us: 30_000, cause: 1, shown_ms: 120 },
+        Record::StandIn { frame: 1, time_us: 31_000, cause: 1, shown_ms: 40 },
+        Record::StandIn { frame: 2, time_us: 41_000, cause: 1, shown_ms: 2_000 },
+        Record::StandIn { frame: 2, time_us: 42_000, cause: 7, shown_ms: 6_500 },
+        Record::StandIn { frame: 3, time_us: 52_000, cause: 40, shown_ms: 16 },
     ]);
     r
 }
@@ -1187,6 +1194,19 @@ fn the_sections_figures_are_the_records() {
     assert!(
         doc.markdown()
             .contains("The worst hop by its 95th percentile: uploaded to shown (15.000 ms).")
+    );
+    // Stand-ins: by cause in the order of their numbers, with how many ended, the median and the longest.
+    let stand_ins = cells_of(&doc, "8. Assets", 1);
+    assert_eq!(
+        stand_ins
+            .iter()
+            .map(|r| [r[0].as_str(), r[2].as_str(), r[3].as_str(), r[5].as_str()])
+            .collect::<Vec<_>>(),
+        [
+            ["queued", "3", "120.000 ms", "2000.000 ms"],
+            ["unmapped", "1", "6500.000 ms", "6500.000 ms"],
+            ["cause 40", "1", "16.000 ms", "16.000 ms"],
+        ]
     );
     // Read-backs: area 44, two of them, read 2 ms after the first landed.
     let backs = cells_of(&doc, "9. Read-backs", 0);

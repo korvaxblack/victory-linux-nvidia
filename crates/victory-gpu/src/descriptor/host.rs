@@ -3446,6 +3446,18 @@ impl HostHeap {
         }
     }
 
+    /// The pass over textures picked by index took the title slots `left`
+    /// and stopped before them, by `cause`: for the frame log's count of
+    /// the stand-in by cause, of those of them that show it and wait
+    /// (`crate::standin::Slots::cut`). A load or two a slot; nothing of the
+    /// queue is asked or changed.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn texture_slots_cut(&self, left: &[u32], cause: crate::standin::Cause) {
+        for &index in left {
+            self.standin.cut(index, cause);
+        }
+    }
+
     /// See [`TextureQueue::room`].
     pub(crate) fn texture_slots_room(&self, frame: u64) -> usize {
         if queue_marks() && !self.marks.has_held() {
@@ -3806,6 +3818,9 @@ impl HostHeap {
             }
         }
         self.unmake(index, crate::standin::Why::Away);
+        // (It showed its texture until its memory went.)
+        #[cfg(feature = "diagnostics")]
+        self.standin.cause(index, crate::standin::Cause::Gone);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
@@ -4209,6 +4224,8 @@ impl HostHeap {
         // (A wait of `texture_slot_gone` begun for this slot is over.)
         self.texture_slot_here(index);
         self.unmake(index, crate::standin::Why::Room);
+        #[cfg(feature = "diagnostics")]
+        self.standin.cause(index, crate::standin::Cause::Evicted);
         true
     }
 
@@ -5349,6 +5366,12 @@ impl HostHeap {
             match stand_in {
                 Some(stand_in) => self.keep_standin(index, Some(stand_in), why),
                 None => self.keep(index, kept.flatten()),
+            }
+            // (A texture object that waits for its host copy, not a placed
+            // texture that waits for the pass.)
+            #[cfg(feature = "diagnostics")]
+            if waiting.is_some() {
+                self.standin.cause(index, crate::standin::Cause::Object);
             }
             self.note_cast_serial(index, cast_serial);
             // (Not quick while it may read its source in place: the source
@@ -7442,6 +7465,14 @@ mod tests {
         heap.keep_standin(2, grey.clone(), Why::Waits);
         let (why, since) = heap.standin.of(2).unwrap();
         assert_eq!(why, Why::Waits);
+        // Its cause: the queue's, then the pass's that stopped before it
+        // (nothing of slots that show no stand-in, or past the heap).
+        #[cfg(feature = "diagnostics")]
+        {
+            assert_eq!(heap.standin.cause_now(2), Some("queued"));
+            heap.texture_slots_cut(&[2, 3, 99], crate::standin::Cause::PassTime);
+            assert_eq!((heap.standin.cause_now(2), heap.standin.cause_now(3)), (Some("pass_time"), None));
+        }
         // Given again (the same stand-in: `keep` has nothing to change): the
         // new reason, from when it began.
         heap.keep_standin(2, grey.clone(), Why::Upload);
@@ -7453,8 +7484,12 @@ mod tests {
         assert_eq!(heap.standin.of(2).map(|s| s.0), Some(Why::Upload));
         heap.texture_slot_held(2, write, 0);
         assert_eq!(heap.standin.of(2).map(|s| s.0), Some(Why::Room));
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(heap.standin.cause_now(2), Some("card_full"));
         heap.texture_slots_told(&mut vec![(2, write, 0, Told::Later(1, 4))]);
         assert_eq!(heap.standin.of(2).map(|s| s.0), Some(Why::Away));
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(heap.standin.cause_now(2), Some("unmapped"));
         // Not of a slot that does not show it, nor a null view.
         heap.texture_slot_sampled_again(3);
         let write = heap.queue(crate::descriptor::queue_site::OTHER).entry(3).unwrap().write;

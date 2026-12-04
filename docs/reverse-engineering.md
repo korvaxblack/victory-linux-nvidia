@@ -285,6 +285,38 @@ by the title's mapping call (or, without one, by the range and by whose pages th
 title's resources and heaps and over its allocations, so a resource keeps what is done to it when pages are
 mapped under it. A range that is still one costly area needs one new `--mem --chain-maps` session.
 
+### Stand-ins by cause: a record type added to the format
+
+Where a texture's own view cannot be shown yet, the layer shows a 1x1 grey stand-in in its slot. A `--mem`
+session writes a StandIn record (type 17: frame, time, cause `u8`, shown_ms `u32`) for each slot that stops
+showing it: the cause it had at its end and for how long it had shown it. The report's "Assets: storage to
+screen" section has them as "Stand-ins by cause": how many ended, the median, the 95th percentile and the
+longest. The same slots while they show it are in the framelog's `standin_cause_*` columns (slots at each
+window's end, and the oldest of each cause), which `scripts/bench/frames.py report` gives as "stand-ins by cause".
+
+| `cause` | Name | What it says of the slot |
+|---|---|---|
+| 1 | queued | a placed texture's view, written and not looked at by the texture pass since |
+| 2 | object | a texture object with no host copy yet (made at its first use) |
+| 3 | pass_time | the texture pass took it and stopped before it, out of its time |
+| 4 | pass_bytes | the same, out of the bytes a frame uploads |
+| 5 | pass_room | the same, the card having no room |
+| 6 | pass_memory | the same, memory refusing an upload (the PC's commit reserve, a staging buffer or a pool block not to be had) |
+| 7 | unmapped | none of its memory was mapped at the pass's look (not streamed in yet) |
+| 8 | gone | its memory went after it was shown |
+| 9 | card_full | held back by the pass: no room on the card |
+| 10 | evicted | its host copy was evicted |
+| 11 | upload | its upload had not run yet |
+| 12 | lists | lists sent before its texture was made might still run |
+| 13 | refused | the host made no view of it (a format, kind or size no host copy is made of) |
+| 14 | stale | its memory held another texture's view |
+
+The format's version is unchanged (file 1, record 1): a reader from before has no type 17 and skips it by the
+record's length; this reader reads older files as before and says "no StandIn records" for them. A cause past
+14 is read as its number. Not counted, here or in the framelog: a slot of a cube or a volume that waits shows a
+null view, not the grey one; and a texture uploaded before the title filled its memory shows what the memory
+held (the texture pass looks at it again 4, 12, 40, 120 and 400 frames later).
+
 ### The link back: a record added to the format
 
 A `--mem` session counts the bytes our layer copies from the card's memory into PC memory, by memory area and

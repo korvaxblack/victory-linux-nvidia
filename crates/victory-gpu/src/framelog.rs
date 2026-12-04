@@ -295,12 +295,16 @@ pub(crate) struct Window {
     /// a slot had shown it; the slots that show it at the window's end, by
     /// reason.
     pub(crate) standin: crate::standin::Taken,
+    /// The slots that show it at the window's end by cause, and the age of
+    /// the oldest of each (`crate::standin::causes`; a diagnostics build's,
+    /// zeros otherwise).
+    pub(crate) standin_causes: crate::standin::Causes,
 }
 
 /// The columns of `VICTORY_FRAMELOG`, in order. `at_s` is the end of the
 /// window, in seconds since the log's first window began. New ones are
 /// added at the end only ([`RELEASED`] in the tests).
-pub(crate) const COLUMNS: [&str; 108] = [
+pub(crate) const COLUMNS: [&str; 136] = [
     "at_s",
     "frames",
     "fps",
@@ -420,6 +424,38 @@ pub(crate) const COLUMNS: [&str; 108] = [
     "standin_slots_lists",
     "standin_slots_refused",
     "standin_slots_stale",
+    // The same slots (those that show it at the window's end) by cause
+    // ([`crate::standin::CAUSE_NAMES`]: the reasons told finer), then how
+    // long the oldest slot of each cause has shown it (ms). A diagnostics
+    // build's; zeros otherwise.
+    "standin_cause_queued",
+    "standin_cause_object",
+    "standin_cause_pass_time",
+    "standin_cause_pass_bytes",
+    "standin_cause_pass_room",
+    "standin_cause_pass_memory",
+    "standin_cause_unmapped",
+    "standin_cause_gone",
+    "standin_cause_card_full",
+    "standin_cause_evicted",
+    "standin_cause_upload",
+    "standin_cause_lists",
+    "standin_cause_refused",
+    "standin_cause_stale",
+    "standin_cause_queued_ms",
+    "standin_cause_object_ms",
+    "standin_cause_pass_time_ms",
+    "standin_cause_pass_bytes_ms",
+    "standin_cause_pass_room_ms",
+    "standin_cause_pass_memory_ms",
+    "standin_cause_unmapped_ms",
+    "standin_cause_gone_ms",
+    "standin_cause_card_full_ms",
+    "standin_cause_evicted_ms",
+    "standin_cause_upload_ms",
+    "standin_cause_lists_ms",
+    "standin_cause_refused_ms",
+    "standin_cause_stale_ms",
 ];
 
 impl Window {
@@ -439,6 +475,7 @@ impl Window {
         let c = &self.counted;
         let per = |count: u64| count as f64 / frames;
         let g = &self.standin;
+        let k = &self.standin_causes;
         [
             at_s,
             f64::from(self.frames),
@@ -550,6 +587,34 @@ impl Window {
             g.showing[4] as f64,
             g.showing[5] as f64,
             g.showing[6] as f64,
+            k.slots[0] as f64,
+            k.slots[1] as f64,
+            k.slots[2] as f64,
+            k.slots[3] as f64,
+            k.slots[4] as f64,
+            k.slots[5] as f64,
+            k.slots[6] as f64,
+            k.slots[7] as f64,
+            k.slots[8] as f64,
+            k.slots[9] as f64,
+            k.slots[10] as f64,
+            k.slots[11] as f64,
+            k.slots[12] as f64,
+            k.slots[13] as f64,
+            k.oldest_ms[0] as f64,
+            k.oldest_ms[1] as f64,
+            k.oldest_ms[2] as f64,
+            k.oldest_ms[3] as f64,
+            k.oldest_ms[4] as f64,
+            k.oldest_ms[5] as f64,
+            k.oldest_ms[6] as f64,
+            k.oldest_ms[7] as f64,
+            k.oldest_ms[8] as f64,
+            k.oldest_ms[9] as f64,
+            k.oldest_ms[10] as f64,
+            k.oldest_ms[11] as f64,
+            k.oldest_ms[12] as f64,
+            k.oldest_ms[13] as f64,
         ]
     }
 
@@ -837,7 +902,39 @@ mod tests {
         assert_eq!(slots, ["1", "2", "3", "4", "5", "6", "7"]);
         // The last columns, and nothing of them in a column before them.
         let n = COLUMNS.iter().position(|c| *c == "standin_read_n").unwrap();
-        assert_eq!(n + 17, COLUMNS.len());
+        assert_eq!(n + 17 + 28, COLUMNS.len());
+        let before = Window { frames: 20, secs: 1.0, ..Window::default() };
+        let mut plain = String::new();
+        before.line(3.0, &mut plain);
+        let first = |l: &str| l.split(',').take(n).map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(first(&line), first(&plain));
+        assert!(plain.split(',').skip(n).all(|v| v == "0"), "{plain}");
+    }
+
+    /// The stand-in's columns by cause (`crate::standin::Causes`): the slots
+    /// of each cause and then the oldest of each, in the order of
+    /// `crate::standin::CAUSE_NAMES`, the last columns; every column before
+    /// them as a window without them writes it, and zeros in theirs.
+    #[test]
+    fn the_standin_cause_columns_are_written_in_their_place() {
+        let mut causes = crate::standin::Causes::default();
+        for i in 0..14 {
+            causes.slots[i] = 3 + i as u64;
+            causes.oldest_ms[i] = 1_000 * (i as u64 + 1) + 7;
+        }
+        let w = Window { frames: 20, secs: 1.0, standin_causes: causes, ..Window::default() };
+        let mut line = String::new();
+        w.line(3.0, &mut line);
+        let header = windows_header();
+        let by_name: std::collections::BTreeMap<&str, &str> = header.split(',').zip(line.split(',')).collect();
+        for (i, name) in crate::standin::CAUSE_NAMES.iter().enumerate() {
+            // (Not per frame: slots at the window's end, and an age.)
+            assert_eq!(by_name[format!("standin_cause_{name}").as_str()], (3 + i).to_string());
+            assert_eq!(by_name[format!("standin_cause_{name}_ms").as_str()], (1_000 * (i + 1) + 7).to_string());
+        }
+        let n = COLUMNS.iter().position(|c| *c == "standin_cause_queued").unwrap();
+        assert_eq!(n + 28, COLUMNS.len());
+        assert_eq!(COLUMNS[n + 14], "standin_cause_queued_ms");
         let before = Window { frames: 20, secs: 1.0, ..Window::default() };
         let mut plain = String::new();
         before.line(3.0, &mut plain);
@@ -870,7 +967,15 @@ mod tests {
              standin_read_n,standin_read_waits_n,standin_read_away_n,standin_read_room_n,standin_read_upload_n,\
              standin_read_lists_n,standin_read_refused_n,standin_read_stale_n,standin_longest_ms,standin_slots,\
              standin_slots_waits,standin_slots_away,standin_slots_room,standin_slots_upload,standin_slots_lists,\
-             standin_slots_refused,standin_slots_stale"
+             standin_slots_refused,standin_slots_stale,\
+             standin_cause_queued,standin_cause_object,standin_cause_pass_time,standin_cause_pass_bytes,\
+             standin_cause_pass_room,standin_cause_pass_memory,standin_cause_unmapped,standin_cause_gone,\
+             standin_cause_card_full,standin_cause_evicted,standin_cause_upload,standin_cause_lists,\
+             standin_cause_refused,standin_cause_stale,standin_cause_queued_ms,standin_cause_object_ms,\
+             standin_cause_pass_time_ms,standin_cause_pass_bytes_ms,standin_cause_pass_room_ms,\
+             standin_cause_pass_memory_ms,standin_cause_unmapped_ms,standin_cause_gone_ms,\
+             standin_cause_card_full_ms,standin_cause_evicted_ms,standin_cause_upload_ms,standin_cause_lists_ms,\
+             standin_cause_refused_ms,standin_cause_stale_ms"
         );
         // The values of a window keep their places too: a window with only the old numbers set.
         let w = Window { frames: 10, secs: 1.0, vram_terms: [1, 2, 3, 4], ..Window::default() };

@@ -12731,6 +12731,10 @@ impl Meter {
         // Taken every window, logged or not: the reads are the window's.
         let standin = crate::standin::COUNTS.take();
         crate::standin::line(&standin, frames);
+        // (A walk of the heaps' slots, in a diagnostics build while a slot
+        // shows the stand-in; zeros otherwise.)
+        let standin_causes = crate::standin::causes(&standin, coarse_ms);
+        crate::standin::causes_line(&standin_causes);
         crate::heap::say();
         let wine = crate::wincount::take();
         let counted = crate::wincount::take_counted();
@@ -12772,6 +12776,7 @@ impl Meter {
                     prelude_ms,
                     walks_ms,
                     standin,
+                    standin_causes,
                 },
             );
         }

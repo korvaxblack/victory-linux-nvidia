@@ -76,6 +76,31 @@ STANDIN_COLUMNS = (
     ("standin_read_n",) + tuple(f"standin_read_{why}_n" for why in STANDIN_REASONS)
     + ("standin_longest_ms", "standin_slots") + tuple(f"standin_slots_{why}" for why in STANDIN_REASONS)
 )
+# The same slots by cause (standin.rs CAUSE_NAMES: the reasons told finer, by where in the layer the slot
+# was left with the stand-in), at a window's end, then the age of the oldest slot of each cause (ms). A
+# diagnostics build counts them; another writes zeros.
+#   queued       a placed texture's view, written and not looked at by the texture pass since
+#   object       a texture object with no host copy yet (made at its first use)
+#   pass_time, pass_bytes, pass_room, pass_memory
+#                the texture pass took the slot and stopped before it: out of its time, out of the frame's
+#                bytes, the card having no room, or memory refusing an upload (the PC's commit reserve, a
+#                staging buffer or a block of the texture pool not to be had)
+#   unmapped     none of its memory was mapped at the pass's look (not streamed in yet)
+#   gone         its memory went after it was shown
+#   card_full    held back by the pass: no room on the card
+#   evicted      its host copy was evicted
+#   upload       its upload has not run yet
+#   lists        lists sent before its texture was made may still run
+#   refused      the host made no view of it (a format, kind or size no host copy is made of)
+#   stale        its memory holds another texture's view now
+STANDIN_CAUSES = (
+    "queued", "object", "pass_time", "pass_bytes", "pass_room", "pass_memory", "unmapped", "gone", "card_full",
+    "evicted", "upload", "lists", "refused", "stale",
+)
+STANDIN_CAUSE_COLUMNS = (
+    tuple(f"standin_cause_{cause}" for cause in STANDIN_CAUSES)
+    + tuple(f"standin_cause_{cause}_ms" for cause in STANDIN_CAUSES)
+)
 # Wine's wait settings (Proton's own launcher sets all three; play.sh none).
 WINE_SYNC = re.compile(r"(WINEFSYNC|WINEESYNC|WINENTSYNC)=(.*)$")
 
@@ -704,7 +729,28 @@ def standin_lines(rows, means, span):
         f"the grey stand-in ({span}): {means['standin_read_n']:.1f} title slots a frame read through tables while "
         f"they showed it ({reads}); the longest a slot had shown it {longest:.0f} ms; "
         f"{last['standin_slots']:.0f} slots showed it at the span's end ({slots})"
-    ]
+    ] + standin_cause_lines(rows, span)
+
+
+def standin_cause_lines(rows, span):
+    """The report's line on why slots showed the grey stand-in, from a framelog's rows in the span: for each
+    cause that had a slot at some window's end, the slots it had at a window's end (the mean of the windows,
+    each counted once: a level, not per frame, and the most of any window) and the age of the oldest slot of
+    that cause (the most of any window). None of a build before these columns; said so of a build that does
+    not count them (slots showed the stand-in and no cause has one)."""
+    if not rows or any(name not in rows[0] for name in STANDIN_CAUSE_COLUMNS):
+        return []
+    parts = []
+    for cause in STANDIN_CAUSES:
+        slots = [row[f"standin_cause_{cause}"] for row in rows]
+        if max(slots) > 0:
+            oldest = max(row[f"standin_cause_{cause}_ms"] for row in rows)
+            parts.append(f"{cause} {sum(slots) / len(slots):.1f} (most {max(slots):.0f}, oldest {oldest:.0f} ms)")
+    if parts:
+        return [f"stand-ins by cause ({span}): slots that showed it at a window's end, " + "; ".join(parts)]
+    if any(row.get("standin_slots", 0) > 0 for row in rows):
+        return [f"stand-ins by cause ({span}): not counted (a diagnostics build counts them)"]
+    return [f"stand-ins by cause ({span}): no slot showed it at a window's end"]
 
 
 # The span of the report's lines per frame: the minute a playtest run ends with.
