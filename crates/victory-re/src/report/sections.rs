@@ -155,19 +155,31 @@ pub fn gap(
         table.row(row);
         let mut row = vec![Cell::text("Link bytes a frame, each way")];
         if has_access {
-            // (Bytes back are in no record: see the paragraph under the table.)
-            let each = |up: f64, back: &str| Cell {
-                text: format!("{} to the card; back: {back}", bytes(up as i128)),
-                sort: Some(up),
+            // (Bytes back: where a session's recorder counted them; see the paragraph under the table.)
+            let each = |up: f64, back: Option<f64>, unknown: &str| Cell {
+                text: format!(
+                    "{} to the card; back: {}",
+                    bytes(up as i128),
+                    back.map_or(unknown.to_owned(), |b| bytes(b as i128))
+                ),
+                sort: Some(up + back.unwrap_or(0.0)),
                 basis: None,
             };
-            row.push(each(gap.up.0, "not recorded").on(Basis::Measured));
-            row.push(each(gap.up.1, "not recorded").on(Basis::Derived));
-            row.push(each(gap.up.0 - gap.up.1, "not known").on(Basis::Derived));
+            let back = gap.back;
+            row.push(each(gap.up.0, back.map(|b| b.0), "not recorded").on(Basis::Measured));
+            row.push(each(gap.up.1, back.map(|b| b.1), "not recorded").on(Basis::Derived));
+            row.push(
+                each(gap.up.0 - gap.up.1, back.map(|b| b.0 - b.1), "not known").on(Basis::Derived),
+            );
         } else {
             row.extend(absent("no Access records"));
         }
-        row.push(top(&|s| s.link_up as f64));
+        // (Bytes a frame, both ways; the bytes back are over the frames of the sessions that counted them.)
+        let per = data.per_frame();
+        let back_frames = data.link_back.as_ref().map_or(1.0, |l| l.frames.max(1) as f64);
+        row.push(top(&|s| {
+            s.link_up as f64 / per + s.link_back as f64 / back_frames
+        }));
         table.row(row);
     }
     section.table(table);
@@ -182,16 +194,40 @@ pub fn gap(
         data.per_words()
     ));
     if has_access {
-        section.text(format!(
-            "Bytes back over the link are not recorded. What a landing records is the span the submissions \
-             declared for shader writes: {} a frame for copies in the card's memory (m), of which {} is in \
-             areas the title was seen to consume (d). The card compares that span itself, and only the pieces \
-             its compare flags are fetched; no record counts those. So the span is shown as a span (section \
-             9), and is in no link figure and no score. A record of the bytes of the pieces fetched, per chunk \
-             and frame, would measure the link back.",
+        let span = format!(
+            "What a landing records is the span the submissions declared for shader writes: {} a frame for \
+             copies in the card's memory (m), of which {} is in areas the title was seen to consume (d). The \
+             card compares that span itself, and only the pieces its compare flags are fetched. So the span \
+             is shown as a span (section 9), and is in no link figure and no score.",
             bytes(gap.span_back.0 as i128),
             bytes(gap.span_back.1 as i128)
-        ));
+        );
+        match &data.link_back {
+            None => section.text(format!(
+                "Bytes back over the link are not recorded in these sessions. {span} A session recorded by a \
+                 diagnostics build that counts the link back (ReadBack records of the kind link back) gives \
+                 the figure: these recordings were made before the recorder counted it."
+            )),
+            Some(counted) => section.text(format!(
+                "Bytes back over the link (m): what the layer copied from the card's memory into PC memory, \
+                 by chunk and frame (ReadBack records of the kind link back), over the {} frames of the {} of \
+                 {} sessions whose recorder counted them{}. In it: the pieces of copies in the card's memory \
+                 that a landing fetched, textures and targets read back for the title, and compares read \
+                 through a BAR window. Not in it: what shaders write straight into copies the layer holds in \
+                 PC memory (the card writes there itself; no copy of ours moves them), and the compare's own \
+                 results. Its target: the bytes of areas the title was seen to consume, of areas with no \
+                 placement, and those that lie in no chunk. {span}",
+                counted.frames,
+                counted.sessions,
+                data.inputs.sessions.len(),
+                if counted.sessions < data.inputs.sessions.len() {
+                    " (the other sessions were recorded before the recorder counted them: \"not recorded\" \
+                     for those, and they are in no link-back figure)"
+                } else {
+                    ""
+                }
+            )),
+        }
     }
     let mut table = Table::new(
         "The first steps, and the evidence still missing before each is safe",
@@ -1322,6 +1358,16 @@ fn classes(data: &Data) -> Section {
 fn card_could_do(data: &Data) -> Section {
     let mut section = Section::new("4. What the card could do that the processor does now");
     let frames = data.per_frame();
+    if let Some(counted) = &data.link_back {
+        section.text(format!(
+            "Copied from the card's memory into PC memory over the link: {} a frame (m), over the {} frames \
+             of the sessions whose recorder counted it ({} of them; ReadBack records of the kind link back). \
+             The card-side alternative: a deferred read-back (class 4), only when the title reads.",
+            bytes((counted.total as f64 / counted.frames.max(1) as f64) as i128),
+            counted.frames,
+            counted.sessions
+        ));
+    }
     let mut sums = [0u64; 5];
     let (mut span_card, mut landed_pc) = (0u64, 0u64);
     for key in data.verdicts.keys.keys() {
@@ -1847,6 +1893,8 @@ fn read_backs(data: &Data) -> Section {
             why,
         } = *record
             && data.in_world(s, frame)
+            // (A count of link bytes is not a landing: `Data::link_back` holds those.)
+            && why != crate::ReadBackWhy::LinkBack
             && let Some(key) = data.key_of(s, chunk.0)
         {
             let back = backs.entry(key).or_default();
@@ -1875,7 +1923,7 @@ fn read_backs(data: &Data) -> Section {
             "Read-backs (m)",
             "Span handed back a frame, relay (m)",
             "Bytes merged a frame, in step (m)",
-            "Bytes over the link a frame",
+            "Bytes over the link a frame (m)",
             "Ranges landed (m)",
             "Relay / texture back / sync (m)",
             "Shader writes declared a frame (m)",
@@ -1894,6 +1942,9 @@ fn read_backs(data: &Data) -> Section {
             .filter(|k| data.amount(**k).shader_written > 0 || data.amount(**k).fetched > 0)
             .copied(),
     );
+    if let Some(counted) = &data.link_back {
+        keys.extend(counted.bytes.iter().filter(|(_, n)| **n > 0).filter_map(|(area, _)| *area));
+    }
     let mut unconsumed = Vec::new();
     for key in keys.into_iter().take(MOST_ROWS) {
         let empty = Back::default();
@@ -1916,7 +1967,12 @@ fn read_backs(data: &Data) -> Section {
                 (back.size[crate::ReadBackWhy::Relay as usize].max(a.fetched) as f64 / frames) as i128,
             ),
             Cell::bytes((back.size[crate::ReadBackWhy::Sync as usize] as f64 / frames) as i128),
-            Cell::text("not recorded"),
+            match &data.link_back {
+                Some(counted) => {
+                    Cell::bytes((counted.of(key) as f64 / counted.frames.max(1) as f64) as i128)
+                }
+                None => Cell::text("not recorded"),
+            },
             Cell::count(back.pieces),
             Cell::text(format!(
                 "{} / {} / {}",
@@ -1938,8 +1994,10 @@ fn read_backs(data: &Data) -> Section {
         "A relay landing hands back the span the submissions declared for shader writes: a copy in the card's \
          memory is compared there, and only the pieces the compare flags cross the link; a copy in PC memory \
          is looked through where it is. The span is what was compared, an upper bound on what a landing can \
-         change, and not link traffic: the bytes fetched are in no record. A landing in step with its \
-         submission records the bytes that differed and were put into title memory.",
+         change, and not link traffic. The bytes over the link are what the layer copied from the card's \
+         memory into PC memory for the area (ReadBack records of the kind link back), over the frames of \
+         the sessions whose recorder counted them; \"not recorded\" where none did. A landing in step with \
+         its submission records the bytes that differed and were put into title memory.",
     );
     if !unconsumed.is_empty() {
         section.text(format!(
@@ -2252,6 +2310,7 @@ fn recommendations(data: &Data, steps: &[Step], link: &Link) -> Section {
             "Processor time removed a frame (d)",
             "Card work of ours removed",
             "Link bytes a frame, to the card (d)",
+            "Link bytes a frame, back (d)",
             "Span no longer handed back a frame (d)",
             "Evidence (m)",
             "Still unproved",
@@ -2276,6 +2335,12 @@ fn recommendations(data: &Data, steps: &[Step], link: &Link) -> Section {
                 step.own_work.clone()
             }),
             Cell::bytes((step.link_up as f64 / frames) as i128),
+            match &data.link_back {
+                Some(counted) => {
+                    Cell::bytes((step.link_back as f64 / counted.frames.max(1) as f64) as i128)
+                }
+                None => Cell::text("not recorded"),
+            },
             Cell::bytes((step.span_back as f64 / frames) as i128),
             Cell::text(&step.evidence),
             Cell::text(&step.unproved),
@@ -2317,8 +2382,8 @@ fn recommendations(data: &Data, steps: &[Step], link: &Link) -> Section {
     section.text(format!(
         "Totals over every step: card memory {}, PC memory {}, processor time {} a frame, link bytes {} to \
          the card a frame (of {} today), and {} a frame of span no longer handed back for comparing (of {} \
-         today; a span, not link bytes: section 9). These are quantities the records support: bytes, \
-         counts, card memory. Nothing here predicts a frame rate.",
+         today; a span, not link bytes: section 9). Link bytes back: {}. These are quantities the records \
+         support: bytes, counts, card memory. Nothing here predicts a frame rate.",
         bytes(steps.iter().map(|s| s.card).sum()),
         bytes(steps.iter().map(|s| s.pc).sum()),
         ms(steps.iter().map(|s| s.nanos.iter().sum::<u64>()).sum::<u64>() as f64 / frames),
@@ -2326,6 +2391,16 @@ fn recommendations(data: &Data, steps: &[Step], link: &Link) -> Section {
         bytes((link.up as f64 / frames) as i128),
         bytes((steps.iter().map(|s| s.span_back).sum::<u64>() as f64 / frames) as i128),
         bytes((link.span_back as f64 / frames) as i128),
+        match link.back {
+            Some(back) => format!(
+                "{} a frame (of {} today)",
+                bytes(
+                    (steps.iter().map(|s| s.link_back).sum::<u64>() as f64 / back.frames as f64) as i128
+                ),
+                bytes((back.bytes as f64 / back.frames as f64) as i128)
+            ),
+            None => "not recorded".to_owned(),
+        },
     ));
     section
 }

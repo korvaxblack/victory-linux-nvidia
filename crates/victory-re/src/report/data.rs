@@ -615,6 +615,25 @@ pub struct Reading {
     pub containers_alone: bool,
 }
 
+/// The bytes the layer copied from the card's memory into PC memory (ReadBack records of the kind link back),
+/// over the frames the per-frame figures are over, of the sessions whose recorder counted them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkBack {
+    /// The sessions that hold such records, and the frames of theirs the per-frame figures are over: what a
+    /// link-back figure "a frame" divides by.
+    pub sessions: usize,
+    pub frames: u64,
+    /// By area (`None`: bytes that lie in no chunk), and all of them.
+    pub bytes: BTreeMap<AreaKey, u64>,
+    pub total: u64,
+}
+
+impl LinkBack {
+    pub fn of(&self, key: ContextKey) -> u64 {
+        self.bytes.get(&Some(key)).copied().unwrap_or(0)
+    }
+}
+
 /// The inputs with what every section shares worked out once.
 pub struct Data<'a> {
     pub inputs: &'a Inputs,
@@ -634,6 +653,9 @@ pub struct Data<'a> {
     /// Each key's Access sums over the frames the per-frame figures are over ([`Data::amount`]).
     amounts: BTreeMap<ContextKey, Evidence>,
     nothing: Evidence,
+    /// What crossed the link back, where a session's recorder counted it (`None`: no session's did; a
+    /// recording made before the recorder counted it holds no such record).
+    pub link_back: Option<LinkBack>,
     /// Every session's chunks by id.
     pub chunks: Vec<HashMap<u32, ChunkInfo>>,
     /// Keys the card uses through other areas: an area inside one of their chunks is read or shader-written
@@ -774,10 +796,54 @@ impl<'a> Data<'a> {
                 amounts.entry(key).or_default().merge(&evidence);
             }
         }
+        // What crossed the link back, of the sessions that counted it.
+        let mut link_back: Option<LinkBack> = None;
+        for (s, session) in inputs.sessions.iter().enumerate() {
+            let records = &session.file.records;
+            let is = |r: &Record| {
+                matches!(r, Record::ReadBack { why: crate::ReadBackWhy::LinkBack, .. })
+            };
+            if !records.iter().any(is) {
+                continue;
+            }
+            let keep = |frame: u32| {
+                world[s]
+                    .as_ref()
+                    .is_none_or(|w| w.get(frame as usize) == Some(&true))
+            };
+            let sum = link_back.get_or_insert_with(LinkBack::default);
+            sum.sessions += 1;
+            sum.frames += match &world[s] {
+                Some(frames) => frames.iter().filter(|w| **w).count() as u64,
+                None => {
+                    let counted = records
+                        .iter()
+                        .filter(|r| matches!(r, Record::Frame { .. }))
+                        .count() as u64;
+                    if counted > 0 { counted } else { span(records).max(1) }
+                }
+            };
+            for record in records {
+                if let Record::ReadBack {
+                    chunk,
+                    frame,
+                    bytes,
+                    why: crate::ReadBackWhy::LinkBack,
+                    ..
+                } = *record
+                    && keep(frame)
+                {
+                    let area = chunks[s].get(&chunk.0).map(|c| c.key);
+                    *sum.bytes.entry(area).or_default() += u64::from(bytes);
+                    sum.total += u64::from(bytes);
+                }
+            }
+        }
         Data {
             inputs,
             verdicts,
             snapshot,
+            link_back,
             frames,
             frames_measured: counted > 0,
             world_frames: if world_only { in_world } else { frames },

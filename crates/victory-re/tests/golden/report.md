@@ -17,11 +17,11 @@ The end state: the title fits the card at low VRAM and the processor does only t
 | Card memory | 20.50 GiB (m) | 14.50 GiB (d) | 6.00 GiB (d) | 1. place area 0000000000000033 as class 5 (not read by the card); 2. place area 0000000000000011 (streamed textures) as class 1 (card-only) |
 | PC memory | 23.00 GiB (d) | 1.00 GiB (d) | 22.00 GiB (d) | 1. place area 0000000000000011 (streamed textures) as class 1 (card-only); 2. place area 0000000000000022 as class 2 (CPU writes, card reads); 3. place area 0000000000000044 as class 4 (shader writes or card reads, CPU reads at few sites) |
 | Processor time a frame (every thread group, over the frames each Thread row spans) | 11.000 ms (m) | 10.177 ms (d) | 0.823 ms (d) | 1. place area 0000000000000022 as class 2 (CPU writes, card reads); 2. place area 0000000000000011 (streamed textures) as class 1 (card-only) |
-| Link bytes a frame, each way | 65.92 KiB to the card; back: not recorded (m) | 33.37 KiB to the card; back: not recorded (d) | 32.55 KiB to the card; back: not known (d) | 1. place area 0000000000000011 (streamed textures) as class 1 (card-only) |
+| Link bytes a frame, each way | 65.92 KiB to the card; back: 384 B (m) | 33.37 KiB to the card; back: 384 B (d) | 32.55 KiB to the card; back: 0 B (d) | 1. place area 0000000000000011 (streamed textures) as class 1 (card-only) |
 
 (m): measured, read off the records. (d): derived from them by the rules each section states. Every figure rests on 2 sessions. A figure "a frame" is a sum over the 12 in-world frames (1000 draws or more; of 14 Frame records), divided by their number: the records of other frames (loading screens, menus, the title screen) are in no per-frame figure. The processor's target is the title's own work plus the layer's floor (translation of its list calls, sends of the writes it really makes). The link's target is the bytes the title's processor newly wrote and the card read, once.
 
-Bytes back over the link are not recorded. What a landing records is the span the submissions declared for shader writes: 512 B a frame for copies in the card's memory (m), of which 512 B is in areas the title was seen to consume (d). The card compares that span itself, and only the pieces its compare flags are fetched; no record counts those. So the span is shown as a span (section 9), and is in no link figure and no score. A record of the bytes of the pieces fetched, per chunk and frame, would measure the link back.
+Bytes back over the link (m): what the layer copied from the card's memory into PC memory, by chunk and frame (ReadBack records of the kind link back), over the 8 frames of the 1 of 2 sessions whose recorder counted them (the other sessions were recorded before the recorder counted them: "not recorded" for those, and they are in no link-back figure). In it: the pieces of copies in the card's memory that a landing fetched, textures and targets read back for the title, and compares read through a BAR window. Not in it: what shaders write straight into copies the layer holds in PC memory (the card writes there itself; no copy of ours moves them), and the compare's own results. Its target: the bytes of areas the title was seen to consume, of areas with no placement, and those that lie in no chunk. What a landing records is the span the submissions declared for shader writes: 512 B a frame for copies in the card's memory (m), of which 512 B is in areas the title was seen to consume (d). The card compares that span itself, and only the pieces its compare flags are fetched. So the span is shown as a span (section 9), and is in no link figure and no score.
 
 **The first steps, and the evidence still missing before each is safe**
 
@@ -207,7 +207,7 @@ Which of ours can go is the last column: by a placement (sends, compares and ali
 
 | Session | Build | Console profile | Build kind | Spot | Scene | Frames (m) | Load / play / cutscene (d) | Records (m) | Dropped by a full queue (m) | Skipped (unknown to this reader) (m) | Cut-short tail (m) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| re-memory.vre | abababababababababababababababab | larger console | diagnostics | spot one | day | 10 | 2 / 8 / 0 | 50 | 0 | 0 | none |
+| re-memory.vre | abababababababababababababababab | larger console | diagnostics | spot one | day | 10 | 2 / 8 / 0 | 62 | 0 | 0 | none |
 | re-frames.vre | abababababababababababababababab | larger console | diagnostics | spot two | - | 4 | 0 / 4 / 0 | 48 | 5 | 0 | none |
 
 7 keys were seen; 1 of them in every session. A key is trusted by default when it is seen in each of at least four sessions covering two world spots, one interior, one cutscene and one loading transition.
@@ -269,6 +269,8 @@ The address span is the lengths of every instance's range over every session, su
 | 0000000000000011 (streamed textures) | 1 (card-only) | 1 | 1 | 3 | its class rests on no processor read being seen, and the watch did not look: a session with VICTORY_RE_READ_FORCE=1 on this key, or a perf mem join, confirms it |
 
 ## 4. What the card could do that the processor does now
+
+Copied from the card's memory into PC memory over the link: 384 B a frame (m), over the 8 frames of the sessions whose recorder counted it (1 of them; ReadBack records of the kind link back). The card-side alternative: a deferred read-back (class 4), only when the title reads.
 
 **Bytes the processor handles a frame, by mechanism**
 
@@ -369,11 +371,11 @@ The worst hop by its 95th percentile: uploaded to shown (15.000 ms).
 
 *Built from: ReadBack, Access (shader writes, the span handed back, the fetch and landing time), ReadFault and AccessSample (who reads); over the 12 in-world frames (1000 draws or more; of 14 Frame records).*
 
-| Area | Class (d) | Read-backs (m) | Span handed back a frame, relay (m) | Bytes merged a frame, in step (m) | Bytes over the link a frame | Ranges landed (m) | Relay / texture back / sync (m) | Shader writes declared a frame (m) | Fetch and landing time a frame (m) | Reading sites (m) | Median time from landing to the first read (m) | Seen consumed (m) |
+| Area | Class (d) | Read-backs (m) | Span handed back a frame, relay (m) | Bytes merged a frame, in step (m) | Bytes over the link a frame (m) | Ranges landed (m) | Relay / texture back / sync (m) | Shader writes declared a frame (m) | Fetch and landing time a frame (m) | Reading sites (m) | Median time from landing to the first read (m) | Seen consumed (m) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 0000000000000044 | 4 (shader writes or card reads, CPU reads at few sites) | 2 | 512 B | 0 B | not recorded | 3 | 2 / 0 / 0 | 682 B | 0.050 ms | 1 | 2.000 ms | yes |
+| 0000000000000044 | 4 (shader writes or card reads, CPU reads at few sites) | 2 | 512 B | 0 B | 384 B | 3 | 2 / 0 / 0 | 682 B | 0.050 ms | 1 | 2.000 ms | yes |
 
-A relay landing hands back the span the submissions declared for shader writes: a copy in the card's memory is compared there, and only the pieces the compare flags cross the link; a copy in PC memory is looked through where it is. The span is what was compared, an upper bound on what a landing can change, and not link traffic: the bytes fetched are in no record. A landing in step with its submission records the bytes that differed and were put into title memory.
+A relay landing hands back the span the submissions declared for shader writes: a copy in the card's memory is compared there, and only the pieces the compare flags cross the link; a copy in PC memory is looked through where it is. The span is what was compared, an upper bound on what a landing can change, and not link traffic. The bytes over the link are what the layer copied from the card's memory into PC memory for the area (ReadBack records of the kind link back), over the frames of the sessions whose recorder counted them; "not recorded" where none did. A landing in step with its submission records the bytes that differed and were put into title memory.
 
 ## 10. The frame's structure
 
@@ -439,14 +441,14 @@ A relay landing hands back the span the submissions declared for shader writes: 
 
 *Built from: the memory ledger, the processor ledger, the GPU ledger, Access sums (over the 12 in-world frames (1000 draws or more; of 14 Frame records)), the classifier; steps that make no resource worse first, then those that grow one; each group by what it frees.*
 
-| Rank | Change | Card memory freed (d) | PC memory freed (d) | Processor time removed a frame (d) | Card work of ours removed | Link bytes a frame, to the card (d) | Span no longer handed back a frame (d) | Evidence (m) | Still unproved | Makes worse (d) | Freed: its shares of what all candidate steps free, summed over the four resources (d) |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | place area 0000000000000011 (streamed textures) as class 1 (card-only) | 2.00 GiB | 16.00 GiB | 0.323 ms | its sends, compares and alias copies | 32.55 KiB | 0 B | 2 instances, 2 chunk-frames, 2 of 2 sessions | a read-watch on this key (no fault or sample names it); seen in 2 of the 4 sessions a trusted key asks for | nothing | 2.45 |
-| 2 | place area 0000000000000022 as class 2 (CPU writes, card reads) | 0 B | 5.00 GiB | 0.500 ms | its sends, compares and alias copies | 0 B | 0 B | 1 instances, 4 chunk-frames, 1 of 2 sessions | seen in 1 of the 4 sessions a trusted key asks for | nothing | 0.83 |
-| 3 | place area 0000000000000033 as class 5 (not read by the card) | 4.00 GiB | 0 B | 0.000 ms | its card copy and the sends that fill it | 0 B | 0 B | 1 instances, 0 chunk-frames, 1 of 2 sessions | a read-watch on this key (no fault or sample names it); seen in 1 of the 4 sessions a trusted key asks for | nothing | 0.67 |
-| 4 | place area 0000000000000044 as class 4 (shader writes or card reads, CPU reads at few sites) | 0 B | 1.00 GiB | 0.000 ms | its sends and compares | 0 B | 0 B | 1 instances, 2 chunk-frames, 1 of 2 sessions | seen in 1 of the 4 sessions a trusted key asks for | nothing | 0.05 |
-| 5 | drop our redundant waits and transitions in pass 000000000000b2b2 | 0 B | 0 B | 0.000 ms | 2 waits and transitions of ours | 0 B | 0 B | the hazard interpreter over 2 recorded frames | the replay proof (--prune-check) on a captured frame | nothing | 0.00 |
-| 6 | drop the clamps for producer program 0000000000000d15 | 0 B | 0 B | 0.000 ms | 2 clamp passes | 0 B | 0 B | 2 executions, the clamp changed no value in 2 | that the producer's values are bounded in every scene | nothing | 0.00 |
+| Rank | Change | Card memory freed (d) | PC memory freed (d) | Processor time removed a frame (d) | Card work of ours removed | Link bytes a frame, to the card (d) | Link bytes a frame, back (d) | Span no longer handed back a frame (d) | Evidence (m) | Still unproved | Makes worse (d) | Freed: its shares of what all candidate steps free, summed over the four resources (d) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | place area 0000000000000011 (streamed textures) as class 1 (card-only) | 2.00 GiB | 16.00 GiB | 0.323 ms | its sends, compares and alias copies | 32.55 KiB | 0 B | 0 B | 2 instances, 2 chunk-frames, 2 of 2 sessions | a read-watch on this key (no fault or sample names it); seen in 2 of the 4 sessions a trusted key asks for | nothing | 2.45 |
+| 2 | place area 0000000000000022 as class 2 (CPU writes, card reads) | 0 B | 5.00 GiB | 0.500 ms | its sends, compares and alias copies | 0 B | 0 B | 0 B | 1 instances, 4 chunk-frames, 1 of 2 sessions | seen in 1 of the 4 sessions a trusted key asks for | nothing | 0.83 |
+| 3 | place area 0000000000000033 as class 5 (not read by the card) | 4.00 GiB | 0 B | 0.000 ms | its card copy and the sends that fill it | 0 B | 0 B | 0 B | 1 instances, 0 chunk-frames, 1 of 2 sessions | a read-watch on this key (no fault or sample names it); seen in 1 of the 4 sessions a trusted key asks for | nothing | 0.67 |
+| 4 | place area 0000000000000044 as class 4 (shader writes or card reads, CPU reads at few sites) | 0 B | 1.00 GiB | 0.000 ms | its sends and compares | 0 B | 0 B | 0 B | 1 instances, 2 chunk-frames, 1 of 2 sessions | seen in 1 of the 4 sessions a trusted key asks for | nothing | 0.05 |
+| 5 | drop our redundant waits and transitions in pass 000000000000b2b2 | 0 B | 0 B | 0.000 ms | 2 waits and transitions of ours | 0 B | 0 B | 0 B | the hazard interpreter over 2 recorded frames | the replay proof (--prune-check) on a captured frame | nothing | 0.00 |
+| 6 | drop the clamps for producer program 0000000000000d15 | 0 B | 0 B | 0.000 ms | 2 clamp passes | 0 B | 0 B | 0 B | 2 executions, the clamp changed no value in 2 | that the producer's values are bounded in every scene | nothing | 0.00 |
 
 A negative figure is a resource the step grows (a placement moves an area's own bytes from PC memory onto the card). It is named under "Makes worse", it adds nothing to the step's score, and a step that grows any resource is ranked after every step that grows none: a gain in one resource never offsets a loss in another.
 
@@ -456,7 +458,7 @@ A negative figure is a resource the step grows (a placement moves an area's own 
 
 **Absent.** none: no placement alone grows card memory past the card's size
 
-Totals over every step: card memory 6.00 GiB, PC memory 22.00 GiB, processor time 0.823 ms a frame, link bytes 32.55 KiB to the card a frame (of 65.92 KiB today), and 0 B a frame of span no longer handed back for comparing (of 512 B today; a span, not link bytes: section 9). These are quantities the records support: bytes, counts, card memory. Nothing here predicts a frame rate.
+Totals over every step: card memory 6.00 GiB, PC memory 22.00 GiB, processor time 0.823 ms a frame, link bytes 32.55 KiB to the card a frame (of 65.92 KiB today), and 0 B a frame of span no longer handed back for comparing (of 512 B today; a span, not link bytes: section 9). Link bytes back: 0 B a frame (of 384 B today). These are quantities the records support: bytes, counts, card memory. Nothing here predicts a frame rate.
 
 ## 16. Open questions for the static pass
 

@@ -544,7 +544,23 @@ fn frame_records() -> Vec<Record> {
 
 /// Everything a report can be given, all of it synthetic.
 fn full_inputs() -> Inputs {
-    let memory = session("re-memory.vre", memory_records());
+    let mut memory = session("re-memory.vre", memory_records());
+    // The memory session's recorder counted the link back: 1,024 and 2,048 bytes of area 44's span were
+    // fetched in frames 4 and 5, and nothing that lies in no chunk. (The frame session's did not.)
+    for frame in 0..10 {
+        let link = |chunk: u32, bytes: u32| Record::ReadBack {
+            chunk: ChunkId(chunk),
+            frame,
+            time_us: u64::from(frame) * 16_000 + 600,
+            bytes,
+            pieces: 1,
+            why: ReadBackWhy::LinkBack,
+        };
+        memory.file.records.push(link(0, 0));
+        if frame == 4 || frame == 5 {
+            memory.file.records.push(link(4, 1024 * (frame - 3)));
+        }
+    }
     let mut frames = session("re-frames.vre", frame_records());
     frames.spot = "spot two".into();
     frames.scene = String::new();
@@ -813,7 +829,8 @@ fn the_ledgers_add_up() {
             up: 810_000,
             up_target: 400_000 + 10_000,
             span_back: 6144,
-            span_back_target: 6144
+            span_back_target: 6144,
+            back: None,
         }
     );
     assert!(steps.iter().all(|s| s.span_back == 0));
