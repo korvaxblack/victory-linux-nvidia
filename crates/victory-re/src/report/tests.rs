@@ -655,7 +655,9 @@ fn the_ledgers_add_up() {
             Class::ShaderWritesCpuReads,
             [GIB, MIB, GIB],
             Some((2 * GIB + MIB) as f64 / GIB as f64),
-            [GIB + MIB, GIB, 4096, GIB],
+            // Its read-back window: the largest span handed back in one frame, 4,096 bytes from its copy in
+            // the card's memory and 4,096 from the one in PC memory (frame 5).
+            [GIB + MIB, GIB, 8192, GIB],
         ),
         (
             Some(0x55),
@@ -713,7 +715,7 @@ fn the_ledgers_add_up() {
     // The totals are the rows' sums, and the numbers worked by hand.
     assert_eq!(memory.pc_today, 27 * GIB + MIB);
     assert_eq!(memory.card_today, 20 * GIB + GIB / 2);
-    assert_eq!(memory.pc_target, 5 * GIB + 4096);
+    assert_eq!(memory.pc_target, 5 * GIB + 8192);
     assert_eq!(memory.card_target, 14 * GIB + GIB / 2);
     assert_eq!(
         memory.rows.iter().map(|r| r.pc_today).sum::<u64>(),
@@ -791,19 +793,21 @@ fn the_ledgers_add_up() {
         processor.removable_total()
     );
     // Link bytes, over the eight in-world frames (2 to 9; frames 0 and 1 are recorded as load): 400,000 +
-    // 4 x 100,000 + 10,000 sent, 6,144 fetched. The target: 11 wrote nothing in those frames (its 4,096 bytes
-    // were written while loading), so it sends nothing; 22 sends what it wrote (all of it); 55, mixed, as
-    // today; 44's fetches are consumed.
+    // 4 x 100,000 + 10,000 sent. The target: 11 wrote nothing in those frames (its 4,096 bytes were written
+    // while loading), so it sends nothing; 22 sends what it wrote (all of it); 55, mixed, as today. Back: a
+    // span of 6,144 bytes was handed back from 44's copy in the card's memory, and 44 is consumed; the span is
+    // no link figure.
     assert_eq!((data.world_frames, data.world_only), (8, true));
     assert_eq!(
         link,
         ledger::Link {
             up: 810_000,
-            down: 6144,
             up_target: 400_000 + 10_000,
-            down_target: 6144
+            span_back: 6144,
+            span_back_target: 6144
         }
     );
+    assert!(steps.iter().all(|s| s.span_back == 0));
     assert_eq!(
         steps.iter().map(|s| s.link_up).sum::<u64>(),
         link.up - link.up_target
@@ -828,7 +832,10 @@ fn the_ledgers_add_up() {
     // A frame: an eighth of the sums (10,575,000 ns spent, 700,000 of it staying).
     assert_eq!(gap.cpu, (1_321_875.0, 87_500.0));
     assert!(!gap.cpu_from_threads);
-    assert_eq!((gap.up, gap.down), ((101_250.0, 51_250.0), (768.0, 768.0)));
+    assert_eq!(
+        (gap.up, gap.span_back),
+        ((101_250.0, 51_250.0), (768.0, 768.0))
+    );
     // And the report shows them: the gap table's cells are those totals as the ledger's own tables print them.
     let doc = build(&inputs);
     let gap_cells = cells_of(&doc, "The end-state gap", 0);
@@ -848,7 +855,14 @@ fn the_ledgers_add_up() {
         gap_cells[2][1..4],
         ["1.322 ms (m)", "0.087 ms (d)", "1.234 ms (d)"]
     );
-    assert_eq!(gap_cells[3][1], "98.88 KiB to the card, 768 B back (m)");
+    assert_eq!(
+        gap_cells[3][1..4],
+        [
+            "98.88 KiB to the card; back: not recorded (m)",
+            "50.05 KiB to the card; back: not recorded (d)",
+            "48.83 KiB to the card; back: not known (d)"
+        ]
+    );
     let totals = cells_of(&doc, "The memory ledger", 1);
     assert_eq!(totals[1][1..4], ["20.50 GiB", "14.50 GiB", "6.00 GiB"]);
     assert_eq!(
@@ -1086,8 +1100,8 @@ fn the_sections_figures_are_the_records() {
     // Read-backs: area 44, two of them, read 2 ms after the first landed.
     let backs = cells_of(&doc, "9. Read-backs", 0);
     assert_eq!(backs[0][2], "2");
-    assert_eq!(backs[0][8], "2.000 ms");
-    assert_eq!(backs[0][9], "yes");
+    assert_eq!(backs[0][11], "2.000 ms");
+    assert_eq!(backs[0][12], "yes");
     // Indirect arguments, contradictions, coverage, the frame's structure, the steps.
     assert_eq!(
         cells_of(&doc, "12. Indirect", 0)[0][..3],

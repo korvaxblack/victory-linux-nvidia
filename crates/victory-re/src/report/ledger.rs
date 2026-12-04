@@ -103,17 +103,19 @@ pub struct Memory {
 /// The memory ledger of the reference frame.
 ///
 /// **Stored-once targets.** An area of classes 1 to 3 is held once, on the card; of class 5 once, in PC memory;
-/// of class 4 on the card with a read-back window in PC memory (the most bytes that landed in it in one frame).
+/// of class 4 on the card with a read-back window in PC memory (the largest span handed back to it in one frame).
 /// A mixed or unknown area, the key 0 and host-only objects stay as today. An area that lies inside another
 /// chunk keeps its title bytes in that chunk's row: its own row counts only its copies.
 pub fn memory(data: &Data) -> Memory {
-    // The most bytes that landed in an area in one frame.
+    // The largest span handed back to an area in one frame: from its copies in the card's memory (Access
+    // `fetched_bytes`) and from those in PC memory (`landed_bytes`); a copy is in one or the other.
     let mut landed: HashMap<(usize, u32, ContextKey), u64> = HashMap::new();
     for (s, record) in data.records() {
         if let Record::Access(a) = record
             && let Some(key) = data.key_of(s, a.chunk.0)
         {
-            *landed.entry((s, a.frame, key)).or_default() += u64::from(a.landed_bytes);
+            *landed.entry((s, a.frame, key)).or_default() +=
+                u64::from(a.landed_bytes) + u64::from(a.fetched_bytes);
         }
     }
     let mut window: BTreeMap<ContextKey, u64> = BTreeMap::new();
@@ -377,24 +379,32 @@ pub struct Step {
     /// Card work of ours that goes, in words, and how many pieces of it were counted.
     pub own_work: String,
     pub own_count: u64,
-    /// Link bytes that stop moving: to the card, and back.
+    /// Link bytes that stop moving to the card.
     pub link_up: u64,
-    pub link_down: u64,
+    /// The span that is no longer handed back from copies in the card's memory ([`Link::span_back`]): what the
+    /// card stops comparing. Not link bytes, and not in the score.
+    pub span_back: u64,
     pub evidence: String,
     pub unproved: String,
-    /// How much of the end-state gap it closes: the sum, over the four resources, of the share of that
-    /// resource's gap.
+    /// How much of the end-state gap it closes: the sum, over the four resources (card memory, PC memory,
+    /// processor time, link bytes to the card), of the share of that resource's gap.
     pub score: f64,
 }
 
-/// Link bytes over the frames the per-frame figures are over: sent to the card and fetched back, today and
-/// under the target.
+/// The link, over the frames the per-frame figures are over: bytes sent to the card, today and under the
+/// target; and the span handed back from copies in the card's memory (Access `fetched_bytes`), today and what
+/// of it the title was seen to consume.
+///
+/// **Bytes back over the link are not recorded.** A relay landing records the ranges the flights declared
+/// (`victory_gpu::re_mem::relay_landed`); the card compares them, and only the pieces its compare flags are
+/// fetched (`Host::relay_card_back`). The span is what is compared, so it is shown as a span and is in no
+/// link figure and no score.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Link {
     pub up: u64,
-    pub down: u64,
     pub up_target: u64,
-    pub down_target: u64,
+    pub span_back: u64,
+    pub span_back_target: u64,
 }
 
 /// One producer program of indirect arguments.
@@ -451,7 +461,7 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
             verdict.class
         };
         link.up += a.sent;
-        link.down += a.fetched;
+        link.span_back += a.fetched;
         // To the card: what the processor newly wrote and the card read, once. Back: what the title consumed.
         let written = a.cpu_written_at_creation + a.cpu_written_after + a.storage_written;
         let up_target = match class {
@@ -460,13 +470,13 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
             _ => a.sent.min(written),
         };
         let consumed = e.cpu_reads();
-        let down_target = if class == Class::CardOnly || (class != Class::Unknown && !consumed) {
+        let back_target = if class == Class::CardOnly || (class != Class::Unknown && !consumed) {
             0
         } else {
             a.fetched
         };
         link.up_target += up_target;
-        link.down_target += down_target;
+        link.span_back_target += back_target;
         let mut missing = Vec::new();
         if !read_watch {
             missing.push("a read-watch or perf mem session (none in these inputs)".to_owned());
@@ -496,7 +506,7 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
                 steps.push(Step {
                     what: format!("defer the read-back of area {}", data.name(Some(key))),
                     nanos,
-                    link_down: a.fetched,
+                    span_back: a.fetched,
                     evidence,
                     unproved: missing.join("; "),
                     ..Step::default()
@@ -524,7 +534,7 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
             },
             own_count: 0,
             link_up: a.sent - up_target,
-            link_down: a.fetched - down_target,
+            span_back: a.fetched - back_target,
             evidence,
             unproved: missing.join("; "),
             score: 0.0,
@@ -532,7 +542,7 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
         if step.card != 0
             || step.pc != 0
             || step.nanos != [0; 6]
-            || step.link_up + step.link_down != 0
+            || step.link_up + step.span_back != 0
         {
             steps.push(step);
         }
@@ -593,7 +603,7 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
     };
     let card_gap = memory.card_today as f64 - memory.card_target as f64;
     let pc_gap = memory.pc_today as f64 - memory.pc_target as f64;
-    let link_gap = (link.up - link.up_target + link.down - link.down_target) as f64;
+    let link_gap = (link.up - link.up_target) as f64;
     for step in &mut steps {
         step.score = share(step.card as f64, card_gap)
             + share(step.pc as f64, pc_gap)
@@ -601,7 +611,7 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
                 step.nanos.iter().sum::<u64>() as f64,
                 processor.removable_total() as f64,
             )
-            + share((step.link_up + step.link_down) as f64, link_gap);
+            + share(step.link_up as f64, link_gap);
     }
     steps.sort_by(|a, b| {
         b.score
@@ -817,9 +827,10 @@ pub struct Gap {
     /// the Access records' (our mechanisms).
     pub cpu: (f64, f64),
     pub cpu_from_threads: bool,
-    /// Link bytes a frame to the card and back.
+    /// Link bytes a frame to the card; and the span a frame handed back from copies in the card's memory
+    /// (see [`Link`]: not link bytes).
     pub up: (f64, f64),
-    pub down: (f64, f64),
+    pub span_back: (f64, f64),
 }
 
 pub fn gap(data: &Data, memory: &Memory, processor: &Processor, link: &Link) -> Gap {
@@ -833,7 +844,10 @@ pub fn gap(data: &Data, memory: &Memory, processor: &Processor, link: &Link) -> 
         cpu: (today, (today - removable).max(0.0)),
         cpu_from_threads: threads.is_some(),
         up: (link.up as f64 / frames, link.up_target as f64 / frames),
-        down: (link.down as f64 / frames, link.down_target as f64 / frames),
+        span_back: (
+            link.span_back as f64 / frames,
+            link.span_back_target as f64 / frames,
+        ),
     }
 }
 

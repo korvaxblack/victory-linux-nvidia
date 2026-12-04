@@ -135,6 +135,8 @@ pub struct Evidence {
     pub view_kinds: u8,
     pub views: u32,
     pub shader_written: u64,
+    /// The span handed back from copies in the card's memory, and the span or bytes landed from copies in PC
+    /// memory ([`crate::Access::fetched_bytes`], `landed_bytes`): neither is what crossed the link.
     pub fetched: u64,
     pub landed: u64,
     /// Map records after the frame of creation (their merged calls summed).

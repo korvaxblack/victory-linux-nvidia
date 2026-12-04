@@ -17,9 +17,11 @@ The end state: the title fits the card at low VRAM and the processor does only t
 | Card memory | 20.50 GiB (m) | 14.50 GiB (d) | 6.00 GiB (d) | 1. place area 0000000000000033 as class 5 (not read by the card); 2. place area 0000000000000011 (streamed textures) as class 1 (card-only) |
 | PC memory | 27.00 GiB (m) | 5.00 GiB (d) | 22.00 GiB (d) | 1. place area 0000000000000011 (streamed textures) as class 1 (card-only); 2. place area 0000000000000022 as class 2 (CPU writes, card reads); 3. place area 0000000000000044 as class 4 (shader writes or card reads, CPU reads at few sites) |
 | Processor time a frame (every thread group, over the frames each Thread row spans) | 11.000 ms (m) | 10.177 ms (d) | 0.823 ms (d) | 1. place area 0000000000000022 as class 2 (CPU writes, card reads); 2. place area 0000000000000011 (streamed textures) as class 1 (card-only) |
-| Link bytes a frame, each way | 65.92 KiB to the card, 512 B back (m) | 33.37 KiB to the card, 512 B back (d) | 32.55 KiB to the card, 0 B back (d) | 1. place area 0000000000000011 (streamed textures) as class 1 (card-only) |
+| Link bytes a frame, each way | 65.92 KiB to the card; back: not recorded (m) | 33.37 KiB to the card; back: not recorded (d) | 32.55 KiB to the card; back: not known (d) | 1. place area 0000000000000011 (streamed textures) as class 1 (card-only) |
 
-(m): measured, read off the records. (d): derived from them by the rules each section states. Every figure rests on 2 sessions. A figure "a frame" is a sum over the 12 in-world frames (1000 draws or more; of 14 Frame records), divided by their number: the records of other frames (loading screens, menus, the title screen) are in no per-frame figure. The processor's target is the title's own work plus the layer's floor (translation of its list calls, sends of the writes it really makes). The link's target is the bytes the title's processor newly wrote and the card read, once, and the read-backs the title consumed.
+(m): measured, read off the records. (d): derived from them by the rules each section states. Every figure rests on 2 sessions. A figure "a frame" is a sum over the 12 in-world frames (1000 draws or more; of 14 Frame records), divided by their number: the records of other frames (loading screens, menus, the title screen) are in no per-frame figure. The processor's target is the title's own work plus the layer's floor (translation of its list calls, sends of the writes it really makes). The link's target is the bytes the title's processor newly wrote and the card read, once.
+
+Bytes back over the link are not recorded. What a landing records is the span the submissions declared for shader writes: 512 B a frame for copies in the card's memory (m), of which 512 B is in areas the title was seen to consume (d). The card compares that span itself, and only the pieces its compare flags are fetched; no record counts those. So the span is shown as a span (section 9), and is in no link figure and no score. A record of the bytes of the pieces fetched, per chunk and frame, would measure the link back.
 
 **The first steps, and the evidence still missing before each is safe**
 
@@ -38,7 +40,7 @@ The end state: the title fits the card at low VRAM and the processor does only t
 
 Taken at frame 5 of re-memory.vre: the frame at whose end the session with the highest peak holds the most bytes (title chunks that lie in no other chunk, plus host copies). On the console one budget holds what the PC splits into PC memory and card memory: the larger console's profile, about 13.5 GB for a title (13.50 GiB).
 
-Stored-once target, by the area's class: classes 1 to 3 once, on the card; class 5 once, in PC memory; class 4 on the card with a read-back window in PC memory (the most bytes that landed in it in one frame); mixed and unknown areas, the key 0 and host-only objects as today. An area that lies inside another chunk keeps its title bytes in that chunk's row.
+Stored-once target, by the area's class: classes 1 to 3 once, on the card; class 5 once, in PC memory; class 4 on the card with a read-back window in PC memory (the largest span handed back to it in one frame); mixed and unknown areas, the key 0 and host-only objects as today. An area that lies inside another chunk keeps its title bytes in that chunk's row.
 
 **Copies of each byte, by area**
 
@@ -266,7 +268,8 @@ Which of ours can go is the last column: by a placement (sends, compares and ali
 |---|---|---|
 | copied from title memory into our CPU-side copies (refresh) | 81.38 KiB | none yet: a placement (classes 1 to 3) removes the copy |
 | sent to card copies | 65.92 KiB | none yet: a placement writes them into card memory once |
-| fetched from the card and landed in title memory | 1.00 KiB | a deferred read-back (class 4): only when the title reads |
+| handed back from copies in the card's memory: the declared span the card compares (not link bytes: only the pieces it flags are fetched, and no record counts them) | 512 B | a deferred read-back (class 4): only when the title reads |
+| landed from copies in PC memory: the declared span looked through (a relay landing), or the bytes that differed (a landing in step) | 512 B | a deferred read-back (class 4): only when the title reads |
 | detiled on the processor | 5.33 KiB | VICTORY_GPU_DETILE: the detile runs as dispatches on the card |
 | indirect arguments clamped (passes, not bytes) | 0.2 passes | the clamp is already a card pass; producer evidence removes it (section 12) |
 
@@ -278,11 +281,11 @@ The framelog's texture_ms (detile and hashing) is 5.000 ms a frame: its 2 in-wor
 
 *Built from: Access over the 12 in-world frames (1000 draws or more; of 14 Frame records); ranked by discovery time per byte actually moved.*
 
-| Area | Class (d) | Askings a frame (m) | Bytes asked a frame (m) | Bytes copied a frame (m) | Copied over asked (the filter's ratio) (d) | Guard blocks a frame (m) | Bytes sent a frame (m) | Bytes fetched a frame (m) | Discovery time a frame (m) | All mechanisms a frame (d) | Discovery nanoseconds per byte moved (d) |
+| Area | Class (d) | Askings a frame (m) | Bytes asked a frame (m) | Bytes copied a frame (m) | Copied over asked (the filter's ratio) (d) | Guard blocks a frame (m) | Bytes sent a frame (m) | Span handed back from card copies a frame (m) | Discovery time a frame (m) | All mechanisms a frame (d) | Discovery nanoseconds per byte moved (d) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | 0000000000000022 | 2 (CPU writes, card reads) | 0.33 | 130.21 KiB | 32.55 KiB | 0.25 | 0.00 | 32.55 KiB | 0 B | 0.333 ms | 0.500 ms | 5.00 |
 | 0000000000000011 (streamed textures) | 1 (card-only) | 0.17 | 81.38 KiB | 48.83 KiB | 0.60 | 0.08 | 32.55 KiB | 0 B | 0.250 ms | 0.323 ms | 3.00 |
-| 0000000000000044 | 4 (shader writes or card reads, CPU reads at few sites) | 0.00 | 0 B | 0 B | n/a | 0.00 | 0 B | 512 B | 0.000 ms | 0.050 ms | 0.00 |
+| 0000000000000044 | 4 (shader writes or card reads, CPU reads at few sites) | 0.00 | 0 B | 0 B | n/a | 0.00 | 0 B | 512 B | 0.000 ms | 0.050 ms | nothing moved |
 | 0000000000000055 | 6 (mixed) | 0.00 | 0 B | 0 B | n/a | 0.00 | 833 B | 0 B | 0.000 ms | 0.008 ms | 0.00 |
 
 ## 6. The title's own frame thread
@@ -354,11 +357,13 @@ The worst hop by its 95th percentile: uploaded to shown (15.000 ms).
 
 **Areas shaders write and the processor reads**
 
-*Built from: ReadBack, Access (shader writes, fetched bytes), ReadFault and AccessSample (who reads); over the 12 in-world frames (1000 draws or more; of 14 Frame records).*
+*Built from: ReadBack, Access (shader writes, the span handed back, the fetch and landing time), ReadFault and AccessSample (who reads); over the 12 in-world frames (1000 draws or more; of 14 Frame records).*
 
-| Area | Class (d) | Read-backs (m) | Bytes a frame (m) | Pieces (m) | Relay / texture back / sync (m) | Shader writes declared a frame (m) | Reading sites (m) | Median time from landing to the first read (m) | Seen consumed (m) |
-|---|---|---|---|---|---|---|---|---|---|
-| 0000000000000044 | 4 (shader writes or card reads, CPU reads at few sites) | 2 | 512 B | 3 | 2 / 0 / 0 | 682 B | 1 | 2.000 ms | yes |
+| Area | Class (d) | Read-backs (m) | Span handed back a frame, relay (m) | Bytes merged a frame, in step (m) | Bytes over the link a frame | Ranges landed (m) | Relay / texture back / sync (m) | Shader writes declared a frame (m) | Fetch and landing time a frame (m) | Reading sites (m) | Median time from landing to the first read (m) | Seen consumed (m) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0000000000000044 | 4 (shader writes or card reads, CPU reads at few sites) | 2 | 512 B | 0 B | not recorded | 3 | 2 / 0 / 0 | 682 B | 0.050 ms | 1 | 2.000 ms | yes |
+
+A relay landing hands back the span the submissions declared for shader writes: a copy in the card's memory is compared there, and only the pieces the compare flags cross the link; a copy in PC memory is looked through where it is. The span is what was compared, an upper bound on what a landing can change, and not link traffic: the bytes fetched are in no record. A landing in step with its submission records the bytes that differed and were put into title memory.
 
 ## 10. The frame's structure
 
@@ -424,7 +429,7 @@ The worst hop by its 95th percentile: uploaded to shown (15.000 ms).
 
 *Built from: the memory ledger, the processor ledger, the GPU ledger, Access sums (over the 12 in-world frames (1000 draws or more; of 14 Frame records)), the classifier; ordered by the share of the end-state gap closed.*
 
-| Rank | Change | Card memory freed (d) | PC memory freed (d) | Processor time removed a frame (d) | Card work of ours removed | Link bytes a frame, to the card (d) | Link bytes a frame, back (d) | Evidence (m) | Still unproved | Gap closed: the four resources' shares, summed (d) |
+| Rank | Change | Card memory freed (d) | PC memory freed (d) | Processor time removed a frame (d) | Card work of ours removed | Link bytes a frame, to the card (d) | Span no longer handed back a frame (d) | Evidence (m) | Still unproved | Gap closed: the four resources' shares, summed (d) |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 1 | place area 0000000000000011 (streamed textures) as class 1 (card-only) | 2.00 GiB | 16.00 GiB | 0.323 ms | its sends, compares and alias copies | 32.55 KiB | 0 B | 2 instances, 2 chunk-frames, 2 of 2 sessions | a read-watch on this key (no fault or sample names it); seen in 2 of the 4 sessions a trusted key asks for | 2.45 |
 | 2 | place area 0000000000000022 as class 2 (CPU writes, card reads) | 0 B | 5.00 GiB | 0.500 ms | its sends, compares and alias copies | 0 B | 0 B | 1 instances, 4 chunk-frames, 1 of 2 sessions | seen in 1 of the 4 sessions a trusted key asks for | 0.83 |
@@ -433,7 +438,7 @@ The worst hop by its 95th percentile: uploaded to shown (15.000 ms).
 | 5 | drop our redundant waits and transitions in pass 000000000000b2b2 | 0 B | 0 B | 0.000 ms | 2 waits and transitions of ours | 0 B | 0 B | the hazard interpreter over 2 recorded frames | the replay proof (--prune-check) on a captured frame | 0.00 |
 | 6 | drop the clamps for producer program 0000000000000d15 | 0 B | 0 B | 0.000 ms | 2 clamp passes | 0 B | 0 B | 2 executions, the clamp changed no value in 2 | that the producer's values are bounded in every scene | 0.00 |
 
-Totals over every step: card memory 6.00 GiB, PC memory 22.00 GiB, processor time 0.823 ms a frame, link bytes 32.55 KiB to the card and 0 B back a frame (of 65.92 KiB and 512 B today). These are quantities the records support: bytes, counts, card memory. Nothing here predicts a frame rate.
+Totals over every step: card memory 6.00 GiB, PC memory 22.00 GiB, processor time 0.823 ms a frame, link bytes 32.55 KiB to the card a frame (of 65.92 KiB today), and 0 B a frame of span no longer handed back for comparing (of 512 B today; a span, not link bytes: section 9). These are quantities the records support: bytes, counts, card memory. Nothing here predicts a frame rate.
 
 ## 16. Open questions for the static pass
 

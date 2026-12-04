@@ -117,34 +117,19 @@ pub fn gap(
         table.row(row);
         let mut row = vec![Cell::text("Link bytes a frame, each way")];
         if has_access {
-            let each = |up: f64, down: f64| {
-                format!(
-                    "{} to the card, {} back",
-                    bytes(up as i128),
-                    bytes(down as i128)
-                )
+            // (Bytes back are in no record: see the paragraph under the table.)
+            let each = |up: f64, back: &str| Cell {
+                text: format!("{} to the card; back: {back}", bytes(up as i128)),
+                sort: Some(up),
+                basis: None,
             };
-            let sort = |up: f64, down: f64| Some(up + down);
-            row.push(Cell {
-                text: each(gap.up.0, gap.down.0),
-                sort: sort(gap.up.0, gap.down.0),
-                basis: Some(Basis::Measured),
-            });
-            row.push(Cell {
-                text: each(gap.up.1, gap.down.1),
-                sort: sort(gap.up.1, gap.down.1),
-                basis: Some(Basis::Derived),
-            });
-            let (up, down) = (gap.up.0 - gap.up.1, gap.down.0 - gap.down.1);
-            row.push(Cell {
-                text: each(up, down),
-                sort: sort(up, down),
-                basis: Some(Basis::Derived),
-            });
+            row.push(each(gap.up.0, "not recorded").on(Basis::Measured));
+            row.push(each(gap.up.1, "not recorded").on(Basis::Derived));
+            row.push(each(gap.up.0 - gap.up.1, "not known").on(Basis::Derived));
         } else {
             row.extend(absent("no Access records"));
         }
-        row.push(top(&|s| (s.link_up + s.link_down) as f64));
+        row.push(top(&|s| s.link_up as f64));
         table.row(row);
     }
     section.table(table);
@@ -154,10 +139,22 @@ pub fn gap(
          of other frames (loading screens, menus, the title screen) are in no per-frame figure. The \
          processor's target is the title's own work plus the layer's floor (translation of its list calls, \
          sends of the writes it really makes). The link's target is the bytes the title's processor newly \
-         wrote and the card read, once, and the read-backs the title consumed.",
+         wrote and the card read, once.",
         data.sessions(),
         data.per_words()
     ));
+    if has_access {
+        section.text(format!(
+            "Bytes back over the link are not recorded. What a landing records is the span the submissions \
+             declared for shader writes: {} a frame for copies in the card's memory (m), of which {} is in \
+             areas the title was seen to consume (d). The card compares that span itself, and only the pieces \
+             its compare flags are fetched; no record counts those. So the span is shown as a span (section \
+             9), and is in no link figure and no score. A record of the bytes of the pieces fetched, per chunk \
+             and frame, would measure the link back.",
+            bytes(gap.span_back.0 as i128),
+            bytes(gap.span_back.1 as i128)
+        ));
+    }
     let mut table = Table::new(
         "The first steps, and the evidence still missing before each is safe",
         "section 15 (the classifier, the ledgers)",
@@ -201,7 +198,7 @@ pub fn memory(data: &Data, memory: &Memory, views: &[CardView; 2]) -> Section {
     ));
     section.text(
         "Stored-once target, by the area's class: classes 1 to 3 once, on the card; class 5 once, in PC memory; \
-         class 4 on the card with a read-back window in PC memory (the most bytes that landed in it in one \
+         class 4 on the card with a read-back window in PC memory (the largest span handed back to it in one \
          frame); mixed and unknown areas, the key 0 and host-only objects as today. An area that lies inside \
          another chunk keeps its title bytes in that chunk's row.",
     );
@@ -1171,11 +1168,13 @@ fn card_could_do(data: &Data) -> Section {
     let mut section = Section::new("4. What the card could do that the processor does now");
     let frames = data.per_frame();
     let mut sums = [0u64; 5];
+    let (mut span_card, mut landed_pc) = (0u64, 0u64);
     for key in data.verdicts.keys.keys() {
         let e = data.amount(*key);
         sums[0] += e.gpu_read_copied;
         sums[1] += e.sent;
-        sums[2] += e.fetched + e.landed;
+        span_card += e.fetched;
+        landed_pc += e.landed;
     }
     let mut clamps = 0u64;
     for (s, record) in data.records() {
@@ -1226,8 +1225,15 @@ fn card_could_do(data: &Data) -> Section {
             "none yet: a placement writes them into card memory once",
         ),
         (
-            "fetched from the card and landed in title memory",
-            sums[2],
+            "handed back from copies in the card's memory: the declared span the card compares (not link \
+             bytes: only the pieces it flags are fetched, and no record counts them)",
+            span_card,
+            "a deferred read-back (class 4): only when the title reads",
+        ),
+        (
+            "landed from copies in PC memory: the declared span looked through (a relay landing), or the \
+             bytes that differed (a landing in step)",
+            landed_pc,
             "a deferred read-back (class 4): only when the title reads",
         ),
         (
@@ -1294,7 +1300,7 @@ fn load_by_area(data: &Data) -> Section {
             "Copied over asked (the filter's ratio) (d)",
             "Guard blocks a frame (m)",
             "Bytes sent a frame (m)",
-            "Bytes fetched a frame (m)",
+            "Span handed back from card copies a frame (m)",
             "Discovery time a frame (m)",
             "All mechanisms a frame (d)",
             "Discovery nanoseconds per byte moved (d)",
@@ -1308,7 +1314,8 @@ fn load_by_area(data: &Data) -> Section {
         .filter(|(k, _)| data.amount(**k).frames > 0)
         .map(|(k, v)| {
             let e = data.amount(*k);
-            let moved = e.gpu_read_copied + e.sent + e.fetched;
+            // (The span handed back is compared, not moved: it is not in the bytes moved.)
+            let moved = e.gpu_read_copied + e.sent;
             let discovery = (e.nanos[0] + e.nanos[1]) as f64;
             (
                 if moved > 0 {
@@ -1329,7 +1336,7 @@ fn load_by_area(data: &Data) -> Section {
     };
     for (per_byte, key, v) in ranked.into_iter().take(MOST_ROWS) {
         let e = data.amount(*key);
-        let moved = e.gpu_read_copied + e.sent + e.fetched;
+        let moved = e.gpu_read_copied + e.sent;
         table.row(vec![
             Cell::text(data.name(Some(*key))),
             class_cell(v.class),
@@ -1654,7 +1661,8 @@ fn read_backs(data: &Data) -> Section {
     #[derive(Default)]
     struct Back {
         count: u64,
-        size: u64,
+        /// Bytes by why: a relay landing's are the declared span, a landing in step's the bytes that differed.
+        size: [u64; 3],
         pieces: u64,
         why: [u64; 3],
         delays: Vec<u64>,
@@ -1688,7 +1696,7 @@ fn read_backs(data: &Data) -> Section {
         {
             let back = backs.entry(key).or_default();
             back.count += 1;
-            back.size += u64::from(size);
+            back.size[why as usize] += u64::from(size);
             back.pieces += u64::from(pieces);
             back.why[why as usize] += 1;
             if let Some(times) = reads.get(&(s, chunk.0)) {
@@ -1703,17 +1711,20 @@ fn read_backs(data: &Data) -> Section {
     let mut table = Table::new(
         "Areas shaders write and the processor reads",
         &format!(
-            "ReadBack, Access (shader writes, fetched bytes), ReadFault and AccessSample (who reads); over the {}",
+            "ReadBack, Access (shader writes, the span handed back, the fetch and landing time), ReadFault and AccessSample (who reads); over the {}",
             data.per_words()
         ),
         &[
             "Area",
             "Class (d)",
             "Read-backs (m)",
-            "Bytes a frame (m)",
-            "Pieces (m)",
+            "Span handed back a frame, relay (m)",
+            "Bytes merged a frame, in step (m)",
+            "Bytes over the link a frame",
+            "Ranges landed (m)",
             "Relay / texture back / sync (m)",
             "Shader writes declared a frame (m)",
+            "Fetch and landing time a frame (m)",
             "Reading sites (m)",
             "Median time from landing to the first read (m)",
             "Seen consumed (m)",
@@ -1746,13 +1757,18 @@ fn read_backs(data: &Data) -> Section {
             Cell::text(data.name(Some(key))),
             class_cell(v.class),
             Cell::count(back.count),
-            Cell::bytes((back.size.max(a.fetched) as f64 / frames) as i128),
+            Cell::bytes(
+                (back.size[crate::ReadBackWhy::Relay as usize].max(a.fetched) as f64 / frames) as i128,
+            ),
+            Cell::bytes((back.size[crate::ReadBackWhy::Sync as usize] as f64 / frames) as i128),
+            Cell::text("not recorded"),
             Cell::count(back.pieces),
             Cell::text(format!(
                 "{} / {} / {}",
                 back.why[0], back.why[1], back.why[2]
             )),
             Cell::bytes((a.shader_written as f64 / frames) as i128),
+            Cell::ms(a.nanos[5] as f64 / frames),
             Cell::count(e.read_sites.len() as u64),
             if delays.is_empty() {
                 Cell::text("no read seen after a landing")
@@ -1763,6 +1779,13 @@ fn read_backs(data: &Data) -> Section {
         ]);
     }
     section.table(table);
+    section.text(
+        "A relay landing hands back the span the submissions declared for shader writes: a copy in the card's \
+         memory is compared there, and only the pieces the compare flags cross the link; a copy in PC memory \
+         is looked through where it is. The span is what was compared, an upper bound on what a landing can \
+         change, and not link traffic: the bytes fetched are in no record. A landing in step with its \
+         submission records the bytes that differed and were put into title memory.",
+    );
     if !unconsumed.is_empty() {
         section.text(format!(
             "Read-backs nothing was seen to consume: {}.{}",
@@ -2073,7 +2096,7 @@ fn recommendations(data: &Data, steps: &[Step], link: &Link) -> Section {
             "Processor time removed a frame (d)",
             "Card work of ours removed",
             "Link bytes a frame, to the card (d)",
-            "Link bytes a frame, back (d)",
+            "Span no longer handed back a frame (d)",
             "Evidence (m)",
             "Still unproved",
             "Gap closed: the four resources' shares, summed (d)",
@@ -2095,7 +2118,7 @@ fn recommendations(data: &Data, steps: &[Step], link: &Link) -> Section {
                 step.own_work.clone()
             }),
             Cell::bytes((step.link_up as f64 / frames) as i128),
-            Cell::bytes((step.link_down as f64 / frames) as i128),
+            Cell::bytes((step.span_back as f64 / frames) as i128),
             Cell::text(&step.evidence),
             Cell::text(&step.unproved),
             Cell::ratio(Some(step.score)),
@@ -2107,15 +2130,16 @@ fn recommendations(data: &Data, steps: &[Step], link: &Link) -> Section {
     }
     section.text(format!(
         "Totals over every step: card memory {}, PC memory {}, processor time {} a frame, link bytes {} to \
-         the card and {} back a frame (of {} and {} today). These are quantities the records support: bytes, \
+         the card a frame (of {} today), and {} a frame of span no longer handed back for comparing (of {} \
+         today; a span, not link bytes: section 9). These are quantities the records support: bytes, \
          counts, card memory. Nothing here predicts a frame rate.",
         bytes(steps.iter().map(|s| s.card).sum()),
         bytes(steps.iter().map(|s| s.pc).sum()),
         ms(steps.iter().map(|s| s.nanos.iter().sum::<u64>()).sum::<u64>() as f64 / frames),
         bytes((steps.iter().map(|s| s.link_up).sum::<u64>() as f64 / frames) as i128),
-        bytes((steps.iter().map(|s| s.link_down).sum::<u64>() as f64 / frames) as i128),
         bytes((link.up as f64 / frames) as i128),
-        bytes((link.down as f64 / frames) as i128),
+        bytes((steps.iter().map(|s| s.span_back).sum::<u64>() as f64 / frames) as i128),
+        bytes((link.span_back as f64 / frames) as i128),
     ));
     section
 }

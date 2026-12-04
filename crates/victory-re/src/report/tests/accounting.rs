@@ -166,3 +166,57 @@ fn the_framelogs_columns_are_per_frame_over_in_world_windows() {
     let mechanisms = table_of(&doc, "The processor ledger", "Our layer by mechanism");
     assert_eq!(cell(&mechanisms, "list translation", "Time a frame"), "35.000 ms a frame (m)");
 }
+
+/// Defect 2. What a relay landing records as a read-back's bytes is the span the flights declared (compared on
+/// the card), not what crossed the link: the pieces the compare flagged are fetched, and no record counts
+/// them. A megabyte of declared span a frame is shown as a span, never as link bytes, and deferring the
+/// read-back is ranked by the time it removes, not by a megabyte of link traffic.
+#[test]
+fn a_declared_span_is_not_link_traffic() {
+    let mut r = frames(0, 4, 2000);
+    r.push(chunk_of(1, 0x44, 8 * MIB, 0, Entry::Committed, 0));
+    for frame in 0..4 {
+        r.push(access(1, frame, |a| {
+            (a.cpu_written_bytes, a.sent_bytes) = (4096, 4096);
+            (a.shader_write_declared_bytes, a.fetched_bytes, a.fetch_land_ns) = (1 << 20, 1 << 20, 100_000);
+        }));
+        r.push(Record::ReadBack {
+            chunk: ChunkId(1),
+            frame,
+            time_us: 1,
+            bytes: 1 << 20,
+            pieces: 3,
+            why: ReadBackWhy::Relay,
+        });
+    }
+    let inputs = of(vec![scene("a.vre", "play", r)]);
+    let doc = build(&inputs);
+    let gap = table_of(&doc, "The end-state gap", "Today against");
+    let today = cell(&gap, "Link bytes", "Today");
+    assert!(today.contains("back: not recorded"), "{today}");
+    assert!(!today.contains("1.00 MiB back"), "{today}");
+    // Section 9 shows the megabyte as the span handed back, and says what the link carried is not recorded.
+    let backs = table_of(&doc, "9. Read-backs", "Areas shaders write");
+    assert_eq!(cell(&backs, "0000000000000044", "Span handed back a frame, relay"), "1.00 MiB");
+    assert_eq!(cell(&backs, "0000000000000044", "Bytes over the link a frame"), "not recorded");
+    assert_eq!(cell(&backs, "0000000000000044", "Fetch and landing time a frame"), "0.100 ms");
+    // The step: mixed (written, shader-written), nothing seen to consume the read-back. It removes the fetch
+    // and landing time; no column of the ranking counts the span as link bytes.
+    let steps = table_of(&doc, "15. Totals and ranked recommendations", "Each candidate change");
+    assert_eq!(cell(&steps, "defer the read-back", "Processor time removed"), "0.100 ms");
+    assert!(!steps.0.iter().any(|c| c.starts_with("Link bytes a frame, back")), "{:?}", steps.0);
+    assert_eq!(cell(&steps, "defer the read-back", "Span no longer handed back a frame"), "1.00 MiB");
+    let (ranked, link) = {
+        let data = Data::new(&inputs);
+        let memory = ledger::memory(&data);
+        let processor = ledger::processor(&data);
+        ledger::steps(&data, &memory, &processor)
+    };
+    // 4,096 bytes a frame go up and stay (the area is mixed): no link gap, so the step's score is its share
+    // of the removable time alone, and the megabyte a frame is its span, not link bytes.
+    assert_eq!((link.up, link.up_target, link.span_back, link.span_back_target), (4 * 4096, 4 * 4096, 4 << 20, 0));
+    assert_eq!(ranked.len(), 1);
+    assert!(ranked[0].what.starts_with("defer the read-back"), "{ranked:?}");
+    assert_eq!((ranked[0].link_up, ranked[0].span_back, ranked[0].score), (0, 4 << 20, 1.0));
+}
+
