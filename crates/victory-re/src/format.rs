@@ -206,7 +206,7 @@ raw! {
         TargetSharedPages, Twin, UploadScratch, ReadBackBuffer, Snapshot }
     StorageEvent: u8 { Submitted, Finished }
     TextureEvent: u8 { Due, Detiled, Uploaded, Shown }
-    ReadBackWhy: u8 { Relay, TextureBack, Sync }
+    ReadBackWhy: u8 { Relay, TextureBack, Sync, LinkBack }
     CommandKind: u8 { Draw, IndirectDraw, Dispatch, IndirectDispatch, Copy, Clear, Resolve }
     Origin: u8 { Title, Ours }
     TouchHow: u8 { Read, Write, ReadWrite }
@@ -1285,6 +1285,54 @@ mod tests {
             ]
         );
         assert_eq!((file.skipped, file.truncated), (2, 0));
+    }
+
+    /// The link-back count is a ReadBack with a new `why` (3), nothing else: a file written before it (its
+    /// read-backs are relay, texture back or sync, here as the bytes such a file holds) reads as it did, and a
+    /// file with the new records reads them. (A reader from before skips them by length, as it skips any
+    /// field value it has no name for: `an_unknown_type_is_skipped_by_length`.) No version changes.
+    #[test]
+    fn a_file_from_before_the_link_back_count_reads_as_it_did() {
+        // Type 15, record version 1, a body of 23 bytes: chunk, frame, time, bytes, pieces, why.
+        let read_back = |why: u8| {
+            let mut bytes = vec![15, 1, 23, 0];
+            bytes.extend_from_slice(&7u32.to_le_bytes());
+            bytes.extend_from_slice(&17u32.to_le_bytes());
+            bytes.extend_from_slice(&99_000_004u64.to_le_bytes());
+            bytes.extend_from_slice(&4096u32.to_le_bytes());
+            bytes.extend_from_slice(&3u16.to_le_bytes());
+            bytes.push(why);
+            bytes
+        };
+        let as_record = |why| Record::ReadBack {
+            chunk: ChunkId(7),
+            frame: 17,
+            time_us: 99_000_004,
+            bytes: 4096,
+            pieces: 3,
+            why,
+        };
+        let mut before = header().encode().to_vec();
+        for why in 0..3 {
+            before.extend(read_back(why));
+        }
+        let file = read_bytes(&before).unwrap();
+        assert_eq!(
+            file.records,
+            [ReadBackWhy::Relay, ReadBackWhy::TextureBack, ReadBackWhy::Sync].map(as_record)
+        );
+        assert_eq!((file.header.version, file.skipped, file.truncated), (1, 0, 0));
+        // The new record: the same layout, why 3; written and read back as itself.
+        let mut after = before.clone();
+        after.extend(read_back(3));
+        let file = read_bytes(&after).unwrap();
+        assert_eq!(file.records.len(), 4);
+        assert_eq!(file.records[3], as_record(ReadBackWhy::LinkBack));
+        assert_eq!((file.skipped, file.truncated), (0, 0));
+        let mut encoded = Vec::new();
+        encode(&as_record(ReadBackWhy::LinkBack), &mut encoded);
+        assert_eq!(encoded, read_back(3));
+        assert_eq!((FORMAT_VERSION, RECORD_VERSION), (1, 1));
     }
 
     /// A file cut at any byte gives every record that was whole before the cut, and says how much was left over.

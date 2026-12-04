@@ -287,13 +287,9 @@ fn a_declared_span_is_not_link_traffic() {
         cell(&steps, "defer the read-back", "Processor time removed"),
         "0.100 ms"
     );
-    assert!(
-        !steps
-            .0
-            .iter()
-            .any(|c| c.starts_with("Link bytes a frame, back")),
-        "{:?}",
-        steps.0
+    assert_eq!(
+        cell(&steps, "defer the read-back", "Link bytes a frame, back"),
+        "not recorded"
     );
     assert_eq!(
         cell(
@@ -718,4 +714,101 @@ fn the_report_says_which_places_its_card_memory_covers() {
     );
     let markdown = build(&of(vec![scene("a.vre", "play", r)])).markdown();
     assert!(!markdown.contains("No HostCopy record of these sessions names"));
+}
+
+/// The link back, measured. A recorder that counts what it copies from the card's memory into PC memory writes
+/// ReadBack records of the kind link back, by chunk and frame. The report's link-back figures are those bytes
+/// (not the declared span, a megabyte a frame here), over the in-world frames of the sessions that hold such
+/// records; a session recorded before the recorder counted them is "not recorded" and in no link-back figure.
+#[test]
+fn link_bytes_back_are_the_link_back_records() {
+    let link = |chunk: u32, frame: u32, bytes: u32| Record::ReadBack {
+        chunk: ChunkId(chunk),
+        frame,
+        time_us: 1,
+        bytes,
+        pieces: 1,
+        why: ReadBackWhy::LinkBack,
+    };
+    // Two menu frames, then four in the world. Area 44: written, sent, shader-written; a megabyte of
+    // declared span a frame, of which the card's compare had 64 KiB fetched.
+    let session = |counted: bool| {
+        let mut r = frames(0, 2, 10);
+        r.extend(frames(2, 4, 2000));
+        r.push(chunk_of(1, 0x44, 8 * MIB, 0, Entry::Committed, 0));
+        for frame in 0..6 {
+            r.push(access(1, frame, |a| {
+                (a.cpu_written_bytes, a.sent_bytes) = (4096, 4096);
+                (a.shader_write_declared_bytes, a.fetched_bytes, a.fetch_land_ns) =
+                    (1 << 20, 1 << 20, 100_000);
+            }));
+            r.push(Record::ReadBack {
+                chunk: ChunkId(1),
+                frame,
+                time_us: 1,
+                bytes: 1 << 20,
+                pieces: 3,
+                why: ReadBackWhy::Relay,
+            });
+            if counted {
+                // In a menu frame a whole megabyte comes back: in no per-frame figure. In the world 64 KiB
+                // a frame, and in one frame 4,096 bytes that lie in no chunk.
+                r.push(link(1, frame, if frame < 2 { 1 << 20 } else { 65536 }));
+                r.push(link(0, frame, if frame == 3 { 4096 } else { 0 }));
+            }
+        }
+        r
+    };
+    let inputs = of(vec![scene("new.vre", "play", session(true))]);
+    let data = Data::new(&inputs);
+    let counted = data.link_back.clone().unwrap();
+    assert_eq!((counted.sessions, counted.frames, counted.total), (1, 4, 4 * 65536 + 4096));
+    assert_eq!((counted.of(ContextKey(0x44)), counted.bytes[&None]), (4 * 65536, 4096));
+    let memory = ledger::memory(&data);
+    let processor = ledger::processor(&data, &memory);
+    let (steps, link) = ledger::steps(&data, &memory, &processor);
+    // Today 4 x 64 KiB + 4,096; the target keeps what lies in no chunk (nothing says who reads it).
+    assert_eq!(
+        link.back,
+        Some(ledger::Back { bytes: 4 * 65536 + 4096, target: 4096, frames: 4, sessions: 1 })
+    );
+    assert_eq!(link.span_back, 4 << 20);
+    // The step is ranked by the bytes it stops and the time it removes: all of both.
+    assert!(steps[0].what.starts_with("defer the read-back"));
+    assert_eq!((steps[0].link_back, steps[0].span_back, steps[0].score), (4 * 65536, 4 << 20, 2.0));
+    let doc = build(&inputs);
+    let gap = table_of(&doc, "The end-state gap", "Today against");
+    assert_eq!(cell(&gap, "Link bytes", "Today"), "4.00 KiB to the card; back: at least 65.00 KiB (m)");
+    assert_eq!(cell(&gap, "Link bytes", "Stored-once"), "4.00 KiB to the card; back: 1.00 KiB (d)");
+    assert_eq!(cell(&gap, "Link bytes", "Gap"), "0 B to the card; back: 64.00 KiB (d)");
+    assert!(cell(&gap, "Link bytes", "The ranked steps").starts_with("1. defer the read-back"));
+    let backs = table_of(&doc, "9. Read-backs", "Areas shaders write");
+    assert_eq!(cell(&backs, "0000000000000044", "Bytes over the link a frame"), "64.00 KiB");
+    assert_eq!(cell(&backs, "0000000000000044", "Span handed back a frame, relay"), "1.00 MiB");
+    let ranked = table_of(&doc, "15. Totals and ranked recommendations", "Each candidate change");
+    assert_eq!(cell(&ranked, "defer the read-back", "Link bytes a frame, back"), "64.00 KiB");
+    assert_eq!(cell(&ranked, "defer the read-back", "Span no longer handed back a frame"), "1.00 MiB");
+
+    // A session from before the count, alone: not recorded, and the step's score is its time alone.
+    let before = of(vec![scene("old.vre", "play", session(false))]);
+    let data = Data::new(&before);
+    assert_eq!(data.link_back, None);
+    let doc = build(&before);
+    let gap = table_of(&doc, "The end-state gap", "Today against");
+    assert_eq!(cell(&gap, "Link bytes", "Today"), "4.00 KiB to the card; back: not recorded (m)");
+    let backs = table_of(&doc, "9. Read-backs", "Areas shaders write");
+    assert_eq!(cell(&backs, "0000000000000044", "Bytes over the link a frame"), "not recorded");
+
+    // Both: the figure is the counting session's, over its four frames, not diluted by the other's.
+    let both = of(vec![
+        scene("old.vre", "play", session(false)),
+        scene("new.vre", "play", session(true)),
+    ]);
+    let data = Data::new(&both);
+    let counted = data.link_back.clone().unwrap();
+    assert_eq!((data.world_frames, counted.sessions, counted.frames), (8, 1, 4));
+    let doc = build(&both);
+    let gap = table_of(&doc, "The end-state gap", "Today against");
+    assert_eq!(cell(&gap, "Link bytes", "Today"), "4.00 KiB to the card; back: at least 65.00 KiB (m)");
+    assert!(doc.markdown().contains("over the 4 frames of the 1 of 2 sessions whose recorder counted them"));
 }

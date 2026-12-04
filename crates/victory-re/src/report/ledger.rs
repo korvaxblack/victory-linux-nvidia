@@ -456,6 +456,8 @@ pub struct Step {
     /// The span that is no longer handed back from copies in the card's memory ([`Link::span_back`]): what the
     /// card stops comparing. Not link bytes, and not in the score.
     pub span_back: u64,
+    /// Link bytes that stop coming back ([`Link::back`]): 0 where no session's recorder counted them.
+    pub link_back: u64,
     pub evidence: String,
     pub unproved: String,
     /// What it makes worse, in words (empty: nothing): a resource it grows. A step that makes something worse
@@ -480,16 +482,32 @@ impl Step {
 /// target; and the span handed back from copies in the card's memory (Access `fetched_bytes`), today and what
 /// of it the title was seen to consume.
 ///
-/// **Bytes back over the link are not recorded.** A relay landing records the ranges the flights declared
+/// **The span is not link bytes.** A relay landing records the ranges the flights declared
 /// (`victory_gpu::re_mem::relay_landed`); the card compares them, and only the pieces its compare flags are
 /// fetched (`Host::relay_card_back`). The span is what is compared, so it is shown as a span and is in no
 /// link figure and no score.
+///
+/// **Bytes back over the link** are the ReadBack records of the kind link back
+/// (`victory_gpu::re_mem::link_back`): [`Link::back`], over the sessions whose recorder counted them (`None`:
+/// none did, and the reports say "not recorded").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Link {
     pub up: u64,
     pub up_target: u64,
     pub span_back: u64,
     pub span_back_target: u64,
+    pub back: Option<Back>,
+}
+
+/// Link bytes back: today, and what of them stays under the target (those of areas the title was seen to
+/// consume, of areas with no placement, and those that lie in no chunk); the frames they are over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Back {
+    pub bytes: u64,
+    pub target: u64,
+    pub frames: u64,
+    /// The sessions whose recorder counted them.
+    pub sessions: usize,
 }
 
 /// One producer program of indirect arguments.
@@ -537,6 +555,22 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
     let checked = data.inputs.table.is_some();
     let rows: BTreeMap<AreaKey, &MemRow> = memory.rows.iter().map(|r| (r.area, r)).collect();
     let mut link = Link::default();
+    let counted = data.link_back.as_ref();
+    // (Bytes that lie in no chunk, or in a chunk whose key has no verdict, stay.)
+    link.back = counted.map(|l| {
+        let unkeyed: u64 = l
+            .bytes
+            .iter()
+            .filter(|(area, _)| area.is_none_or(|k| !data.verdicts.keys.contains_key(&k)))
+            .map(|(_, bytes)| *bytes)
+            .sum();
+        Back {
+            bytes: unkeyed,
+            target: unkeyed,
+            frames: l.frames.max(1),
+            sessions: l.sessions,
+        }
+    });
     let mut steps = Vec::new();
     for (&key, verdict) in &data.verdicts.keys {
         // The class and what was seen: every record. The amounts: the frames the per-frame figures are over.
@@ -565,6 +599,17 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
         };
         link.up_target += up_target;
         link.span_back_target += back_target;
+        // The link bytes back follow the span's rule: they stop where the read-back does.
+        let came_back = counted.map_or(0, |l| l.of(key));
+        let stays = if class == Class::CardOnly || (class != Class::Unknown && !consumed) {
+            0
+        } else {
+            came_back
+        };
+        if let Some(back) = link.back.as_mut() {
+            back.bytes += came_back;
+            back.target += stays;
+        }
         let mut missing = Vec::new();
         if !read_watch {
             missing.push("a read-watch or perf mem session (none in these inputs)".to_owned());
@@ -608,11 +653,12 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
         if matches!(class, Class::Mixed | Class::Unknown) {
             // A read-back nothing was seen to consume can still be deferred.
             let nanos = removed_nanos(class, consumed, &a.nanos);
-            if class == Class::Mixed && (a.fetched > 0 || nanos[5] > 0) && !consumed {
+            if class == Class::Mixed && (a.fetched > 0 || nanos[5] > 0 || came_back > 0) && !consumed {
                 steps.push(Step {
                     what: format!("defer the read-back of area {}", data.name(Some(key))),
                     nanos,
                     span_back: a.fetched,
+                    link_back: came_back,
                     evidence,
                     unproved: missing.join("; "),
                     ..Step::default()
@@ -641,6 +687,7 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
             own_count: 0,
             link_up: a.sent - up_target,
             span_back: a.fetched - back_target,
+            link_back: came_back - stays,
             evidence,
             unproved: missing.join("; "),
             ..Step::default()
@@ -648,7 +695,7 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
         if step.card != 0
             || step.pc != 0
             || step.nanos != [0; 6]
-            || step.link_up + step.span_back != 0
+            || step.link_up + step.span_back + step.link_back != 0
         {
             steps.push(step);
         }
@@ -716,7 +763,15 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
             .sum()
     };
     let (card_freed, pc_freed) = (freed(&|s| s.card), freed(&|s| s.pc));
-    let link_gap = (link.up - link.up_target) as f64;
+    // The link's share is of bytes a frame, both ways: the two are over different frames where only some
+    // sessions counted the bytes back.
+    let per_frame = data.per_frame();
+    let back_frames = link.back.map_or(1.0, |b| b.frames as f64);
+    let a_frame = move |up: u64, back: u64| up as f64 / per_frame + back as f64 / back_frames;
+    let link_gap = a_frame(
+        link.up - link.up_target,
+        link.back.map_or(0, |b| b.bytes - b.target),
+    );
     for step in &mut steps {
         let mut worse = Vec::new();
         if step.card < 0 {
@@ -738,7 +793,7 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
                 step.nanos.iter().sum::<u64>() as f64,
                 processor.removable_total() as f64,
             )
-            + share(step.link_up as f64, link_gap);
+            + share(a_frame(step.link_up, step.link_back), link_gap);
     }
     // Candidates first; among them those that make nothing worse first; then by what they free.
     steps.sort_by(|a, b| {
@@ -961,6 +1016,10 @@ pub struct Gap {
     /// (see [`Link`]: not link bytes).
     pub up: (f64, f64),
     pub span_back: (f64, f64),
+    /// Link bytes a frame back, today and under the target, where a session's recorder counted them; and how
+    /// many sessions' did.
+    pub back: Option<(f64, f64)>,
+    pub back_sessions: usize,
 }
 
 pub fn gap(data: &Data, memory: &Memory, processor: &Processor, link: &Link) -> Gap {
@@ -978,6 +1037,13 @@ pub fn gap(data: &Data, memory: &Memory, processor: &Processor, link: &Link) -> 
             link.span_back as f64 / frames,
             link.span_back_target as f64 / frames,
         ),
+        back: link.back.map(|b| {
+            (
+                b.bytes as f64 / b.frames as f64,
+                b.target as f64 / b.frames as f64,
+            )
+        }),
+        back_sessions: link.back.map_or(0, |b| b.sessions),
     }
 }
 

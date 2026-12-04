@@ -142,6 +142,12 @@ pub enum ReadBackWhy {
     Relay = 0,
     TextureBack = 1,
     Sync = 2,
+    /// Not a landing: bytes the layer copied from the card's memory into PC memory for this chunk in this
+    /// frame, whatever for (the pieces of a copy in the card's memory that a landing fetched, a texture or
+    /// target read back, a compare read through a BAR window). What crossed the link back. A recorder that
+    /// counts them writes one for chunk 0 in every frame (the bytes that lie in no chunk, 0 where there are
+    /// none), so a session that holds any such record counted them in every frame.
+    LinkBack = 3,
 }
 
 /// A recorded command's kind.
@@ -328,7 +334,8 @@ pub enum Record {
     Texture { chunk: ChunkId, frame: u32, time_us: u64, event: TextureEvent, bytes: u32 },
     /// 15: GPU results landed back in title memory, per chunk and frame. `bytes`: for `why` relay, the span
     /// the flights declared (compared, not fetched: see [`Access::fetched_bytes`]); for sync, the bytes that
-    /// differed and were written. `pieces`: the ranges landed.
+    /// differed and were written. `pieces`: the ranges landed. For `why` link back the record is not a landing
+    /// but a count ([`ReadBackWhy::LinkBack`]): `bytes` crossed the link, in `pieces` copies.
     ReadBack { chunk: ChunkId, frame: u32, time_us: u64, bytes: u32, pieces: u16, why: ReadBackWhy },
     /// 16: the read watch could not confirm who reads `key`'s memory: code outside the title's image (our own
     /// layer, the system) touched `chunk`, so the chunk was given back unwatched (`VICTORY_RE_READ_FORCE=1`

@@ -242,6 +242,37 @@ four, covering two world spots, one interior, one cutscene and one loading trans
 Every record of a session carries one frame number: it starts at 0 and rises by one at each present, with the
 Frame record that present writes.
 
+### The link back: a record added to the format
+
+A `--mem` session counts the bytes our layer copies from the card's memory into PC memory, by memory area and
+frame. They are written as ReadBack records (type 15: chunk, frame, time, bytes `u32`, pieces `u16`, why `u8`)
+with a fourth value of `why`:
+
+| `why` | Name | `bytes` | `pieces` |
+|---|---|---|---|
+| 0 | relay | the span the submissions declared for shader writes (compared, not fetched) | ranges landed |
+| 1 | texture back | (not written today) | |
+| 2 | sync | the bytes that differed and were put into title memory | ranges landed |
+| 3 | link back | bytes copied from the card's memory into PC memory for the chunk in the frame | copies |
+
+A link-back record is a count, not a landing. One is written for chunk 0 in every frame (the bytes that lie in
+no chunk, 0 where there are none), so a session that holds any link-back record counted the link back in every
+frame; a session without one was recorded before the count existed, and the report says "not recorded" for it.
+The format's version is unchanged (file 1, record 1): a reader from before skips a `why` it has no name for,
+by the record's length, and reads the rest; this reader reads older files as before.
+
+What is counted:
+
+- the pieces of a copy in the card's memory that a landing fetches after the card's compare flagged them, with
+  or without the relay (whole pieces where the torn-piece check fetches them whole);
+- the rows of a target the title reads back, and a texture read back for the title (in the host's layout, as it
+  comes down);
+- a range of a copy held in a BAR window that a compare on the CPU reads.
+
+What is not: what shaders write straight into copies we hold in PC memory (the card writes there itself, no
+copy of ours moves them; the bytes that differed are the sync read-backs); the compare's own results (4 bytes a
+piece compared); the card's clock stamps of a timing run; start-up probes; captures and replays.
+
 ## Beside a session: threads and `perf mem`
 
 Both run from a second terminal while the session is at its spot. Both find the title's process by its command
@@ -347,8 +378,10 @@ What the figures count:
   nothing can name physical pages. An area the card uses only through areas inside it, or through ranges that
   show its pages, is class 5 by construction; the report gives it no placement and says so.
 - **The link back.** A landing records the span the submissions declared for shader writes. The card compares
-  it and fetches only the pieces that differ, which no record counts. The report shows the span as a span and
-  writes "not recorded" for the bytes back over the link.
+  it and fetches only the pieces that differ. The report shows the span as a span. The bytes back over the link
+  are the link-back records ("Recording a session" above), over the in-world frames of the sessions that hold
+  them; for sessions recorded before that count the report writes "not recorded". "Defer the read-back" is
+  ranked by those bytes and by the fetch and landing time it removes.
 - **The ranking.** A step is ranked only if the card can hold what it puts there (`--card-gb`, else the
   framelog's `vram_budget_mb`, else 32 GiB); the others are listed apart with the reason. Steps that grow no
   resource come first; a step that grows one says so under "Makes worse" and comes after them, whatever it

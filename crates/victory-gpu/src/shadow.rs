@@ -4408,6 +4408,7 @@ impl Shadow {
         if let Some(before) = &*snapshot
             && from < to
         {
+            self.read_through_the_window(from, to);
             // SAFETY: `writing` set the snapshot's bytes of every declared
             // range, at the copy's offsets.
             let before = unsafe { std::slice::from_raw_parts(before.as_ptr().add(from), to - from) };
@@ -4483,6 +4484,19 @@ impl Shadow {
     pub(crate) fn relay_compared(&self, address: usize, len: usize) {
         let (from, to) = self.inside(address, len);
         self.compared(from, to);
+        self.read_through_the_window(from, to);
+    }
+
+    /// Offsets `[from, to)` of the copy are about to be read by a compare on the CPU. Where the copy is a
+    /// window in card memory the CPU maps, those bytes come over the link: counted for the recorder
+    /// (`crate::re_mem::link_back`). Only counts.
+    #[inline]
+    fn read_through_the_window(&self, from: usize, to: usize) {
+        #[cfg(feature = "diagnostics")]
+        if self.mapped && from < to {
+            crate::re_mem::link_back(std::iter::once((self.start + from as u64, (to - from) as u64)));
+        }
+        let _ = (from, to);
     }
 
     /// [`relay`], for a copy in the PC's memory: offsets `[at, at + n)`
@@ -5813,6 +5827,19 @@ impl Shadow {
                 arena: Arena::No,
             });
         }
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
+    /// [`Shadow::unbacked`], as a window in card memory the CPU maps: what a compare on the CPU reads of it
+    /// comes over the link.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn unbacked_window(start: u64, data: *mut u8, len: u64) -> Arc<Shadow> {
+        // SAFETY: an interface pointer nothing calls.
+        let none = unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none, data, 0, start, len);
+        (shadow.mapped, shadow.window) = (true, true);
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow

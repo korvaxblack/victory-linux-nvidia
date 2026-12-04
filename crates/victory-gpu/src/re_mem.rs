@@ -351,6 +351,8 @@ pub(crate) struct State {
     access: BTreeMap<u32, Access>,
     maps: BTreeMap<(u32, u8, u32), Merged>,
     backs: BTreeMap<(u32, u8), (u64, u64, u32)>,
+    /// Bytes copied from the card's memory into PC memory, and the copies, by chunk (0: in no chunk).
+    links: BTreeMap<u32, (u64, u64)>,
     last_draws: u64,
     last_submissions: u64,
     /// Chunks made and ended since the read watch was last told ([`tell`]).
@@ -361,6 +363,10 @@ pub(crate) struct State {
     /// The attribution test's negative control: every piece counts for the chunk its chunk lies in.
     #[cfg(test)]
     wrong: bool,
+    /// A test's own state whose hooks record ([`tests::recorded`]): its frames count the link back, as a
+    /// run's do with the switch.
+    #[cfg(test)]
+    counting: bool,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::new()));
@@ -433,6 +439,7 @@ impl State {
             access: BTreeMap::new(),
             maps: BTreeMap::new(),
             backs: BTreeMap::new(),
+            links: BTreeMap::new(),
             last_draws: 0,
             last_submissions: 0,
             notes: Vec::new(),
@@ -440,6 +447,8 @@ impl State {
             records: Vec::new(),
             #[cfg(test)]
             wrong: false,
+            #[cfg(test)]
+            counting: false,
         }
     }
 
@@ -1032,6 +1041,30 @@ impl State {
         });
     }
 
+    /// The layer copied `bytes` from the card's memory into PC memory for `[from, to)` of title memory: what
+    /// crossed the link back. Counted for the chunks there (0: none) by their share of the range; where the
+    /// copy is of the range itself (`bytes` its length) that is each chunk's own bytes.
+    pub(crate) fn linked(&mut self, from: u64, to: u64, bytes: u64) {
+        let span = to.saturating_sub(from);
+        if span == 0 || bytes == 0 {
+            return;
+        }
+        let parts = self.split(from, to);
+        let mut left = bytes;
+        for (i, &(id, n)) in parts.iter().enumerate() {
+            // (The last takes what rounding left, so the parts add up to `bytes`.)
+            let part = if i + 1 == parts.len() {
+                left
+            } else {
+                ((u128::from(bytes) * u128::from(n) / u128::from(span)) as u64).min(left)
+            };
+            left -= part;
+            let link = self.links.entry(id).or_insert((0, 0));
+            link.0 += part;
+            link.1 += 1;
+        }
+    }
+
     /// A storage request: `chunk` the destination's (0: not known), `offset` in it.
     #[allow(clippy::too_many_arguments)] // the record's own fields
     pub(crate) fn storage(
@@ -1173,6 +1206,28 @@ impl State {
                 pieces: pieces.min(u32::from(u16::MAX)) as u16,
                 why,
             });
+        }
+        // What crossed the link back, by chunk; and one for chunk 0 (the bytes in no chunk) in every frame,
+        // so that a session's records say the recorder counted them even where nothing came back.
+        let mut links = std::mem::take(&mut self.links);
+        let counting = on();
+        #[cfg(test)]
+        let counting = counting || self.counting;
+        if counting {
+            links.entry(0).or_insert((0, 0));
+        }
+        if !links.is_empty() {
+            let time_us = now_us();
+            for (chunk, (bytes, pieces)) in links {
+                self.emit(Record::ReadBack {
+                    chunk: ChunkId(chunk),
+                    frame: ended,
+                    time_us,
+                    bytes: sat32(bytes),
+                    pieces: pieces.min(u64::from(u16::MAX)) as u16,
+                    why: ReadBackWhy::LinkBack,
+                });
+            }
         }
         let frame = (
             sat32(draws.saturating_sub(self.last_draws)),
@@ -1664,6 +1719,41 @@ pub(crate) fn relay_landed<'a>(
     })
 }
 
+/// The layer copied `pieces` (a title address and a length each) from the card's memory into PC memory: the
+/// bytes that crossed the link back, each piece as it was copied (`Host::relay_card_back` and
+/// `Host::card_back`: the pieces fetched of copies in the card's memory; `host::read_backs`: the rows of a
+/// target read back; `Shadow`: a range of a copy in a BAR window that a compare read). The hook only counts:
+/// it takes nothing but addresses and lengths, and what is fetched, merged or handed to the title is the same
+/// with it and without.
+#[inline]
+pub(crate) fn link_back(pieces: impl Iterator<Item = (u64, u64)>) {
+    if !on() {
+        return;
+    }
+    cold(move || {
+        let pieces: Vec<(u64, u64)> = pieces.collect();
+        with(|s| {
+            for (at, n) in pieces {
+                s.linked(at, at.saturating_add(n), n);
+            }
+        });
+    })
+}
+
+/// [`link_back`] of `bytes` copied for the range `[from, to)` of title memory, where they are not the range's
+/// own length (a texture read back comes down in the host's layout and is tiled into the title's). `of` is
+/// called only when recording.
+#[inline]
+pub(crate) fn link_back_of(of: impl FnOnce() -> (u64, u64, u64)) {
+    if !on() {
+        return;
+    }
+    cold(move || {
+        let (from, to, bytes) = of();
+        with(|s| s.linked(from, to, bytes));
+    })
+}
+
 /// Where a storage request writes: its chunk and the offset in it (pages: the first page's chunk).
 fn storage_destination(
     s: &State,
@@ -1884,7 +1974,12 @@ pub(crate) mod tests {
 
     /// What this thread's hooks record while `f` runs, the frame ended after it; and what `f` returned.
     pub(crate) fn recorded<R>(f: impl FnOnce() -> R) -> (R, Vec<Record>) {
-        CAPTURE.with(|c| *c.borrow_mut() = Some(State::new()));
+        CAPTURE.with(|c| {
+            *c.borrow_mut() = Some(State {
+                counting: true,
+                ..State::new()
+            })
+        });
         let r = f();
         let state = CAPTURE.with(|c| c.borrow_mut().take());
         let mut state = state.expect("capturing");
@@ -2492,16 +2587,194 @@ pub(crate) mod tests {
                     assert_eq!(frame + 1, chunk.0);
                     by_frame[frame as usize][2] += 1;
                 }
+                // The frame's count of the link back: nothing came back, and chunk 0's row says so.
+                Record::ReadBack {
+                    chunk: ChunkId(0),
+                    bytes: 0,
+                    why: ReadBackWhy::LinkBack,
+                    ..
+                } => {}
                 ref other => panic!("{other:?}"),
             }
         }
         assert_eq!(by_frame, vec![[1, 1, 1]; PRESENTS as usize]);
     }
 
+    /// The link-back rows of `records`: chunk, bytes, copies.
+    fn link_rows(records: &[Record]) -> Vec<(u32, u32, u16)> {
+        records
+            .iter()
+            .filter_map(|r| match *r {
+                Record::ReadBack {
+                    chunk,
+                    bytes,
+                    pieces,
+                    why: ReadBackWhy::LinkBack,
+                    ..
+                } => Some((chunk.0, bytes, pieces)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// [`two_chunks`]' layout (chunk 2 at 0x20_0000..0x30_0000 inside chunk 1 at 0x10_0000..0x50_0000), and
+    /// four copies from the card's memory: a piece across the border of the two, a piece inside chunk 2, a
+    /// piece that begins below every chunk, and a texture read back (3,000 bytes for a range that is a quarter
+    /// chunk 2's and three quarters chunk 1's). The frame's link-back rows; `wrong`: every piece counted for
+    /// its chunk's parent.
+    fn linked_two_chunks(wrong: bool) -> Vec<(u32, u32, u16)> {
+        let mut s = State::new();
+        s.wrong = wrong;
+        let outer = s.virtual_allocated(NO_KEY, 0x10_0000, 0x40_0000, 0x2000, 0, 4, false);
+        let inner = s.resource_made(
+            NO_KEY,
+            0xabc0,
+            0x20_0000,
+            0,
+            false,
+            0x10_0000,
+            [1, 0, 0, 0x10_0000, 1, 1, 1, 1, 0],
+        );
+        assert_eq!((outer, inner), (1, 2));
+        s.linked(0x2f_f000, 0x30_1000, 0x2000);
+        s.linked(0x21_0000, 0x22_0000, 0x1_0000);
+        s.linked(0x0f_f000, 0x10_1000, 0x2000);
+        s.linked(0x2f_0000, 0x33_0000, 3000);
+        // Nothing for an empty range or no bytes.
+        s.linked(0x21_0000, 0x21_0000, 16);
+        s.linked(0x21_0000, 0x22_0000, 0);
+        s.frame_end(0, 0, 0);
+        link_rows(&s.records)
+    }
+
+    /// Bytes that cross the link back are counted for the chunk each byte lies in: a piece across two chunks
+    /// is split at their border, a piece outside every chunk goes to chunk 0, and bytes that are not the
+    /// range's own length are shared by the chunks' parts of the range and add up to what came down.
+    #[test]
+    fn link_bytes_go_to_the_newest_chunk_over_each_byte() {
+        let k = K as u32;
+        assert_eq!(
+            linked_two_chunks(false),
+            [
+                (0, 4 * k, 1),
+                (1, 4 * k + 4 * k + 2250, 3),
+                (2, 4 * k + 64 * k + 750, 3),
+            ]
+        );
+        // Negative control: counted for the wrong chunk (the one the right chunk lies in), the rows differ.
+        assert_ne!(linked_two_chunks(true), linked_two_chunks(false));
+    }
+
+    /// The hooks at the fetch lists (`Host::relay_card_back`, `Host::card_back`) are given each piece's title
+    /// address and length (`crate::host::fetched_range`) and only count: over seeded lists of pieces of three
+    /// copies, the list after the hook has recorded is the list before (the same copies, offsets and places
+    /// in the fetch buffer, in the same order: what is fetched and merged is decided by that list alone), and
+    /// what was recorded is every piece's bytes, in the chunk of its copy, with one row for chunk 0 a frame.
+    #[test]
+    fn the_fetch_list_is_the_same_with_the_hook_recording() {
+        const LEN: usize = 1 << 20;
+        let mut rng = Rng(0x5eed_0007);
+        for round in 0..200u32 {
+            let mut sides: Vec<Vec<u8>> = (0..3).map(|_| vec![0u8; LEN]).collect();
+            // Three copies of title memory 4 MiB apart, the middle one in no chunk.
+            let starts = [0x7000_0000u64, 0x7040_0000, 0x7080_0000];
+            let copies: Vec<Arc<Shadow>> = sides
+                .iter_mut()
+                .zip(starts)
+                .map(|(side, start)| Shadow::unbacked(start, side.as_mut_ptr(), LEN as u64, true))
+                .collect();
+            let mut pieces: Vec<(Arc<Shadow>, usize, usize, u64)> = Vec::new();
+            let mut total = 0u64;
+            for _ in 0..rng.below(40) {
+                let copy = rng.below(3) as usize;
+                let lo = rng.below(LEN as u64 - 1) as usize;
+                let hi = lo + 1 + rng.below((LEN - lo - 1).min(0x1_0000) as u64) as usize;
+                pieces.push((copies[copy].clone(), lo, hi, total));
+                total += (hi - lo) as u64;
+            }
+            let before: Vec<(usize, usize, usize, u64)> =
+                pieces.iter().map(|(c, lo, hi, at)| (Arc::as_ptr(c) as usize, *lo, *hi, *at)).collect();
+            let by_copy = |copy: usize| -> u64 {
+                pieces.iter().filter(|p| Arc::ptr_eq(&p.0, &copies[copy])).map(|p| (p.2 - p.1) as u64).sum()
+            };
+            let ((), records) = recorded(|| {
+                allocated_with_key(1, starts[0] as usize, LEN);
+                allocated_with_key(2, starts[2] as usize, LEN);
+                link_back(pieces.iter().map(|(copy, lo, hi, _)| crate::host::fetched_range(copy, *lo, *hi)));
+            });
+            let after: Vec<(usize, usize, usize, u64)> =
+                pieces.iter().map(|(c, lo, hi, at)| (Arc::as_ptr(c) as usize, *lo, *hi, *at)).collect();
+            assert_eq!(after, before, "round {round}: the pieces to fetch");
+            let rows = link_rows(&records);
+            let of = |chunk: u32| rows.iter().find(|r| r.0 == chunk).map_or(0, |r| u64::from(r.1));
+            assert_eq!((of(1), of(0), of(2)), (by_copy(0), by_copy(1), by_copy(2)), "round {round}");
+            assert_eq!(rows.iter().map(|r| u64::from(r.1)).sum::<u64>(), total, "round {round}: every byte fetched");
+            assert_eq!(rows.iter().filter(|r| r.0 == 0).count(), 1, "round {round}: chunk 0's row");
+        }
+    }
+
+    /// Off-switch proof for the compare of a copy in a window of card memory the CPU maps
+    /// (`Shadow::copy_back`), where the hook is inside the path: over seeded shader writes, what goes into
+    /// title memory and how much is the same with the hooks recording and without; and what the hook recorded
+    /// is the range the compare read through the window. A copy in PC memory records nothing.
+    #[test]
+    fn a_window_copy_lands_the_same_with_the_hooks_recording() {
+        // (The write watch, its journal and the fault handler are the process's: alone, as watch.rs's
+        // memory tests are, so no other test's asking or guard answers for this one's memory.)
+        let _memory = crate::watch::memory_alone();
+        const PAGES: usize = 8;
+        let len = PAGES * crate::watch::PAGE;
+        let mut rng = Rng(0x5eed_0008);
+        for round in 0..100u32 {
+            // The same writes into two copies of two ranges of title memory: one landed without the
+            // hooks, one with.
+            let from = rng.below(len as u64 / 2) as usize & !3;
+            let to = (from + 4 + rng.below((len - from - 4) as u64) as usize) & !3;
+            let writes: Vec<(usize, u8)> =
+                (0..rng.below(6)).map(|_| (from + rng.below((to - from) as u64) as usize, 1 + rng.below(255) as u8)).collect();
+            let land = |window: bool, record: bool| -> (usize, Vec<u8>, Vec<Record>) {
+                let title = watched(len);
+                let mut side = vec![0u8; len];
+                let copy = if window {
+                    Shadow::unbacked_window(title as u64, side.as_mut_ptr(), len as u64)
+                } else {
+                    Shadow::unbacked(title as u64, side.as_mut_ptr(), len as u64, false)
+                };
+                copy.writing(title + from, to - from);
+                for &(at, value) in &writes {
+                    side[at] = value;
+                }
+                let (written, records) = if record {
+                    recorded(|| copy.copy_back(title + from, to - from))
+                } else {
+                    (copy.copy_back(title + from, to - from), Vec::new())
+                };
+                copy.copy_back_done(&[(title + from, title + to)]);
+                // SAFETY: the test's own memory.
+                let now = unsafe { std::slice::from_raw_parts(title as *const u8, len) }.to_vec();
+                (written, now, records)
+            };
+            let (off, title_off, _) = land(true, false);
+            let (on, title_on, records) = land(true, true);
+            assert_eq!(on, off, "round {round}: bytes put into title memory");
+            assert_eq!(title_on, title_off, "round {round}: title memory");
+            assert_eq!(
+                link_rows(&records).iter().map(|r| r.1 as usize).sum::<usize>(),
+                to - from,
+                "round {round}: the range read through the window"
+            );
+            let (plain, title_plain, records) = land(false, true);
+            assert_eq!((plain, &title_plain), (off, &title_off), "round {round}: a copy in PC memory lands the same");
+            assert_eq!(link_rows(&records), [(0, 0, 0)], "round {round}: and nothing crosses the link for it");
+        }
+    }
+
     /// Off: the hooks return at once and the run's state is not touched.
     #[test]
     fn hooks_do_nothing_without_the_switch() {
         assert!(!on() && !recording());
+        link_back(std::iter::once((0x1000_0000, 0x1000)));
+        link_back_of(|| unreachable!("asked only when recording"));
         virtual_allocated(0x1000_0000, 0x1000, 0, 0, 4, false);
         virtual_freed(0x1000_0000, 0, 0x8000);
         physical_allocated(0x40, 4, 0);
@@ -2831,9 +3104,11 @@ pub(crate) mod tests {
                 (3, CopyEvent::Dropped, CopyPlace::CardCopy, 0x1_0000),
             ]
         );
-        // The frame's Access row, then its Frame record, then (the helper's) the next frame's.
-        let tail: Vec<u8> = records.iter().rev().take(3).map(Record::type_id).collect();
-        assert_eq!(tail, [1, 1, 10]);
+        // The frame's Access row and its count of the link back, then its Frame record, then (the helper's)
+        // the next frame's count and Frame record.
+        let tail: Vec<u8> = records.iter().rev().take(5).map(Record::type_id).collect();
+        assert_eq!(tail, [1, 15, 1, 15, 10]);
+        assert_eq!(link_rows(&records), [(0, 0, 0), (0, 0, 0)]);
         let a = rows(&records);
         assert_eq!(
             (a.len(), a[0].chunk, a[0].storage_written_bytes),
