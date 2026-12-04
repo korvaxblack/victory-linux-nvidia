@@ -40,6 +40,9 @@ pub use victory_gpu::keep_off_the_frames_cores;
 /// The harness's check mode (`VICTORY_RE_TABLE` with `VICTORY_RE_CHECK=1`): started once by the launcher.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::re_check::start as start_re_check;
+/// Placement by table (`VICTORY_PLACE=<table file>`): started once by the launcher, after check mode.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use victory_gpu::re_place::start as start_re_place;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 

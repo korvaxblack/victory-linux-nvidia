@@ -243,6 +243,19 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     #[cfg(feature = "diagnostics")]
     victory_gpu::re_mem::virtual_allocated(at as usize, size, asked_kind, flags, asked, !constrained);
+    // Placement by table (`VICTORY_PLACE`; off, one relaxed load): the placer is told of the allocation and
+    // who chose its address. It observes: `at` is the system's memory, as without the switch.
+    #[cfg(feature = "diagnostics")]
+    if victory_gpu::re_place::on() {
+        let shape = victory_gpu::re_place::allocation_shape(
+            !constrained,
+            asked_kind & MEM_COMMIT != 0,
+            lowest as u64,
+            highest as u64,
+            requirements.Alignment as u64,
+        );
+        victory_gpu::re_place::virtual_allocated(at as usize, size, asked_kind, flags, asked, shape);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }
@@ -3335,6 +3348,45 @@ pub(crate) mod tests {
         assert!((p as usize) + (16 << 30) <= 1 << 40, "{p:p}");
         // SAFETY: our own reservation.
         assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+    }
+
+    /// Placement by table (`VICTORY_PLACE`): without the switch its hook is off, and an allocation is the
+    /// system's as before. What the hook would tell the placer of each call is true of what the system gave:
+    /// an address of the system's choice lies in the bounds and on the alignment the shape names, so memory
+    /// held against that shape is held against what the title was promised.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn placements_hook_is_off_and_its_shape_is_what_the_system_keeps() {
+        use victory_gpu::re_place::{allocation_shape, on};
+        use victory_re::place::{Shape, fits};
+        assert!(std::env::var_os("VICTORY_PLACE").is_none(), "run the tests without VICTORY_PLACE");
+        assert!(!on());
+        // (kind, flags, the alignment `XMemVirtualAlloc` asks the system for.)
+        let calls = [
+            (MEM_RESERVE | MEM_COMMIT, GRAPHICS, 0),
+            (PAGES_2M | MEM_RESERVE | MEM_COMMIT, GRAPHICS | 7 << 12, 2 * MIB),
+            (MEM_RESERVE | MEM_COMMIT, GRAPHICS | ADDRESS_32BIT, 0),
+        ];
+        for (kind, flags, alignment) in calls {
+            let size = 4 * MIB;
+            let p = XMemVirtualAlloc(std::ptr::null_mut(), size, kind, flags, PAGE_READWRITE);
+            assert!(!p.is_null());
+            assert!(!on());
+            let (lowest, highest) = address_range(flags);
+            let shape = allocation_shape(false, kind & MEM_COMMIT != 0, lowest as u64, highest as u64, alignment as u64);
+            assert!(matches!(shape, Shape::Fresh { .. }));
+            assert!(fits(p as u64, size as u64, shape), "{p:p} for kind {kind:#x}, flags {flags:#x}: {shape:?}");
+            // The memory is the process's own, as ever: written and read back.
+            // SAFETY: committed above, `size` bytes.
+            unsafe {
+                p.cast::<u8>().add(size - 1).write(0x5A);
+                assert_eq!(p.cast::<u8>().add(size - 1).read(), 0x5A);
+                assert_ne!(VirtualFree(p, 0, MEM_RELEASE), 0);
+            }
+        }
+        // A reservation and a commit at the title's base are not the system's to place.
+        assert_eq!(allocation_shape(false, false, 0, u64::MAX, 0), Shape::Reservation);
+        assert_eq!(allocation_shape(true, true, 0, u64::MAX, 0), Shape::TitleAddress);
     }
 
     #[test]

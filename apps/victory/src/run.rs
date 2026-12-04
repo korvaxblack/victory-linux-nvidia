@@ -258,10 +258,18 @@ pub fn run(
         // table. It places nothing.
         #[cfg(windows)]
         victory_hle::start_re_check();
+        // Placement by table (VICTORY_PLACE=<table file>; off by default): the run's allocations decided by
+        // the table and tested against it. Today it decides and logs; no memory is moved (notes/PLACE-PLAN.md).
+        #[cfg(windows)]
+        victory_hle::start_re_place();
     }
     #[cfg(not(feature = "diagnostics"))]
     if std::env::var_os("VICTORY_RE").is_some_and(|d| !d.is_empty()) {
         println!("VICTORY_RE: ignored, this is a release build (the harness records in the diagnostics build)");
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    if std::env::var_os("VICTORY_PLACE").is_some_and(|d| !d.is_empty()) {
+        println!("VICTORY_PLACE: ignored, this is a release build (placement by table is in the diagnostics build)");
     }
     victory_hle::runtime::set_image_path(image.base(), exe);
     println!(

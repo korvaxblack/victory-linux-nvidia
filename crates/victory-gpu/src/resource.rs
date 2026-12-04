@@ -1257,6 +1257,9 @@ pub(crate) extern "system" fn create_heap(
         desc.properties.kind,
         desc.flags,
     );
+    // (Placement by table, `VICTORY_PLACE`: off, one relaxed load. It observes.)
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::re_place::heap_made(desc.size, info.alignment);
     object::hand_out(HEAP, heap, iid, &HEAP_IIDS, out)
 }
 
@@ -5343,6 +5346,29 @@ mod tests {
         for r in [committed, placed, at, heap] {
             slot::<Release>(r, 0x10)(r);
         }
+    }
+
+    /// Placement by table (`VICTORY_PLACE`) is told of a heap and leaves it what it is without the switch: the
+    /// layer's own zeroed, aligned memory, of the description given.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn placement_is_told_of_a_heap_and_leaves_it_as_it_is() {
+        let chain = victory_re::ContextKey(0x51C0_FFEE);
+        let (made, said) = crate::re_place::tests::placing_heaps(chain, || heap(1 << 20));
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(said[0].contains("(entry 7, class 2): not placed, 1048576 bytes stay on today's path"), "{}", said[0]);
+        // SAFETY: a heap we just made.
+        let memory = unsafe { &(*made.cast::<Heap>()).memory };
+        assert_eq!(memory.ptr.as_ptr() as u64 % KIB_64, 0);
+        assert!(memory.attributes.is_none(), "from the layer's allocator, as ever");
+        // SAFETY: the heap's own megabyte.
+        let bytes = unsafe { std::slice::from_raw_parts(memory.ptr.as_ptr(), 1 << 20) };
+        assert!(bytes.iter().all(|&b| b == 0));
+        assert_eq!(slot::<Release>(made, 0x10)(made), 0);
+        // Off again: a heap says nothing.
+        assert!(!crate::re_place::on());
+        let quiet = heap(1 << 16);
+        assert_eq!(slot::<Release>(quiet, 0x10)(quiet), 0);
     }
 
     #[test]

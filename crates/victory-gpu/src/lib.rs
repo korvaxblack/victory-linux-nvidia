@@ -105,6 +105,11 @@ mod re_frame;
 pub mod re_mem;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod re_read;
+// Placement by table (VICTORY_PLACE, diagnostics builds, off by default): the switch, the check and the hooks
+// at the allocation calls. It decides and logs; it hands the title no card memory yet (notes/PLACE-PLAN.md).
+#[cfg(all(windows, feature = "diagnostics"))]
+#[doc(hidden)]
+pub mod re_place;
 #[cfg(windows)]
 mod residency;
 pub mod resource;
