@@ -59,9 +59,19 @@ pub fn gap(
     let has_memory = !memory.rows.is_empty();
     let has_access = data.any(|r| matches!(r, Record::Access(_)));
     let has_time = processor.total() > 0 || !processor.threads.is_empty();
+    // A step is listed against a resource only if it is a candidate and frees that resource; those that make
+    // another resource worse come after those that make none worse, and say so.
     let top = |amount: &dyn Fn(&Step) -> f64| -> Cell {
-        let mut ranked: Vec<&Step> = steps.iter().filter(|s| amount(s) > 0.0).collect();
-        ranked.sort_by(|a, b| amount(b).total_cmp(&amount(a)));
+        let mut ranked: Vec<&Step> = steps
+            .iter()
+            .filter(|s| s.candidate() && amount(s) > 0.0)
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.worse
+                .is_empty()
+                .cmp(&a.worse.is_empty())
+                .then(amount(b).total_cmp(&amount(a)))
+        });
         if ranked.is_empty() {
             return Cell::text("none the records support");
         }
@@ -69,7 +79,13 @@ pub fn gap(
             .iter()
             .take(3)
             .enumerate()
-            .map(|(i, s)| format!("{}. {}", i + 1, s.what))
+            .map(|(i, s)| {
+                if s.worse.is_empty() {
+                    format!("{}. {}", i + 1, s.what)
+                } else {
+                    format!("{}. {} (but {})", i + 1, s.what, s.worse)
+                }
+            })
             .collect();
         Cell::text(listed.join("; "))
     };
@@ -182,15 +198,17 @@ pub fn gap(
         "section 15 (the classifier, the ledgers)",
         &[
             "Step",
-            "Gap closed: the four resources' shares, summed (d)",
+            "Freed: its shares of what all candidate steps free, summed over the four resources (d)",
+            "Makes worse (d)",
             "Still unproved",
         ],
         "no step: the records give no area a class and no producer a clean clamp record",
     );
-    for step in steps.iter().take(10) {
+    for step in steps.iter().filter(|s| s.candidate()).take(10) {
         table.row(vec![
             Cell::text(&step.what),
             Cell::ratio(Some(step.score)),
+            Cell::text(if step.worse.is_empty() { "nothing" } else { &step.worse }),
             Cell::text(&step.unproved),
         ]);
     }
@@ -693,7 +711,7 @@ pub fn processor(data: &Data, processor: &Processor, steps: &[Step]) -> Section 
     );
     for step in steps
         .iter()
-        .filter(|s| s.nanos.iter().sum::<u64>() > 0)
+        .filter(|s| s.candidate() && s.nanos.iter().sum::<u64>() > 0)
         .take(MOST_ROWS)
     {
         let mut row = vec![Cell::text(&step.what)];
@@ -2185,7 +2203,8 @@ fn recommendations(data: &Data, steps: &[Step], link: &Link) -> Section {
     let mut table = Table::new(
         "Each candidate change and what it moves",
         &format!(
-            "the memory ledger, the processor ledger, the GPU ledger, Access sums (over the {}), the classifier; ordered by the share of the end-state gap closed",
+            "the memory ledger, the processor ledger, the GPU ledger, Access sums (over the {}), the classifier; \
+             steps that make no resource worse first, then those that grow one; each group by what it frees",
             data.per_words()
         ),
         &[
@@ -2199,11 +2218,13 @@ fn recommendations(data: &Data, steps: &[Step], link: &Link) -> Section {
             "Span no longer handed back a frame (d)",
             "Evidence (m)",
             "Still unproved",
-            "Gap closed: the four resources' shares, summed (d)",
+            "Makes worse (d)",
+            "Freed: its shares of what all candidate steps free, summed over the four resources (d)",
         ],
         "no candidate: the records give no area a class 1 to 5, no producer a clean clamp record, and no redundant wait",
     );
-    for (i, step) in steps.iter().enumerate().take(MOST_ROWS) {
+    let candidates: Vec<&Step> = steps.iter().filter(|s| s.candidate()).collect();
+    for (i, step) in candidates.iter().enumerate().take(MOST_ROWS) {
         table.row(vec![
             Cell::count(i as u64 + 1),
             Cell::text(&step.what),
@@ -2221,10 +2242,38 @@ fn recommendations(data: &Data, steps: &[Step], link: &Link) -> Section {
             Cell::bytes((step.span_back as f64 / frames) as i128),
             Cell::text(&step.evidence),
             Cell::text(&step.unproved),
+            Cell::text(if step.worse.is_empty() { "nothing" } else { &step.worse }),
             Cell::ratio(Some(step.score)),
         ]);
     }
     section.table(table);
+    section.text(
+        "A negative figure is a resource the step grows (a placement moves an area's own bytes from PC \
+         memory onto the card). It is named under \"Makes worse\", it adds nothing to the step's score, and a \
+         step that grows any resource is ranked after every step that grows none: a gain in one resource \
+         never offsets a loss in another.",
+    );
+    let mut refused = Table::new(
+        "Not candidates: placements the card cannot hold",
+        "the memory ledger's targets against the card's size (--card-gb, else the framelog's vram_budget_mb, else the larger nominal card)",
+        &[
+            "Change",
+            "Card memory freed (d)",
+            "PC memory freed (d)",
+            "Why it is not a candidate (d)",
+        ],
+        "none: no placement alone grows card memory past the card's size",
+    );
+    for step in steps.iter().filter(|s| !s.candidate()).take(MOST_ROWS) {
+        refused.row(vec![
+            Cell::text(&step.what),
+            Cell::bytes(step.card),
+            Cell::bytes(step.pc),
+            Cell::text(&step.refused),
+        ]);
+    }
+    section.table(refused);
+    let steps: Vec<&Step> = candidates;
     if steps.is_empty() {
         return section;
     }

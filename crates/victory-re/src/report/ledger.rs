@@ -108,6 +108,34 @@ pub struct Memory {
     pub card_today: u64,
     pub pc_target: u64,
     pub card_target: u64,
+    /// The card's memory the placements are judged against, and where the figure is from ([`card_size`]).
+    pub card_size: u64,
+    pub card_size_from: &'static str,
+    /// Areas whose placement is not a candidate on that card, and why: it alone would grow card memory past
+    /// the card's size. No step, no removable time and no link saving is counted for them.
+    pub refused: BTreeMap<ContextKey, String>,
+}
+
+/// The card's memory in bytes, and where the figure is from: the size given (`--card-gb`), else the driver's
+/// budget in the framelog (`vram_budget_mb`), else the larger nominal card.
+pub fn card_size(data: &Data) -> (u64, &'static str) {
+    let reported = data
+        .inputs
+        .framelog
+        .as_ref()
+        .and_then(|f| f.mean("vram_budget_mb"))
+        .filter(|mb| *mb > 0.0);
+    match (data.inputs.card, reported) {
+        (Some(bytes), _) => (bytes, "the size given with --card-gb"),
+        (None, Some(mb)) => (
+            (mb as u64) << 20,
+            "the framelog's vram_budget_mb, the driver's budget",
+        ),
+        (None, None) => (
+            CARD_VIEWS[0].1,
+            "the larger nominal card: no --card-gb and no framelog was given",
+        ),
+    }
 }
 
 /// The memory ledger of the reference frame.
@@ -183,6 +211,25 @@ pub fn memory(data: &Data) -> Memory {
     memory
         .rows
         .sort_by_key(|r| (std::cmp::Reverse(r.pc_today + r.card_today), r.area));
+    (memory.card_size, memory.card_size_from) = card_size(data);
+    for row in &memory.rows {
+        let grows = row.card_target.saturating_sub(row.card_today);
+        if let Some(key) = row.area
+            && grows > 0
+            && memory.card_today + grows > memory.card_size
+        {
+            memory.refused.insert(
+                key,
+                format!(
+                    "it puts {} more on the card, which with the {} held today is past the card's {} ({})",
+                    super::doc::bytes(grows.into()),
+                    super::doc::bytes(memory.card_today.into()),
+                    super::doc::bytes(memory.card_size.into()),
+                    memory.card_size_from
+                ),
+            );
+        }
+    }
     memory
 }
 
@@ -336,10 +383,16 @@ impl Processor {
     }
 }
 
-pub fn processor(data: &Data) -> Processor {
+/// The processor ledger. `memory`: the memory ledger, for the placements it refuses (nothing is removable by
+/// a placement that is not a candidate).
+pub fn processor(data: &Data, memory: &Memory) -> Processor {
     let mut p = Processor::default();
     for (key, verdict) in &data.verdicts.keys {
-        let class = data.placement(*key);
+        let class = if memory.refused.contains_key(key) {
+            Class::Unknown
+        } else {
+            data.placement(*key)
+        };
         let spent = &data.amount(*key).nanos;
         let removed = removed_nanos(class, verdict.evidence.cpu_reads(), spent);
         for i in 0..6 {
@@ -405,9 +458,22 @@ pub struct Step {
     pub span_back: u64,
     pub evidence: String,
     pub unproved: String,
-    /// How much of the end-state gap it closes: the sum, over the four resources (card memory, PC memory,
-    /// processor time, link bytes to the card), of the share of that resource's gap.
+    /// What it makes worse, in words (empty: nothing): a resource it grows. A step that makes something worse
+    /// is ranked after every step that does not, whatever it frees elsewhere.
+    pub worse: String,
+    /// Why it is not a candidate (empty: it is one): the card cannot hold what it puts there
+    /// ([`Memory::refused`]). Such a step is ranked nowhere, closes no gap and has no score.
+    pub refused: String,
+    /// How much it frees: the sum, over the four resources (card memory, PC memory, processor time, link
+    /// bytes to the card), of its share of what all candidate steps free of that resource. A resource it
+    /// grows adds nothing here and is said in `worse`: a gain in one resource never offsets a loss in another.
     pub score: f64,
+}
+
+impl Step {
+    pub fn candidate(&self) -> bool {
+        self.refused.is_empty()
+    }
 }
 
 /// The link, over the frames the per-frame figures are over: bytes sent to the card, today and under the
@@ -461,8 +527,9 @@ pub fn producers(data: &Data) -> BTreeMap<u64, Producer> {
     out
 }
 
-/// The candidate steps, ranked by how much of the gap each closes, and the link bytes they are measured
-/// against.
+/// The steps, ranked, and the link bytes they are measured against. First the candidates that make no
+/// resource worse, by their score; then the candidates that grow a resource (it is said in [`Step::worse`]);
+/// last, with no score, the placements the card cannot hold ([`Step::refused`]).
 pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>, Link) {
     let sessions = data.inputs.sessions.len();
     let read_watch =
@@ -474,7 +541,13 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
     for (&key, verdict) in &data.verdicts.keys {
         // The class and what was seen: every record. The amounts: the frames the per-frame figures are over.
         let (e, a) = (&verdict.evidence, data.amount(key));
-        let class = data.placement(key);
+        // A placement the card cannot hold is not made: the area stays as today.
+        let refused = memory.refused.get(&key);
+        let class = if refused.is_some() {
+            Class::Unknown
+        } else {
+            data.placement(key)
+        };
         link.up += a.sent;
         link.span_back += a.fetched;
         // To the card: what the processor newly wrote and the card read, once. Back: what the title consumed.
@@ -514,6 +587,24 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
             "{} instances, {} chunk-frames, {} of {sessions} sessions",
             e.instances, e.frames, e.sessions
         );
+        if let Some(why) = refused {
+            let row = rows.get(&Some(key));
+            steps.push(Step {
+                what: format!(
+                    "place area {} as class {} ({})",
+                    data.name(Some(key)),
+                    verdict.class as u8,
+                    verdict.class.name()
+                ),
+                card: row.map_or(0, |r| i128::from(r.card_today) - i128::from(r.card_target)),
+                pc: row.map_or(0, |r| i128::from(r.pc_today) - i128::from(r.pc_target)),
+                evidence,
+                unproved: missing.join("; "),
+                refused: why.clone(),
+                ..Step::default()
+            });
+            continue;
+        }
         if matches!(class, Class::Mixed | Class::Unknown) {
             // A read-back nothing was seen to consume can still be deferred.
             let nanos = removed_nanos(class, consumed, &a.nanos);
@@ -552,7 +643,7 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
             span_back: a.fetched - back_target,
             evidence,
             unproved: missing.join("; "),
-            score: 0.0,
+            ..Step::default()
         };
         if step.card != 0
             || step.pc != 0
@@ -616,21 +707,45 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
             0.0
         }
     };
-    let card_gap = memory.card_today as f64 - memory.card_target as f64;
-    let pc_gap = memory.pc_today as f64 - memory.pc_target as f64;
+    // What the candidate steps free of each resource, all together: each step's share is of that.
+    let freed = |amount: &dyn Fn(&Step) -> i128| -> f64 {
+        steps
+            .iter()
+            .filter(|s| s.candidate())
+            .map(|s| amount(s).max(0) as f64)
+            .sum()
+    };
+    let (card_freed, pc_freed) = (freed(&|s| s.card), freed(&|s| s.pc));
     let link_gap = (link.up - link.up_target) as f64;
     for step in &mut steps {
-        step.score = share(step.card as f64, card_gap)
-            + share(step.pc as f64, pc_gap)
+        let mut worse = Vec::new();
+        if step.card < 0 {
+            worse.push(format!(
+                "card memory grows by {}",
+                super::doc::bytes(-step.card)
+            ));
+        }
+        if step.pc < 0 {
+            worse.push(format!("PC memory grows by {}", super::doc::bytes(-step.pc)));
+        }
+        step.worse = worse.join("; ");
+        if !step.candidate() {
+            continue;
+        }
+        step.score = share(step.card as f64, card_freed)
+            + share(step.pc as f64, pc_freed)
             + share(
                 step.nanos.iter().sum::<u64>() as f64,
                 processor.removable_total() as f64,
             )
             + share(step.link_up as f64, link_gap);
     }
+    // Candidates first; among them those that make nothing worse first; then by what they free.
     steps.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
+        b.candidate()
+            .cmp(&a.candidate())
+            .then(b.worse.is_empty().cmp(&a.worse.is_empty()))
+            .then(b.score.total_cmp(&a.score))
             .then(b.own_count.cmp(&a.own_count))
             .then_with(|| a.what.cmp(&b.what))
     });

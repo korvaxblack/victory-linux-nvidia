@@ -20,7 +20,7 @@ pub fn build(inputs: &Inputs) -> Doc {
     let data = data::Data::new(inputs);
     let memory = ledger::memory(&data);
     let views = ledger::card_views(&data, &memory);
-    let processor = ledger::processor(&data);
+    let processor = ledger::processor(&data, &memory);
     let gpu = ledger::gpu(&data);
     let (steps, link) = ledger::steps(&data, &memory, &processor);
     let gap = ledger::gap(&data, &memory, &processor, &link);

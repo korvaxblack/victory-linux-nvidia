@@ -214,6 +214,8 @@ pub struct ReportFiles {
     pub roles: Option<PathBuf>,
     /// The console profile to budget against, where the header's is not wanted.
     pub console: Option<u8>,
+    /// The card's memory in GiB (`--card-gb`), where the framelog's budget or the nominal 32 is not wanted.
+    pub card_gb: Option<f64>,
     /// The hazard interpreter's verdicts, where the caller has them already; `None`: the interpreter is run
     /// over the sessions that hold Command and Barrier records ([`hazards_of`]).
     pub hazards: Option<Hazards>,
@@ -244,6 +246,10 @@ pub fn report_to(files: &[PathBuf], extra: ReportFiles, out: &Path) -> Result<St
         side: loaded.side,
         table,
         console: extra.console,
+        card: extra
+            .card_gb
+            .filter(|gb| gb.is_finite() && *gb > 0.0)
+            .map(|gb| (gb * (1u64 << 30) as f64) as u64),
         framelog: extra
             .framelog
             .as_ref()

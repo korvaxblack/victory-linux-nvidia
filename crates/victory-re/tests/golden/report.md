@@ -27,14 +27,14 @@ Bytes back over the link are not recorded. What a landing records is the span th
 
 *Built from: section 15 (the classifier, the ledgers).*
 
-| Step | Gap closed: the four resources' shares, summed (d) | Still unproved |
-|---|---|---|
-| place area 0000000000000011 (streamed textures) as class 1 (card-only) | 2.45 | a read-watch on this key (no fault or sample names it); seen in 2 of the 4 sessions a trusted key asks for |
-| place area 0000000000000022 as class 2 (CPU writes, card reads) | 0.83 | seen in 1 of the 4 sessions a trusted key asks for |
-| place area 0000000000000033 as class 5 (not read by the card) | 0.67 | a read-watch on this key (no fault or sample names it); seen in 1 of the 4 sessions a trusted key asks for |
-| place area 0000000000000044 as class 4 (shader writes or card reads, CPU reads at few sites) | 0.05 | seen in 1 of the 4 sessions a trusted key asks for |
-| drop our redundant waits and transitions in pass 000000000000b2b2 | 0.00 | the replay proof (--prune-check) on a captured frame |
-| drop the clamps for producer program 0000000000000d15 | 0.00 | that the producer's values are bounded in every scene |
+| Step | Freed: its shares of what all candidate steps free, summed over the four resources (d) | Makes worse (d) | Still unproved |
+|---|---|---|---|
+| place area 0000000000000011 (streamed textures) as class 1 (card-only) | 2.45 | nothing | a read-watch on this key (no fault or sample names it); seen in 2 of the 4 sessions a trusted key asks for |
+| place area 0000000000000022 as class 2 (CPU writes, card reads) | 0.83 | nothing | seen in 1 of the 4 sessions a trusted key asks for |
+| place area 0000000000000033 as class 5 (not read by the card) | 0.67 | nothing | a read-watch on this key (no fault or sample names it); seen in 1 of the 4 sessions a trusted key asks for |
+| place area 0000000000000044 as class 4 (shader writes or card reads, CPU reads at few sites) | 0.05 | nothing | seen in 1 of the 4 sessions a trusted key asks for |
+| drop our redundant waits and transitions in pass 000000000000b2b2 | 0.00 | nothing | the replay proof (--prune-check) on a captured frame |
+| drop the clamps for producer program 0000000000000d15 | 0.00 | nothing | that the producer's values are bounded in every scene |
 
 ## The memory ledger
 
@@ -435,16 +435,24 @@ A relay landing hands back the span the submissions declared for shader writes: 
 
 **Each candidate change and what it moves**
 
-*Built from: the memory ledger, the processor ledger, the GPU ledger, Access sums (over the 12 in-world frames (1000 draws or more; of 14 Frame records)), the classifier; ordered by the share of the end-state gap closed.*
+*Built from: the memory ledger, the processor ledger, the GPU ledger, Access sums (over the 12 in-world frames (1000 draws or more; of 14 Frame records)), the classifier; steps that make no resource worse first, then those that grow one; each group by what it frees.*
 
-| Rank | Change | Card memory freed (d) | PC memory freed (d) | Processor time removed a frame (d) | Card work of ours removed | Link bytes a frame, to the card (d) | Span no longer handed back a frame (d) | Evidence (m) | Still unproved | Gap closed: the four resources' shares, summed (d) |
-|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | place area 0000000000000011 (streamed textures) as class 1 (card-only) | 2.00 GiB | 16.00 GiB | 0.323 ms | its sends, compares and alias copies | 32.55 KiB | 0 B | 2 instances, 2 chunk-frames, 2 of 2 sessions | a read-watch on this key (no fault or sample names it); seen in 2 of the 4 sessions a trusted key asks for | 2.45 |
-| 2 | place area 0000000000000022 as class 2 (CPU writes, card reads) | 0 B | 5.00 GiB | 0.500 ms | its sends, compares and alias copies | 0 B | 0 B | 1 instances, 4 chunk-frames, 1 of 2 sessions | seen in 1 of the 4 sessions a trusted key asks for | 0.83 |
-| 3 | place area 0000000000000033 as class 5 (not read by the card) | 4.00 GiB | 0 B | 0.000 ms | its card copy and the sends that fill it | 0 B | 0 B | 1 instances, 0 chunk-frames, 1 of 2 sessions | a read-watch on this key (no fault or sample names it); seen in 1 of the 4 sessions a trusted key asks for | 0.67 |
-| 4 | place area 0000000000000044 as class 4 (shader writes or card reads, CPU reads at few sites) | 0 B | 1.00 GiB | 0.000 ms | its sends and compares | 0 B | 0 B | 1 instances, 2 chunk-frames, 1 of 2 sessions | seen in 1 of the 4 sessions a trusted key asks for | 0.05 |
-| 5 | drop our redundant waits and transitions in pass 000000000000b2b2 | 0 B | 0 B | 0.000 ms | 2 waits and transitions of ours | 0 B | 0 B | the hazard interpreter over 2 recorded frames | the replay proof (--prune-check) on a captured frame | 0.00 |
-| 6 | drop the clamps for producer program 0000000000000d15 | 0 B | 0 B | 0.000 ms | 2 clamp passes | 0 B | 0 B | 2 executions, the clamp changed no value in 2 | that the producer's values are bounded in every scene | 0.00 |
+| Rank | Change | Card memory freed (d) | PC memory freed (d) | Processor time removed a frame (d) | Card work of ours removed | Link bytes a frame, to the card (d) | Span no longer handed back a frame (d) | Evidence (m) | Still unproved | Makes worse (d) | Freed: its shares of what all candidate steps free, summed over the four resources (d) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | place area 0000000000000011 (streamed textures) as class 1 (card-only) | 2.00 GiB | 16.00 GiB | 0.323 ms | its sends, compares and alias copies | 32.55 KiB | 0 B | 2 instances, 2 chunk-frames, 2 of 2 sessions | a read-watch on this key (no fault or sample names it); seen in 2 of the 4 sessions a trusted key asks for | nothing | 2.45 |
+| 2 | place area 0000000000000022 as class 2 (CPU writes, card reads) | 0 B | 5.00 GiB | 0.500 ms | its sends, compares and alias copies | 0 B | 0 B | 1 instances, 4 chunk-frames, 1 of 2 sessions | seen in 1 of the 4 sessions a trusted key asks for | nothing | 0.83 |
+| 3 | place area 0000000000000033 as class 5 (not read by the card) | 4.00 GiB | 0 B | 0.000 ms | its card copy and the sends that fill it | 0 B | 0 B | 1 instances, 0 chunk-frames, 1 of 2 sessions | a read-watch on this key (no fault or sample names it); seen in 1 of the 4 sessions a trusted key asks for | nothing | 0.67 |
+| 4 | place area 0000000000000044 as class 4 (shader writes or card reads, CPU reads at few sites) | 0 B | 1.00 GiB | 0.000 ms | its sends and compares | 0 B | 0 B | 1 instances, 2 chunk-frames, 1 of 2 sessions | seen in 1 of the 4 sessions a trusted key asks for | nothing | 0.05 |
+| 5 | drop our redundant waits and transitions in pass 000000000000b2b2 | 0 B | 0 B | 0.000 ms | 2 waits and transitions of ours | 0 B | 0 B | the hazard interpreter over 2 recorded frames | the replay proof (--prune-check) on a captured frame | nothing | 0.00 |
+| 6 | drop the clamps for producer program 0000000000000d15 | 0 B | 0 B | 0.000 ms | 2 clamp passes | 0 B | 0 B | 2 executions, the clamp changed no value in 2 | that the producer's values are bounded in every scene | nothing | 0.00 |
+
+A negative figure is a resource the step grows (a placement moves an area's own bytes from PC memory onto the card). It is named under "Makes worse", it adds nothing to the step's score, and a step that grows any resource is ranked after every step that grows none: a gain in one resource never offsets a loss in another.
+
+**Not candidates: placements the card cannot hold**
+
+*Built from: the memory ledger's targets against the card's size (--card-gb, else the framelog's vram_budget_mb, else the larger nominal card).*
+
+**Absent.** none: no placement alone grows card memory past the card's size
 
 Totals over every step: card memory 6.00 GiB, PC memory 22.00 GiB, processor time 0.823 ms a frame, link bytes 32.55 KiB to the card a frame (of 65.92 KiB today), and 0 B a frame of span no longer handed back for comparing (of 512 B today; a span, not link bytes: section 9). These are quantities the records support: bytes, counts, card memory. Nothing here predicts a frame rate.
 

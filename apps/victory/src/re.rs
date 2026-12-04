@@ -65,6 +65,10 @@ enum Command {
         /// The console profile to budget against (default: what the first session's header says).
         #[arg(long, value_enum)]
         console: Option<ConsoleProfile>,
+        /// The card's memory in GiB: a placement that would grow card memory past it is not a candidate
+        /// (default: the framelog's vram_budget_mb, else 32).
+        #[arg(long)]
+        card_gb: Option<f64>,
         /// The folder to write into.
         #[arg(short, long)]
         output: PathBuf,
@@ -104,6 +108,7 @@ pub(crate) fn run(options: Options) -> Result<()> {
             framelog,
             roles,
             console,
+            card_gb,
             output,
         } => {
             let console = console.map(|c| match c {
@@ -119,6 +124,7 @@ pub(crate) fn run(options: Options) -> Result<()> {
                 framelog,
                 roles,
                 console,
+                card_gb,
                 hazards: None,
             };
             said(commands::report_to(&files, extra, &output))
@@ -200,6 +206,7 @@ mod tests {
             framelog,
             roles,
             console,
+            card_gb,
             output,
         }) = parse(&line)
         else {
@@ -218,7 +225,14 @@ mod tests {
                 PathBuf::from("out")
             )
         );
-        assert!(console.is_none());
+        assert!(console.is_none() && card_gb.is_none());
+        assert!(matches!(
+            parse(&["report", "a.vre", "--card-gb", "16", "-o", "out"]),
+            Ok(Command::Report {
+                card_gb: Some(gb),
+                ..
+            }) if gb == 16.0
+        ));
         assert!(matches!(
             parse(&["report", "a.vre", "--console", "s", "-o", "out"]),
             Ok(Command::Report {

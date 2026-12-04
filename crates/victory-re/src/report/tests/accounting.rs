@@ -134,12 +134,12 @@ fn a_per_frame_figure_is_over_the_in_world_frames() {
     // The ledger's sums: 4 ms over 2 frames. Read over every frame (the wrong reading), 54 ms over 100.
     let data = Data::new(&inputs);
     assert_eq!(
-        (ledger::processor(&data).mechanisms[0], data.world_frames),
+        (ledger::processor(&data, &ledger::memory(&data)).mechanisms[0], data.world_frames),
         (4_000_000, 2)
     );
     let wrong = Data::read(&inputs, Reading { every_frame: true, ..Reading::default() });
     assert_eq!(
-        (ledger::processor(&wrong).mechanisms[0], wrong.world_frames),
+        (ledger::processor(&wrong, &ledger::memory(&wrong)).mechanisms[0], wrong.world_frames),
         (54_000_000, 100)
     );
     let doc = build(&inputs);
@@ -209,7 +209,7 @@ fn a_declared_span_is_not_link_traffic() {
     let (ranked, link) = {
         let data = Data::new(&inputs);
         let memory = ledger::memory(&data);
-        let processor = ledger::processor(&data);
+        let processor = ledger::processor(&data, &memory);
         ledger::steps(&data, &memory, &processor)
     };
     // 4,096 bytes a frame go up and stay (the area is mixed): no link gap, so the step's score is its share
@@ -355,7 +355,7 @@ fn an_area_used_through_others_is_not_unused() {
     assert_eq!((row(0xD5).pc_target, row(0xD5).card_target), (GIB, 0));
     let steps = |data: &Data| -> Vec<String> {
         let memory = ledger::memory(data);
-        let processor = ledger::processor(data);
+        let processor = ledger::processor(data, &memory);
         ledger::steps(data, &memory, &processor).0.into_iter().map(|s| s.what).collect()
     };
     let listed = steps(&data);
@@ -370,3 +370,92 @@ fn an_area_used_through_others_is_not_unused() {
     assert!(listed.iter().any(|s| s.contains("00000000000000d1") && s.contains("class 5")), "{listed:?}");
 }
 
+/// Defect 4. A step is a candidate only if the card can hold what it puts there, and a step that makes one
+/// resource worse is never ranked above one that makes none worse. Area C1 (40 GiB the processor writes and
+/// the card reads, no card copy) would put 40 GiB on a 32 GiB card: not a candidate. Area C2 (2 GiB, the
+/// same) grows card memory by 2 GiB to free 2 GiB of PC memory: listed, said to make card memory worse, and
+/// ranked below C3, which frees copies and worsens nothing.
+#[test]
+fn a_step_that_makes_a_resource_worse_does_not_lead() {
+    let mut r = frames(0, 4, 2000);
+    r.extend([
+        chunk_of(1, 0xC1, 40 * GIB, 0, Entry::Committed, 0),
+        chunk_of(2, 0xC2, 2 * GIB, 0, Entry::Committed, 0),
+        chunk_of(3, 0xC3, GIB, 0, Entry::Committed, 0),
+        made(3, 0, CopyPlace::CpuSide, GIB / 4),
+        made(3, 0, CopyPlace::CardCopy, GIB),
+    ]);
+    for id in 1..=3 {
+        r.push(access(id, 1, |a| {
+            (a.cpu_written_bytes, a.sent_bytes, a.send_ns) = (4096, 4096, 1000)
+        }));
+    }
+    let inputs = of(vec![scene("a.vre", "play", r)]);
+    let doc = build(&inputs);
+    let steps = table_of(&doc, "15. Totals and ranked recommendations", "Each candidate change");
+    let change = steps.0.iter().position(|c| c == "Change").unwrap();
+    let ranked: Vec<&str> = steps.1.iter().map(|r| r[change].as_str()).collect();
+    assert!(
+        ranked.iter().all(|what| !what.contains("00000000000000c1")),
+        "a step past the card's size is ranked: {ranked:?}"
+    );
+    let at = |key: &str| {
+        ranked
+            .iter()
+            .position(|what| what.contains(key))
+            .unwrap_or_else(|| panic!("{key} is not ranked: {ranked:?}"))
+    };
+    assert!(at("00000000000000c3") < at("00000000000000c2"), "{ranked:?}");
+    // No step is listed as closing the card-memory gap unless it frees card memory, and the one that is not
+    // a candidate closes no gap.
+    let gap = table_of(&doc, "The end-state gap", "Today against");
+    let closes = cell(&gap, "Card memory", "The ranked steps");
+    assert!(!closes.contains("00000000000000c1") && !closes.contains("00000000000000c2"), "{closes}");
+    let closes = cell(&gap, "PC memory", "The ranked steps");
+    assert!(!closes.contains("00000000000000c1"), "{closes}");
+    // C2 does free PC memory: it is listed there, after C3, with what it costs.
+    assert!(
+        closes.starts_with("1. place area 00000000000000c3") && closes.contains("c2 as class 2")
+            && closes.contains("(but card memory grows by 2.00 GiB)"),
+        "{closes}"
+    );
+    assert_eq!(cell(&steps, "place area 00000000000000c2", "Makes worse"), "card memory grows by 2.00 GiB");
+    assert_eq!(cell(&steps, "place area 00000000000000c3", "Makes worse"), "nothing");
+    // The one the card cannot hold is shown apart, with the reason.
+    let refused = table_of(&doc, "15. Totals and ranked recommendations", "Not candidates");
+    let why = cell(&refused, "place area 00000000000000c1", "Why it is not a candidate");
+    assert!(why.contains("40.00 GiB more on the card") && why.contains("32.00 GiB"), "{why}");
+
+    // The ledger: C2 frees more than C3 by its score, and is ranked after it all the same (ranking by the
+    // score alone, the wrong order, would lead with C2); C1 has no score, removes no time and saves no link
+    // bytes.
+    let ranked = |inputs: &Inputs| {
+        let data = Data::new(inputs);
+        let memory = ledger::memory(&data);
+        let processor = ledger::processor(&data, &memory);
+        (ledger::steps(&data, &memory, &processor).0, processor)
+    };
+    let (listed, processor) = ranked(&inputs);
+    let step = |key: &str| listed.iter().find(|s| s.what.contains(key)).unwrap();
+    let order: Vec<bool> = listed.iter().map(|s| s.candidate()).collect();
+    assert_eq!(order, [true, true, false]);
+    assert!(step("c2").score > step("c3").score, "{} {}", step("c2").score, step("c3").score);
+    assert!(listed[0].what.contains("c3") && listed[0].worse.is_empty());
+    assert_eq!((step("c1").score, step("c1").nanos, step("c1").link_up), (0.0, [0; 6], 0));
+    assert_eq!((step("c1").card, step("c1").pc), (-40 * i128::from(GIB), 40 * i128::from(GIB)));
+    // Only the candidates' time is removable: 1,000 ns of sends each for C2 and C3.
+    assert_eq!(processor.removable_total(), 2000);
+
+    // The card's size is an input: on a 64 GiB card C1 is a candidate, and still ranked after C3.
+    let larger = Inputs { card: Some(64 * GIB), ..of(inputs.sessions.clone()) };
+    let (listed, processor) = ranked(&larger);
+    assert!(listed.iter().all(|s| s.candidate()));
+    assert!(listed[0].what.contains("c3"), "{:?}", listed.iter().map(|s| &s.what).collect::<Vec<_>>());
+    assert_eq!(processor.removable_total(), 3000);
+    // And with the driver's budget in a framelog (16 GiB) and no size given, C1 is refused against that.
+    let mut logged = of(inputs.sessions.clone());
+    logged.framelog = Some(Framelog::parse("vram_budget_mb\n16384\n"));
+    let memory = ledger::memory(&Data::new(&logged));
+    assert_eq!(memory.card_size, 16 * GIB);
+    assert!(memory.refused.contains_key(&ContextKey(0xC1)) && memory.refused.len() == 1);
+}

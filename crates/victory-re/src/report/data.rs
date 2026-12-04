@@ -252,6 +252,9 @@ pub struct Inputs {
     pub table: Option<Table>,
     /// The console profile to budget against; `None`: the first session's header says.
     pub console: Option<u8>,
+    /// The card's memory in bytes, where given (`--card-gb`): what a step may not grow card memory past.
+    /// `None`: the framelog's `vram_budget_mb`, else the larger nominal card (`ledger::card_size`).
+    pub card: Option<u64>,
     pub framelog: Option<Framelog>,
     pub profile: Option<Profile>,
     /// Our own role words by key (a local `roles.tsv`).

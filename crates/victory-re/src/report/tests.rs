@@ -575,6 +575,7 @@ fn full_inputs() -> Inputs {
         ],
         table: Some(Table::from_verdicts(&[0xAB; 16], &verdicts)),
         console: None,
+        card: None,
         framelog: Some(Framelog::parse(
             "at_s,frames,draws,ask_ms,refresh_ms,texture_ms,vram_used_mb,vram_budget_mb\n\
              1,400,12,0.5,0.5,1,20992,30720\n2,60,2400,2.5,1.5,4,20992,30720\n3,60,2600,3.5,2.5,6,20992,30720\n",
@@ -773,7 +774,7 @@ fn the_ledgers_add_up() {
 
     // The processor ledger: every Access time, and what the placements remove (all of 11's and 22's; 44 keeps
     // its fetching, which the processor was seen to read; 55, mixed, keeps everything).
-    let processor = ledger::processor(&data);
+    let processor = ledger::processor(&data, &memory);
     assert_eq!(
         processor.mechanisms,
         [6_000_000, 1_000_000, 500_000, 2_350_000, 125_000, 600_000]
