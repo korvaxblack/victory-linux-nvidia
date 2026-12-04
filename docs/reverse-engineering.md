@@ -3,10 +3,10 @@
 The harness records, while the title runs, what it does with its memory and its GPU work, and turns the
 records into reports: what should live on the card, what our layer spends today, and what each placement would
 cost in card memory. It places nothing. This page starts with the sessions of a first use, in order, then covers
-the scripts under `scripts/linux/re/` one by one: recording a session, the measurements beside one, reading the
-reports, check mode, the placement switch, the replay proof, function fingerprints, the Ghidra fact passes, the
-decompile pass for the functions the harness names, the optional agent setup,
-and what stays on your machine.
+the scripts under `scripts/linux/re/` one by one: recording a session, the measurements beside one, the processor
+profile, reading the reports, check mode, the placement switch, the replay proof, function fingerprints, the
+Ghidra fact passes, the decompile pass for the functions the harness names, the optional agent setup, and what
+stays on your machine.
 
 **Anything an AI agent reads is sent to its model provider.** A fact file, a report, a log line, a decompiled
 function: once an agent has read it, it has left your machine, whatever the files do. Decide what an agent may
@@ -412,6 +412,138 @@ takes it with `--offset-file` (or the number itself with `--offset-us`). With `-
 kernel takes it, perf's times are Unix times and need neither. Without a time, samples are matched over the whole
 run.
 
+## The processor profile
+
+`threads.sh` says how much processor time each thread group spends; the profile says where it goes. It samples the
+title's process with `perf record` (cycles, 999 times a second: not 1000, which would run in step with the timer
+tick) and places every sample in a module, in a function and in a thread group, with how much of it is spinning:
+the title's code, our layer, vkd3d-proton, Wine, the driver and the kernel, per frame. Like `threads.sh` it works
+from outside the process and changes nothing in it.
+
+It is meant for a **plain play run**: `FRAMES=1` (for the frame count), and no `session.sh` recording, whose own
+watching (the memory hooks, the read watch, the record writer) would be in the profile it measures.
+
+```sh
+FRAMES=1 scripts/linux/play.sh                                     # first terminal: play to the spot
+sudo sysctl -w kernel.perf_event_paranoid=1                        # once a boot (or CAP_PERFMON)
+scripts/linux/re/perf_cpu.sh --dir $VL_RE/profiles/<spot> --seconds 60 \
+    --frametime ~/.local/share/victory-linux/logs/play-<stamp>.frametime.csv     # second terminal
+```
+
+`--dir` may not be inside the checkout. The process is found as for `threads.sh` (`--pid` names it instead).
+`--freq HZ` changes the rate, `--groups FILE` the thread-groups file (default `$VL_RE/thread-groups.tsv`, then
+the built-in patterns of `threads.sh`), `--top N` the number of title functions in the offsets file (default 40, at
+most 256: what the decompile pass takes in one run). `--dry-run` prints the two commands. The script refuses to
+start without `perf` on `PATH`, or with `kernel.perf_event_paranoid` above 1 and no `CAP_PERFMON`, and says the
+`sysctl` to set.
+
+What it does, in order: reads each thread's group and processor time and copies `/proc/<pid>/maps` (and the last
+frame of the frame-time file); runs
+`perf record -e cycles -F 999 -p <pid> -o <dir>/perf-cpu-<stamp>.data -- sleep 60`; reads the threads and the
+maps again; streams `perf script -F tid,period,event,ip` into `perf_cpu.py`, which writes the files and prints the
+summary. To read a kept `.data` file again, run that pipe yourself; `--dry-run` prints it for a stamp's files:
+
+```sh
+RE_STAMP=<stamp> scripts/linux/re/perf_cpu.sh --dir <dir> --pid 1 --dry-run    # its second line is the pipe
+```
+
+**How time is counted.** Each thread's total is its processor time between the two readings, from `/proc`
+(`schedstat`'s run time, the kernel's user plus system time in nanoseconds; its ticks where there is no
+`schedstat`): exact. Only the split of that time within a thread comes from the samples, weighted by their period
+(cycles), not counted one each. The figures are milliseconds a frame (the frames between the two readings), or a
+second without `--frametime`. A thread that ended during the span, or that neither reading saw, has its samples
+scaled by the process's average (the summary says how much); a thread with time and no sample counts as
+`unsampled`.
+
+**Modules and roles.** The modules come from both maps readings, so a module loaded or unloaded during the span is
+known. A PE image (a file that starts with `MZ` and `PE\0\0`) spans `SizeOfImage` from its mapping at offset 0 (its
+headers, at the image base): Wine maps the headers from the file but may read the sections into anonymous memory,
+so the mappings' own extents are not the image's. ELF files and other files: their own mappings. Then, by file name
+and folder:
+
+| Role | What |
+|---|---|
+| `title` | `victory-image-<16 hex>.dll` and `victory-image-<16 hex>-p<8 hex>.dll`, the prepared copies of the title's images: printed as `title` (the largest: the executable, whose offsets the harness uses) and `title.2`, `title.3`, ... for images of its own DLLs |
+| `layer` | `victory.exe` |
+| `vkd3d-proton`, `dxgi`, `nvapi`, `dlss` | `d3d12.dll` and `d3d12core.dll`; `dxgi.dll`; `nvapi*.dll`; `*nvngx*.dll` |
+| `wine` | every other PE file: Wine's own (`ntdll.dll`, `kernelbase.dll`, ...) |
+| `wine-unix` | `.so` files under a `lib/wine/` folder, and Wine's loader |
+| `vulkan` | `libvulkan*`, `winevulkan*`, `vulkan-1.dll` |
+| `driver` | `libnvidia-*`, `libGLX_nvidia*`, `libEGL_nvidia*`, `libcuda*` |
+| `system` | every other ELF file, and the vdso |
+| `kernel` | addresses at or above 1 << 47 (and 0): system calls, page faults, the scheduler |
+| `anonymous` | code in no file: generated code, stubs, and an image Wine could not map from its file |
+| `unsampled` | a thread's time without a sample of it |
+
+What is printed names roles, thread groups, offsets and the basenames of modules that are not the title's: the
+title is only ever `title`, no path and no thread name is printed, and a PE file that is not under a Wine or Windows
+folder (nor beside `victory.exe`) is printed as `pe-other`, since one loaded from the title's folder may carry the
+title's text in its name.
+
+**Functions.** A sample in a PE image goes to its function through the image's exception table (`.pdata`), read
+from the file on disk through seeks (the title's is several hundred MB). A chained entry counts with its primary
+function: an entry whose unwind RVA has bit 0 set points to another entry, and an `UNWIND_INFO` with
+`UNW_FLAG_CHAININFO` names the entry it continues; at most 4 steps are followed. Code in no entry (a leaf function,
+which needs no unwind data, or an image without `.pdata`) counts by 256-byte block, said as `block`. ELF files, the
+kernel and anonymous code count by module only. Our layer's functions get names where `llvm-symbolizer` is on
+`PATH` and `victory.pdb` lies beside the mapped `victory.exe` (`build-xwin.sh` deploys it there): it takes a PE's
+addresses as its preferred image base plus the RVA and finds the PDB beside the image (checked by a test with LLVM
+18, `clang-cl` and `lld-link`, which runs where those are installed). Without them the layer's functions are
+offsets, and the summary says why.
+
+**Spin.** A sample is spinning when a `PAUSE` instruction (F3 90) lies in the 8 bytes ending 2 bytes after its
+address (the sample lands on the `PAUSE` or just after it), as the module's file on disk holds them; PE images
+only. The summary gives the spin share by thread group, by role and by module and function, and the kernel's share
+by thread group.
+
+**The files**, in `--dir`, all local only (they hold the title's offsets; the maps and `.data` hold paths):
+
+| File | |
+|---|---|
+| `perf-cpu-<stamp>.data` | perf's own data, kept |
+| `cpu-<stamp>.maps`, `cpu-<stamp>.end.maps` | `/proc/<pid>/maps` at the start and the end |
+| `cpu-<stamp>.start.threads`, `cpu-<stamp>.end.threads` | each thread's group and processor time (no names) |
+| `cpu-<stamp>.txt` | the summary, as printed: the total and by thread group (with spin and kernel shares), by role, by module, the biggest group-by-role cells, the top 20 title functions, the top 20 layer functions, the top 10 vkd3d-proton functions, the samples and the share left unattributed. Short enough to paste into a chat; no path, no thread name |
+| `cpu-<stamp>.functions.tsv` | a row a function, block or module, by time: role, module (`title` for the title), kind, entry RVA, size, ms a frame (or a second), share, spin share, hottest sampled RVA, the top two thread groups, our layer's name |
+| `cpu-<stamp>.offsets.txt` | the title's top N functions as the decompile pass's offsets file: the hottest sampled offset of each, a line, then after `#` its ms a frame, its spin share and its function's entry (or block) |
+
+**The title's hot functions, decompiled.** The offsets file is a list of the functions the harness names, read by
+the decompile pass like the one `victory re sites` writes, under the owner's decision of 2026-12-04 ("Decompiling
+the functions the harness names" below) and its limits: the text stays in the knowledge base and the lead agent's
+chat, never the repository.
+
+```sh
+scripts/linux/re/ghidra/pass.sh <build id> decompile $VL_RE/profiles/<spot>/cpu-<stamp>.offsets.txt
+```
+
+Its offsets are of the image named `title` only (the executable, whose build id the pass takes); a function of
+`title.2` and the others is in the summary and the TSV, not in the offsets file.
+
+**What not to trust.**
+
+- **Spin, where the code in memory is not the file.** The bytes are read from the file on disk: code that is
+  protected, packed or decrypted at run time, code patched in memory (hooks, Wine's hot-patching), or a file
+  replaced since it was mapped make the spin figures of that module wrong. F3 90 inside another instruction's
+  bytes counts too; a wait without `PAUSE` (a plain load loop, a yield or `Sleep(0)` loop) does not.
+- **Skid.** A cycles sample lands on an instruction a little after the one that spent the cycles: hottest offsets
+  are approximate, and a sample at a function's last bytes can count in the next function.
+- **Cycles are not time.** Within a thread the split is by cycles: a cycle at a lower clock lasts longer. The
+  thread totals are exact, the split approximate.
+- **Leaf functions** have no `.pdata` entry: they count as 256-byte blocks. The decompile pass asks Ghidra for
+  the function holding the block's hottest offset, and Ghidra knows most leaf functions from their calls.
+- **Threads not read at both ends** (ended during the span, or started and ended inside it) are scaled by the
+  process's average; the summary gives their share.
+- **No hardware counter** (a virtual machine): perf falls back to a software clock event; the summary says so,
+  and the split is then by time.
+
+**Status.** `perf_cpu.py` and `perf_cpu.sh` are tested by `scripts/linux/re/test_perf_cpu.py` with a synthetic PE
+image (sections whose file alignment is not their section alignment, plain, bit-0 and `UNW_FLAG_CHAININFO` chained
+`.pdata` entries, a `PAUSE` loop), synthetic maps, `perf script` text and `/proc` trees, and a stand-in `perf`; the
+seek reader, the module lookup and the function lookup are checked against plain reference forms. The real `perf
+record` and `perf script` (perf 6.8) ran against a Linux process; it has not run against the title under Wine yet.
+Its first run on your machine is its first test there: check that the `title` share is about the processor time the
+title's threads take in `threads.sh`.
+
 ## Reading the reports
 
 `victory re`, a subcommand of `victory.exe`, reads the records. On Linux, `scripts/linux/re/victory.sh re ...`
@@ -783,7 +915,7 @@ documentation for how to select stdio, open a project read-only and turn tools o
 
 | In the tree | Local only (the knowledge base) |
 |---|---|
-| All code and tests of the harness; this page | `.vre` files, `perf` data, fault books, captures, `session.toml` |
+| All code and tests of the harness; this page | `.vre` files, `perf` data, fault books, captures, `session.toml`, processor profiles (`perf_cpu.sh`'s files) |
 | Later, by the owner's decision: placement tables (hashes and classes only) | `functions.tsv`, `roles.tsv`, `contexts.tsv` (the chains behind keys), `thread-groups.tsv`, `questions.md`, notes |
 | Synthetic fixtures our own code makes | The Ghidra project, its logs, any listing, the executable |
 | | Keys files, offsets files (`victory re sites`), and `ghidra/decompiled/`: the decompiled text of the named functions |
@@ -796,7 +928,7 @@ What enforces it:
 - CI's "no title names" step covers notes and docs: role words are generic ("constants ring writer").
 - `docs/asset-policy.md`: build identities and per-build offsets under our names are allowed; any part of the
   executable, and anything disassembled or decompiled, is not. The fingerprints store no byte pattern at all.
-- The record writer, `kb-init.sh`, `session.sh`, `threads.sh`, `perf_mem.sh`, the fact writer and
+- The record writer, `kb-init.sh`, `session.sh`, `threads.sh`, `perf_mem.sh`, `perf_cpu.sh`, the fact writer and
   `victory re sites` refuse a path inside a directory that holds `.victory-root`. The decompile pass's writer
   refuses that too, and any folder that is not inside a knowledge base.
 
@@ -809,6 +941,7 @@ What enforces it:
 | `scripts/linux/re/threads.sh`, `threads.py` | processor time and run-queue wait by thread group, as Thread records |
 | `scripts/linux/re/perf_mem.sh` | `perf mem record` on the title's process |
 | `scripts/linux/re/perf_mem_join.py` | the samples joined with a session's records, as AccessSample records |
+| `scripts/linux/re/perf_cpu.sh`, `perf_cpu.py` | the processor profile: time by module, function and thread group, spinning, and the title's top functions as an offsets file |
 | `scripts/linux/re/fixtures/side_files.txt` | the record format's shared test fixture (hex text): read and written the same by the Rust and the Python side |
 | `scripts/linux/re/kb-init.sh` | the knowledge base |
 | `scripts/linux/re/lib.sh` | shared: the checkout check, the process lookup, labels |
@@ -819,7 +952,7 @@ What enforces it:
 | `scripts/linux/re/ghidra/fpcore.py` | the passes' pure parts: BLAKE3, `.pdata`, masking, call graph, pointer slice, wait loops |
 | `scripts/linux/re/ghidra/facts.py` | the fact format, its parser and writer |
 | `scripts/linux/re/ghidra/diff_builds.py` | two builds' identities compared (no Ghidra) |
-| `scripts/linux/re/test_re.py`, `test_perf_mem_join.py` | the tests: `python3 -m unittest` in `scripts/linux/re` |
+| `scripts/linux/re/test_re.py`, `test_perf_mem_join.py`, `test_perf_cpu.py` | the tests: `python3 -m unittest` in `scripts/linux/re` |
 | `crates/victory-re/` | the records, the classifier, the hazard interpreter, check mode's rules, the reports: `cargo test -p victory-re` |
 | `crates/victory-gpu/src/re_mem.rs`, `re_read.rs`, `re_frame.rs`, `re_check.rs`, `replay/prune.rs` | the layer's hooks: memory, the read watch, frame structure, check mode, the replay proof |
 | `crates/victory-re/src/place.rs`, `crates/victory-gpu/src/re_place.rs`, `notes/PLACE-PLAN.md` | placement by table (`VICTORY_PLACE`): the decision, the layer's switch and hooks, the study and what is blocked |
