@@ -6698,6 +6698,13 @@ pub(crate) fn walls_trace() -> bool {
 /// ([`late`]) did not, at any stage: the flights' lists were settled
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
+/// The title memory a piece `[lo, hi)` of `shadow` fetched from the card's memory is of: its address and
+/// length, for the recorder's count of the link back (`crate::re_mem::link_back`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn fetched_range(shadow: &crate::shadow::Shadow, lo: usize, hi: usize) -> (u64, u64) {
+    (shadow.span().0 + lo as u64, hi.saturating_sub(lo) as u64)
+}
+
 fn read_backs(list: &HostList) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
@@ -6711,6 +6718,9 @@ fn read_backs(list: &HostList) {
         // copy was recorded).
         unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
+                // (The rows the list copied from the card into this buffer.)
+                #[cfg(feature = "diagnostics")]
+                crate::re_mem::link_back((0..*rows).map(|line| ((*at + line * pitch) as u64, *row as u64)));
                 let from = data.cast::<u8>().cast_const();
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
@@ -7602,6 +7612,11 @@ impl Host {
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
         };
+        // What comes down over the link: the pieces as they are fetched (whole ones with the check).
+        #[cfg(feature = "diagnostics")]
+        crate::re_mem::link_back(
+            check.as_ref().map_or(&pieces, |c| &c.copies).iter().map(|(shadow, lo, hi, _)| fetched_range(shadow, *lo, *hi)),
+        );
         f.sent += 1;
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
         let copy_queue = f.queue.clone();
@@ -7947,6 +7962,9 @@ impl Host {
             if let Err(e) = ran {
                 fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e})"));
             }
+            // What came down over the link.
+            #[cfg(feature = "diagnostics")]
+            crate::re_mem::link_back(pieces.iter().map(|&(i, lo, hi, _)| fetched_range(&plan.ranges[i].shadow, lo, hi)));
             {
                 use crate::shadow::CARD_STATS;
                 CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);

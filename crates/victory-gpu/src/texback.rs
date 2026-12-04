@@ -154,6 +154,20 @@ impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
     }
+
+    /// The bytes the list copies from the texture into the read-back buffer: each subresource's rows at its
+    /// row pitch.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn fetched_bytes(&self) -> u64 {
+        self.footprints
+            .iter()
+            .zip(&self.rows)
+            .map(|(footprint, &rows)| {
+                let f = footprint.Footprint;
+                u64::from(f.RowPitch) * u64::from(rows) * u64::from(f.Depth)
+            })
+            .sum()
+    }
 }
 
 /// Records a host copy from a texture already in COPY_SOURCE.
@@ -227,6 +241,9 @@ pub(crate) fn land(back: &Back) {
         return;
     }
     let (at, end) = back.range();
+    // (What the list copied from the card into the read-back buffer: every subresource's rows.)
+    #[cfg(feature = "diagnostics")]
+    crate::re_mem::link_back_of(|| (at as u64, end as u64, back.fetched_bytes()));
     let size = end - at;
     let mut tiled = vec![0u8; size];
     // Keep title bytes the subresources do not cover.
