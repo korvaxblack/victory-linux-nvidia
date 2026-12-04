@@ -1,6 +1,10 @@
 //! The context key (§2.4): what identifies "the same allocation" across runs of one build. A short chain of the
 //! title's return offsets at an entry point, hashed with the entry point's number.
 //!
+//! A chain names an allocation call. Where that cannot tell uses apart (a resource the layer makes itself, with
+//! no call of the title's on the stack; one call site that asks for different kinds of memory), the key is made
+//! from what the area is: [`crate::attribution`].
+//!
 //! The hashing is a pure function of the entry and the offsets ([`key_of`]), and so is the choice of which
 //! return addresses make the chain ([`chain_of`]); only the capture itself is the system's
 //! (`RtlCaptureStackBackTrace`, Windows only).

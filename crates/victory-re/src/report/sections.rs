@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use super::data::{Data, PLACES, entry_name};
 use super::doc::{Basis, Cell, Section, Table, bytes, ms};
 use super::ledger::{self, CardView, Gap, Gpu, Link, MECHANISMS, Memory, Processor, Step};
+use crate::attribution::Part;
 use crate::classify::Class;
 use crate::{ContextKey, CopyPlace, Phase, Record, StorageEvent, TextureEvent};
 
@@ -1205,6 +1206,67 @@ fn memory_map(data: &Data) -> Section {
          says how they are counted), also summed over every instance and session: a size of the allocations \
          made, not of what is held at one time. An instance pages are mapped into (or into a chunk inside \
          it) is a range that shows pages: it holds none of its own.",
+    );
+    // The keys made from what an area is.
+    let mut what = Table::new(
+        "Areas keyed by what they are",
+        "Chunk, ResourceDesc (the allocation type, flags and protection of a virtual allocation; the dimension, \
+         format and flags of a resource the layer made for a placed view; the outermost chunk each lies in)",
+        &[
+            "Area",
+            "Keyed by",
+            "The key its chunks shared before",
+            "Lies in (the outermost chunk's area)",
+            "Instances (m)",
+            "Class (d)",
+        ],
+        "no chunk is keyed by what it is: every key is the hash of a chain of title offsets alone",
+    );
+    let mut keyed: Vec<_> = data.parts.iter().collect();
+    keyed.sort_by_key(|(key, part)| {
+        let instances = data.verdict(Some(**key)).map_or(0, |v| v.evidence.instances);
+        (part.before(), std::cmp::Reverse(instances), **key)
+    });
+    for (key, part) in keyed.iter().take(MOST_ROWS) {
+        let (by, within) = match **part {
+            Part::Described { within, .. } => (
+                "what the title's view says the resource is; made by the layer at the view's first use, on \
+                 no allocation call of the title's",
+                Some(within),
+            ),
+            Part::Shaped { .. } => ("the chain of title offsets and what the title asked for", None),
+            Part::Mapped { within, .. } => ("where it maps and whose pages", Some(within)),
+        };
+        let before = part.before();
+        what.row(vec![
+            Cell::text(data.name(Some(**key))),
+            Cell::text(by),
+            Cell::text(if before.0 == 0 {
+                "0000000000000000 (no title frame)".to_owned()
+            } else {
+                format!("{:016x}", before.0)
+            }),
+            Cell::text(match within {
+                Some(ContextKey(0)) => "no chunk".to_owned(),
+                Some(within) => data.name(Some(within)),
+                None => "-".to_owned(),
+            }),
+            Cell::count(data.verdict(Some(**key)).map_or(0, |v| v.evidence.instances.into())),
+            class_cell(data.class(Some(**key))),
+        ]);
+    }
+    section.table(what);
+    section.text(
+        "A chain of title offsets names an allocation call. Where it cannot tell uses apart, the key is made \
+         from what the area is instead, so each use is an area with a class of its own. A resource the layer \
+         makes for a view the title placed at an address has no allocation call (the layer makes it at the \
+         view's first use): it is keyed by its dimension, format and flags and by the area of the outermost \
+         chunk its address lies in. A virtual allocation is keyed by its chain and by the allocation type, \
+         flags and page protection the title asked for: one call site that reserves ranges and commits blocks \
+         is one area for each. In a recording made before the recorder ended them, a resource of the layer's \
+         is never ended: it goes on naming its address after the title has put other memory there, and the \
+         time of buffer mechanisms (asking, guarding, refresh copies) counted for it is of refreshes of \
+         buffer copies whose span covers its bytes.",
     );
     // How many distinct full chains share each key's chain cut to depths 1 to 5.
     let full: BTreeSet<(u16, Vec<u32>, ContextKey)> = data
