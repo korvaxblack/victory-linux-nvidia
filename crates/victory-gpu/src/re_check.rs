@@ -23,7 +23,7 @@ const LINE_EVERY: Duration = Duration::from_secs(1);
 
 /// Why check mode is not on.
 #[derive(Debug, PartialEq, Eq)]
-enum Off {
+pub(crate) enum Off {
     /// `VICTORY_RE_CHECK=1` is not set.
     NotAsked,
     /// It is, without `VICTORY_RE_TABLE`.
@@ -41,6 +41,12 @@ fn load(check: Option<&str>, table: Option<&Path>, build: [u8; 16]) -> Result<Ta
         return Err(Off::NotAsked);
     }
     let path = table.filter(|p| !p.as_os_str().is_empty()).ok_or(Off::NoTable)?;
+    read_table(path, build)
+}
+
+/// The table in the file at `path`, for a run of `build`: [`Off::Unreadable`] or [`Off::OtherBuild`] if it is
+/// not one this run can be held against (what check mode and placement, `crate::re_place`, both ask).
+pub(crate) fn read_table(path: &Path, build: [u8; 16]) -> Result<Table, Off> {
     let text = std::fs::read_to_string(path).map_err(|e| Off::Unreadable(format!("{}: {e}", path.display())))?;
     let table = Table::parse(&text).map_err(|e| Off::Unreadable(format!("{}: {e}", path.display())))?;
     let run = victory_re::format::hex(&build);

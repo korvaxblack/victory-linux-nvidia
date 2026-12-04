@@ -2104,6 +2104,28 @@ pub(crate) mod tests {
         with(|s| s.virtual_allocated((ContextKey(key), [0; 6], 0), at as u64, size as u64, 0x3000, 0, 4, false))
     }
 
+    /// For placement's tests (`crate::re_place`): the key the recorder gives a virtual allocation (of `kind`,
+    /// `flags` and `protection`) or a heap made where the title's chain is `offsets`.
+    pub(crate) fn key_recorded(entry: Entry, offsets: &[u32], kind: u32, flags: u64, protection: u32) -> ContextKey {
+        let mut chain = [0u32; 6];
+        chain[..offsets.len()].copy_from_slice(offsets);
+        let key = (victory_re::context::key_of(entry, offsets), chain, offsets.len() as u8);
+        let ((), records) = recorded(|| {
+            with(|s| match entry {
+                Entry::VirtualAlloc => s.virtual_allocated(key, 0x1_0000_0000, 0x1_0000, kind, flags, protection, false),
+                Entry::Heap => s.heap_made(key, 1, 0x1_0000_0000, 0x1_0000, kind, flags as u32),
+                _ => unreachable!("the two entries placement's hooks are at"),
+            });
+        });
+        records
+            .iter()
+            .find_map(|r| match r {
+                Record::Chunk { key, .. } => Some(*key),
+                _ => None,
+            })
+            .expect("a Chunk record")
+    }
+
     pub(super) fn capturing() -> bool {
         // (Borrowed: a hook is recording into it now.)
         CAPTURE.with(|c| c.try_borrow().map_or(true, |c| c.is_some()))

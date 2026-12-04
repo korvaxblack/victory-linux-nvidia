@@ -4,7 +4,7 @@ The harness records, while the title runs, what it does with its memory and its 
 records into reports: what should live on the card, what our layer spends today, and what each placement would
 cost in card memory. It places nothing. This page starts with the sessions of a first use, in order, then covers
 the scripts under `scripts/linux/re/` one by one: recording a session, the measurements beside one, reading the
-reports, check mode, the replay proof, function fingerprints, the Ghidra fact passes, the optional agent setup,
+reports, check mode, the placement switch, the replay proof, function fingerprints, the Ghidra fact passes, the optional agent setup,
 and what stays on your machine.
 
 **Anything an AI agent reads is sent to its model provider.** A fact file, a report, a log line, a decompiled
@@ -461,6 +461,102 @@ is refused, since its keys are offsets of that build's image. Processor reads ar
 (`--read`) or a perf join, so a check session without either tests writes, card reads, shader writes and
 mappings.
 
+## From the report to a placement
+
+`VICTORY_PLACE=<table file>` (diagnostics build, off by default) is the run that follows a clean check: the
+title's allocations decided by the placement table. The owner's end state is memory of class 2 (the processor
+writes it, the card reads it) living in card memory the processor writes through the resizable BAR, where the
+layer neither watches nor refreshes nor sends it.
+
+**What the switch does today, and what it does not.** It decides, checks and logs. It moves no memory: no way
+of handing the title card memory could be proven without the card, the driver and the title, so the layer's
+card answers every request with the reason it cannot (`notes/PLACE-PLAN.md` has the study: card memory is
+mapped where the driver chooses, not where the title's call allows; under Wine the system does not know such a
+mapping; pages cannot be mapped into it). A run with the switch plays exactly as a run without it. Its log
+says, for every area the table puts in class 2 or 3, how many bytes it is and what stands between it and card
+memory, and it measures the one fact the next step turns on: where the driver maps card memory.
+
+### 1. The table, from the report
+
+```sh
+scripts/linux/re/victory.sh re classify $VL_RE/sessions/*/re-*.vre -o $VL_RE/builds/table-1.toml
+```
+
+Give it every session of the build (memory sessions, the perf join's `*.samples.vre`, the read-watch sessions):
+a class rests on all of them together. The file (`crates/victory-re/src/table.rs`) is TOML, hashes and numbers
+only:
+
+```toml
+format = 1
+build = "<32 hex: the title's build>"
+sessions = 5
+
+[[key]]
+id = "<16 hex: the context key>"
+entry = 1          # the entry point the area is made at (1 a virtual allocation, 7 a heap, ...)
+kind = 12288
+size_class = 26    # ceil(log2(bytes)) of its largest instance
+class = 2          # 1 to 6, as in "Check mode" above
+evidence = { instances = 4, frames = 9000, sessions = 5 }
+```
+
+Read the report's section 3 beside it. To hold an area back, set its `class` to 6 by hand (mixed: nothing is
+placed and nothing contradicts); do not remove the row. The table stays in the knowledge base, not in the tree.
+
+### 2. Check mode first
+
+```sh
+scripts/linux/re/session.sh --spot street --scene play --mem --read $VL_RE/notes/keys-1.txt \
+  --table $VL_RE/builds/table-1.toml
+scripts/linux/re/victory.sh re report $VL_RE/sessions/*/re-*.vre --table $VL_RE/builds/table-1.toml \
+  -o $VL_RE/reports/checked
+```
+
+Play ground the earlier sessions did not cover. `--read` with the class 2 and 3 keys is what makes a processor
+read visible; without it the check tests writes, card reads, shader writes and mappings only. Go on to step 3
+when the report's section 14 holds no contradiction of a class 2 or class 3 key. A key that contradicts goes
+back to step 1 with the new session among the files (its class will change), or to class 6 by hand.
+
+### 3. The placed run
+
+```sh
+VICTORY_PLACE=$VL_RE/builds/table-1.toml scripts/linux/re/session.sh --spot street --scene play --mem
+```
+
+(`session.sh` hands `VICTORY_PLACE` on as it is, and the layer reads a Linux path through Wine's `Z:` drive.
+Without a recorder: `VICTORY_PLACE=... scripts/linux/play.sh`; the log then says the run is not checked.) The
+table must be of the running build, as in check mode; a table of another build turns the switch off and says so.
+
+The run's log (`play-<stamp>.log`), every line beginning `placement:`:
+
+| Line | Says |
+|---|---|
+| `on (VICTORY_PLACE)` | the table was read; how many keys |
+| `the table holds N areas; A are class 2 ..., B class 3` and one `entry E: ...` line an entry point | what the table asks for, and for each entry point what stands between its areas and card memory |
+| `the driver maps card memory at 0x...` | once: where one small buffer in card memory was mapped (it is let go again). Above the range the title's calls allow (2^40, or what their flags say), handing the title the driver's mapping is closed |
+| `key K (entry E, class C): not placed, N bytes stay on today's path: <reason>; T times, B bytes so far` | an area the table puts in class 2 or 3, and why it stays: the first time for each reason, then at the 2nd, 4th, 8th.. time |
+| `key K (class C) contradicts its class: <rule>; from here on it stays on today's path` | the check found an access the table did not predict (with a recorder): once a key |
+| `key K ...: placed, N bytes at 0x...` | memory was given. Not seen today |
+
+The reasons: the title chose the address; a reservation (its bytes are later commits or mapped pages); class 3
+(pages are mapped into it); no device yet (the allocation came before the device was made); a fifth of the
+card's budget would not stay free (the windows' guard); the driver's address is outside the call's bounds; and,
+where none of those holds, that no way of handing the memory over is proven yet. Send the `placement:` lines
+back: the bytes behind each reason say what a way of giving memory would be worth, and which way is open.
+
+### 4. A playtest
+
+Nothing is moved, so a placed run should time as an unplaced one; the playtest shows that the switch costs
+nothing where it is off and next to nothing where it is on:
+
+```sh
+FRAMES=1 scripts/linux/play.sh                                        # the same spot and route, twice
+FRAMES=1 VICTORY_PLACE=$VL_RE/builds/table-1.toml scripts/linux/play.sh
+scripts/bench/frames.py compare --a <first run's play-<stamp>.frametime.csv> --b <second run's> --last 60
+```
+
+The playtest that measures placement itself comes with the change that gives memory.
+
 ## The replay proof
 
 `victory replay <capture> --prune-check` (through `victory.sh` on Linux) takes a captured frame
@@ -615,3 +711,4 @@ What enforces it:
 | `scripts/linux/re/test_re.py`, `test_perf_mem_join.py` | the tests: `python3 -m unittest` in `scripts/linux/re` |
 | `crates/victory-re/` | the records, the classifier, the hazard interpreter, check mode's rules, the reports: `cargo test -p victory-re` |
 | `crates/victory-gpu/src/re_mem.rs`, `re_read.rs`, `re_frame.rs`, `re_check.rs`, `replay/prune.rs` | the layer's hooks: memory, the read watch, frame structure, check mode, the replay proof |
+| `crates/victory-re/src/place.rs`, `crates/victory-gpu/src/re_place.rs`, `notes/PLACE-PLAN.md` | placement by table (`VICTORY_PLACE`): the decision, the layer's switch and hooks, the study and what is blocked |

@@ -7,6 +7,8 @@
 //! component A's: the file ([`format`]), the writer thread ([`writer`]), the context key ([`context`]), the
 //! classifier ([`classify`]), the placement table ([`table`]) and the reports ([`report`]).
 //!
+//! [`place`] is what comes after the reports: the decision of what a run with `VICTORY_PLACE=<table>` places.
+//!
 //! No record holds a byte of title memory, a string, or a title pointer other than a chunk's own address. Records
 //! are written only under the run's folder, never inside the checkout.
 
@@ -21,6 +23,7 @@ pub mod commands;
 pub mod context;
 pub mod format;
 pub mod hazard;
+pub mod place;
 pub mod report;
 pub mod table;
 pub mod writer;
