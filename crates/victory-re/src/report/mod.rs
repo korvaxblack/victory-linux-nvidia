@@ -49,8 +49,11 @@ pub fn build(inputs: &Inputs) -> Doc {
 }
 
 /// Reads one session: the record file and, where the same folder has a `session.toml`, its spot and scene.
+/// Chunks whose key is the bare hash of their chain get the key of what they are ([`crate::attribution`]): a
+/// file recorded before the recorder made such keys reads as one recorded after.
 pub fn load_session(path: &Path) -> Result<Session, crate::format::ReadError> {
-    let file = crate::format::read(path)?;
+    let mut file = crate::format::read(path)?;
+    crate::attribution::attribute(&mut file.records);
     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
     let mut session = Session { name, file, ..Session::default() };
     if let Some(dir) = path.parent()

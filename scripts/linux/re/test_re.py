@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -580,7 +581,8 @@ class PerfMem(unittest.TestCase):
         make_proc(proc, 100, [], ["tee", "-a", "victory.exe"])
         done = run(["bash", os.path.join(HERE, "perf_mem.sh"), "--dir", os.path.join(d, "s"), "--seconds", "30",
                     "--dry-run"], clean_env(VL_PROC=proc, RE_STAMP="t"), 0)
-        self.assertEqual(done.stdout.strip(), f"perf mem record --pid=3141 --output={d}/s/perf-mem-t.data -- sleep 30")
+        self.assertEqual(done.stdout.strip(),
+                         f"perf mem record --pid=3141 --output={d}/s/perf-mem-t.data --clockid=monotonic -- sleep 30")
         make_proc(proc, 3142, [], ["Z:\\v\\victory.exe", "run", "Z:\\t\\title.exe"])
         done = run(["bash", os.path.join(HERE, "perf_mem.sh"), "--dir", os.path.join(d, "s"), "--dry-run"],
                    clean_env(VL_PROC=proc), 1)
@@ -593,6 +595,42 @@ class PerfMem(unittest.TestCase):
         write(checkout, ".victory-root", "")
         run(["bash", os.path.join(HERE, "perf_mem.sh"), "--dir", checkout, "--pid", "1", "--dry-run"],
             clean_env(), 1)
+
+    def test_a_clock_the_caller_names_is_kept(self):
+        d = tmpdir(self)
+        for given in (["-k", "CLOCK_REALTIME"], ["-kmonotonic_raw"], ["--clockid=tai"], ["--clockid", "tai"]):
+            done = run(["bash", os.path.join(HERE, "perf_mem.sh"), "--dir", os.path.join(d, "s"), "--dry-run",
+                        "--pid", "7", "--", *given], clean_env(RE_STAMP="t"), 0)
+            self.assertNotIn("--clockid=monotonic", done.stdout, given)
+            self.assertIn(" ".join(given) + " -- sleep 60", done.stdout)
+
+    def test_a_run_on_the_monotonic_clock_writes_the_offset_beside_the_data(self):
+        # Some kernels refuse CLOCK_REALTIME for every event (session K): perf records on the monotonic clock and
+        # the script writes Unix time minus it beside the data. Here a stand-in perf that only says how it ran.
+        d = tmpdir(self)
+        bin_dir = os.path.join(d, "bin")
+        os.makedirs(bin_dir)
+        said = os.path.join(d, "perf-args.txt")
+        os.chmod(write(bin_dir, "perf", f"#!/usr/bin/env bash\necho \"$*\" > {said}\n"), 0o755)
+        env = clean_env(RE_STAMP="t")
+        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+        out_dir = os.path.join(d, "s")
+        done = run(["bash", os.path.join(HERE, "perf_mem.sh"), "--dir", out_dir, "--seconds", "1", "--pid",
+                    str(os.getpid())], env, 0)
+        expected = time.time_ns() // 1000 - time.monotonic_ns() // 1000
+        with open(said) as f:
+            self.assertIn("--clockid=monotonic", f.read())
+        offset_file = os.path.join(out_dir, "perf-mem-t.data.offset")
+        self.assertIn(f"--offset-file {offset_file}", done.stdout)
+        with open(offset_file) as f:
+            values = dict(line.split() for line in f if not line.startswith("#"))
+        self.assertEqual(int(values["offset_us"]), (int(values["before"]) + int(values["after"])) // 2)
+        self.assertLess(abs(int(values["offset_us"]) - expected), 2_000_000)
+        # A clock the caller names: no offset file.
+        os.remove(offset_file)
+        run(["bash", os.path.join(HERE, "perf_mem.sh"), "--dir", out_dir, "--seconds", "1", "--pid",
+             str(os.getpid()), "--", "-k", "CLOCK_REALTIME"], env, 0)
+        self.assertFalse(os.path.exists(offset_file))
 
 
 # -- the fact files ------------------------------------------------------------------------------------------------

@@ -15,6 +15,18 @@
 //! ([`Intervals`]): the most specific one where chunks nest, the current one where they alias. Physical pages
 //! have no address: their chunk is found by page number. An address no chunk covers counts for chunk 0.
 //!
+//! **Keys.** A chunk's context key is the hash of the title's call chain at the hook (§2.4), or, where that
+//! cannot tell uses apart, a key made from what the chunk is (`victory_re::attribution`, the one rule the
+//! reports apply to older recordings too): a virtual allocation's folds in what the title asked for; a texture
+//! the layer makes itself for a view the title placed at an address ([`layer_made`]) is keyed by what the view
+//! says it is and by the outermost chunk it lies in. Such a texture has no end of its own (the layer keeps
+//! it), so its chunk ends when pages are mapped into its range or the range is freed: what it named is gone.
+//!
+//! **Mappings as chunks** (`VICTORY_RE_CHAIN_MAPS=1`) lie under the title's resources and heaps and over its
+//! allocations ([`State::lookup`]): an access inside a range the title maps pages into goes to the resource
+//! there, else to the mapping that shows at that address (keyed by the title's mapping call, or without one
+//! by the range and by whose pages they are), else to the range.
+//!
 //! **Per frame**, at the present ([`presented`]): one Access record per chunk touched (written, asked, copied,
 //! sent, declared, landed, fetched, storage-written; askings, guards, and the nanoseconds of each mechanism), the
 //! mappings merged per chunk, kind and source (Map), the read-backs per chunk (ReadBack); then the harness's
@@ -33,6 +45,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
+use victory_re::attribution::{Keyer, Of, is_mapping};
 use victory_re::{
     Access, ChunkId, ContextKey, CopyEvent, CopyPlace, EndHow, Entry, MapKind, Phase, ReadBackWhy,
     Record, StorageEvent, TextureEvent, ViewAs,
@@ -114,6 +127,8 @@ thread_local! {
     static REFRESH: Cell<(Option<Instant>, bool)> = const { Cell::new((None, false)) };
     /// A scatter call is being recorded: its single-page maps are part of it.
     static IN_SCATTER: Cell<bool> = const { Cell::new(false) };
+    /// The layer is making a resource of its own on this thread ([`layer_made`]).
+    static LAYER_MADE: Cell<bool> = const { Cell::new(false) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -298,6 +313,8 @@ struct Chunk {
     addressed: bool,
     /// The view kinds seen, a bit each ([`ViewAs`]).
     viewed: u8,
+    /// A resource the layer made itself ([`layer_made`]): it ends when its range is mapped into or freed.
+    ours: bool,
 }
 
 /// Physical pages of one allocation: the first page number, how many, and which were freed.
@@ -338,6 +355,10 @@ pub(crate) struct State {
     next: u32,
     frame: u32,
     map: Intervals,
+    /// Mappings that are chunks (`VICTORY_RE_CHAIN_MAPS=1`): they show where no resource or heap does.
+    shown: Intervals,
+    /// The keys of chunks, as the reports make them for older recordings (`victory_re::attribution`).
+    keyer: Keyer,
     chunks: HashMap<u32, Chunk>,
     /// Physical page allocations by first page number: chunk.
     pages: BTreeMap<usize, u32>,
@@ -363,6 +384,9 @@ pub(crate) struct State {
     /// The attribution test's negative control: every piece counts for the chunk its chunk lies in.
     #[cfg(test)]
     wrong: bool,
+    /// The mapping model's negative control: mappings go into the one map, the newest chunk showing.
+    #[cfg(test)]
+    newest_shows: bool,
     /// A test's own state whose hooks record ([`tests::recorded`]): its frames count the link back, as a
     /// run's do with the switch.
     #[cfg(test)]
@@ -430,6 +454,8 @@ impl State {
             next: 1,
             frame: 0,
             map: Intervals::default(),
+            shown: Intervals::default(),
+            keyer: Keyer::default(),
             chunks: HashMap::new(),
             pages: BTreeMap::new(),
             physical: HashMap::new(),
@@ -447,6 +473,8 @@ impl State {
             records: Vec::new(),
             #[cfg(test)]
             wrong: false,
+            #[cfg(test)]
+            newest_shows: false,
             #[cfg(test)]
             counting: false,
         }
@@ -474,10 +502,12 @@ impl State {
         parent: u32,
         addressed: bool,
         protection: u32,
+        of: Of,
     ) -> u32 {
         let id = self.next;
         self.next += 1;
         let end = start.saturating_add(size);
+        let ours = matches!(of, Of::Resource { ours: true, .. });
         self.chunks.insert(
             id,
             Chunk {
@@ -488,12 +518,35 @@ impl State {
                 commit: false,
                 addressed,
                 viewed: 0,
+                ours,
             },
         );
         if addressed {
-            self.map.insert(id, start, end);
+            if self.under(entry) {
+                self.shown.insert(id, start, end);
+            } else {
+                self.map.insert(id, start, end);
+            }
         }
-        let (key, chain, chain_len) = key;
+        let (hashed, mut chain, mut chain_len) = key;
+        // The key of what the chunk is, where the hook's key is the bare hash of its chain: the rule the
+        // reports apply to a recording made before this (`victory_re::attribution::attribute`). (A key that
+        // is not such a hash is a test's own number, and stands.)
+        let bare = hashed
+            == victory_re::context::key_of(
+                entry,
+                &chain[..usize::from(chain_len).min(victory_re::context::MAX_DEPTH)],
+            );
+        let key = if bare || ours {
+            self.keyer.key(entry, hashed, parent, of)
+        } else {
+            hashed
+        };
+        if ours {
+            // Whatever frames the stack held when the layer made it are no allocation site.
+            (chain, chain_len) = ([0; 6], 0);
+        }
+        self.keyer.made(id, parent, key);
         if addressed && title_addressed(entry) {
             self.notes.push(Note::Made { id, key, address: start, size });
         }
@@ -520,7 +573,11 @@ impl State {
             return;
         };
         if c.addressed {
-            self.map.remove(id, c.start, c.end);
+            if self.under(c.entry) {
+                self.shown.remove(id, c.start, c.end);
+            } else {
+                self.map.remove(id, c.start, c.end);
+            }
             if title_addressed(c.entry) {
                 self.notes.push(Note::Ended(id));
             }
@@ -533,8 +590,50 @@ impl State {
         });
     }
 
+    /// Whether chunks of `entry` are kept under the title's resources and heaps ([`State::shown`]).
+    fn under(&self, entry: Entry) -> bool {
+        #[cfg(test)]
+        if self.newest_shows {
+            return false;
+        }
+        is_mapping(entry)
+    }
+
+    /// Whether a mapping there shows instead of chunk `id`: over no chunk, and over an allocation.
+    fn bare(&self, id: u32) -> bool {
+        id == 0 || self.chunks.get(&id).is_some_and(|c| c.entry == Entry::VirtualAlloc)
+    }
+
+    /// The chunk an address belongs to: the newest live allocation, heap or resource over it; where that is
+    /// an allocation (or nothing), the newest mapping that is a chunk there, if any.
     fn lookup(&self, at: u64) -> u32 {
-        self.map.lookup(at).unwrap_or(0)
+        let top = self.map.lookup(at).unwrap_or(0);
+        if self.bare(top)
+            && let Some(mapping) = self.shown.lookup(at)
+        {
+            return mapping;
+        }
+        top
+    }
+
+    /// `[start, end)` in pieces, each with the chunk it belongs to ([`State::lookup`]; 0: none), in address
+    /// order.
+    fn pieces(&self, start: u64, end: u64) -> Vec<(u64, u64, u32)> {
+        let top = self.map.pieces(start, end);
+        if self.shown.painted.is_empty() {
+            return top;
+        }
+        let mut out = Vec::with_capacity(top.len());
+        for (a, b, id) in top {
+            if self.bare(id) {
+                out.extend(
+                    self.shown.pieces(a, b).into_iter().map(|(c, d, m)| (c, d, if m == 0 { id } else { m })),
+                );
+            } else {
+                out.push((a, b, id));
+            }
+        }
+        out
     }
 
     /// The chunk of physical page number `page`, and the page's index in it.
@@ -557,7 +656,7 @@ impl State {
     /// `[start, end)` by chunk: bytes each, in address order of first appearance.
     fn split(&self, start: u64, end: u64) -> Vec<(u32, u64)> {
         let mut out: Vec<(u32, u64)> = Vec::new();
-        for (a, b, id) in self.map.pieces(start, end) {
+        for (a, b, id) in self.pieces(start, end) {
             #[cfg(test)]
             let id = if self.wrong {
                 self.chunks.get(&id).map_or(id, |c| c.parent)
@@ -626,6 +725,7 @@ impl State {
             parent,
             true,
             protection,
+            Of::Allocation { kind, flags, protection },
         );
         if let Some(c) = self.chunks.get_mut(&id) {
             c.commit = chosen;
@@ -663,20 +763,23 @@ impl State {
         } else {
             at.saturating_add(size)
         };
-        let gone: Vec<u32> = self
+        let mut gone: Vec<u32> = self
             .map
             .overlapping(at, end)
             .into_iter()
+            .chain(self.shown.overlapping(at, end))
             .filter(|&(_, s, e)| s >= at && e <= end)
             .filter(|(id, ..)| {
                 self.chunks.get(id).is_some_and(|c| match c.entry {
                     Entry::VirtualAlloc => release || c.commit,
                     Entry::Map | Entry::ScatterMap | Entry::Alias | Entry::PageMappingCopy => true,
-                    _ => false,
+                    // A resource of the layer's in memory that goes names nothing any more.
+                    _ => c.ours,
                 })
             })
             .map(|(id, ..)| id)
             .collect();
+        gone.sort_unstable();
         for id in gone {
             self.end(id, EndHow::Freed);
         }
@@ -699,6 +802,7 @@ impl State {
             0,
             false,
             0,
+            Of::Other,
         );
         self.pages.insert(first, id);
         self.physical.insert(
@@ -750,21 +854,17 @@ impl State {
             return;
         }
         let end = at.saturating_add(len);
-        // What was mapped there before is mapped away.
-        let away: Vec<u32> = self
+        // What was mapped there before is mapped away; and a resource the layer made for a view of what was
+        // there names it no longer (the layer never lets such a resource go: this is its only end).
+        let mut away: Vec<u32> = self
             .map
             .overlapping(at, end)
             .into_iter()
-            .filter(|(id, ..)| {
-                self.chunks.get(id).is_some_and(|c| {
-                    matches!(
-                        c.entry,
-                        Entry::Map | Entry::ScatterMap | Entry::Alias | Entry::PageMappingCopy
-                    )
-                })
-            })
+            .chain(self.shown.overlapping(at, end))
+            .filter(|(id, ..)| self.chunks.get(id).is_some_and(|c| is_mapping(c.entry) || c.ours))
             .map(|(id, ..)| id)
             .collect();
+        away.sort_unstable();
         for id in away {
             self.end(id, EndHow::RemappedAway);
         }
@@ -785,7 +885,8 @@ impl State {
                 MapKind::Alias => Entry::Alias,
                 MapKind::PageMappingCopy => Entry::PageMappingCopy,
             };
-            self.chunk(entry, key, kind as u32, 0, at, len, chunk, true, 0);
+            let of = Of::Mapping { source: self.keyer.root(source) };
+            self.chunk(entry, key, kind as u32, 0, at, len, chunk, true, 0, of);
         }
     }
 
@@ -811,6 +912,7 @@ impl State {
             parent,
             true,
             0,
+            Of::Other,
         );
         self.objects.insert(object, id);
         self.heap_memory.insert(memory, id);
@@ -826,7 +928,9 @@ impl State {
     }
 
     /// A resource: `heap` its heap's object (0: committed or at an address), `desc`: dimension, format, flags,
-    /// width, height, depth or array size, levels, heap type, initial state.
+    /// width, height, depth or array size, levels, heap type, initial state. (The tests' short form of
+    /// [`State::resource_made_by`]: a resource the title made.)
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)] // the record's own fields
     pub(crate) fn resource_made(
         &mut self,
@@ -837,6 +941,22 @@ impl State {
         committed: bool,
         size: u64,
         desc: [u32; 9],
+    ) -> u32 {
+        self.resource_made_by(key, object, address, heap, committed, size, desc, false)
+    }
+
+    /// [`State::resource_made`]; `ours`: the layer made it itself, for a view the title placed at `address`.
+    #[allow(clippy::too_many_arguments)] // the record's own fields
+    pub(crate) fn resource_made_by(
+        &mut self,
+        key: (ContextKey, [u32; 6], u8),
+        object: usize,
+        address: u64,
+        heap: usize,
+        committed: bool,
+        size: u64,
+        desc: [u32; 9],
+        ours: bool,
     ) -> u32 {
         let parent = match self.objects.get(&heap) {
             Some(&heap) if heap != 0 => heap,
@@ -857,6 +977,12 @@ impl State {
             parent,
             size > 0,
             0,
+            Of::Resource {
+                dimension: desc[0] as u8,
+                format: desc[1] as u16,
+                flags: desc[2],
+                ours,
+            },
         );
         let [
             dimension,
@@ -943,7 +1069,7 @@ impl State {
             }
         }
         if guarded {
-            for (a, b, id) in self.map.pieces(first as u64 * PAGE, last as u64 * PAGE) {
+            for (a, b, id) in self.pieces(first as u64 * PAGE, last as u64 * PAGE) {
                 #[cfg(test)]
                 let id = if self.wrong {
                     self.chunks.get(&id).map_or(id, |c| c.parent)
@@ -1436,7 +1562,29 @@ pub(crate) fn resource_made(
     } else {
         Entry::Placed
     });
-    with(|s| s.resource_made(key, object, address, heap, committed, size, desc));
+    let ours = LAYER_MADE.get();
+    with(|s| s.resource_made_by(key, object, address, heap, committed, size, desc, ours));
+}
+
+/// While it lives, the resources this thread hands out are the layer's own.
+pub(crate) struct LayerMade(());
+
+impl Drop for LayerMade {
+    fn drop(&mut self) {
+        LAYER_MADE.set(false);
+    }
+}
+
+/// The layer is about to make a resource itself, for a view the title placed at an address
+/// (`resource::texture_at`, at the view's first use): no call of the title's allocates it, so its chunk is
+/// keyed by what it is, not by whatever frames the stack holds. `None` when the hooks do not record.
+#[inline]
+pub(crate) fn layer_made() -> Option<LayerMade> {
+    if !on() {
+        return None;
+    }
+    LAYER_MADE.set(true);
+    Some(LayerMade(()))
 }
 
 /// The resource at `object` is let go.
@@ -2786,6 +2934,7 @@ pub(crate) mod tests {
         heap_made(1, 0x2000_0000, 0x1000, 1, 0);
         memory_freed(0x2000_0000);
         resource_gone(1);
+        assert!(layer_made().is_none() && !LAYER_MADE.get());
         placed_view(false, &[0; 16]);
         writes_found(0, 1, &[(0, u16::MAX)], false);
         writes_found_ahead(&[(0, u16::MAX)]);
@@ -3157,5 +3306,260 @@ pub(crate) mod tests {
             }
         });
         assert_eq!(chunk, Some(1));
+    }
+
+    fn key_of_chunk(records: &[Record], wanted: u32) -> ContextKey {
+        records
+            .iter()
+            .find_map(|r| match r {
+                Record::Chunk { id, key, .. } if id.0 == wanted => Some(*key),
+                _ => None,
+            })
+            .expect("the chunk")
+    }
+
+    /// A 2D texture's description words (dimension, format, flags, width, height, depth, levels, heap, state).
+    fn texture(format: u32, flags: u32) -> [u32; 9] {
+        [3, format, flags, 64, 64, 1, 1, 1, 0]
+    }
+
+    /// A texture the layer makes itself for a placed view ([`layer_made`]) is keyed by what it is and by the
+    /// outermost chunk it lies in, whatever lies between and whatever chain the hook captured; a virtual
+    /// allocation by its chain and what was asked. They are the keys the reports give the same chunks of a
+    /// recording made before the recorder did this: the records, with every key put back to the bare hash of
+    /// its chain, read back the same through `victory_re::attribution::attribute`.
+    #[test]
+    fn chunks_are_keyed_by_what_they_are_as_the_reports_key_older_recordings() {
+        use victory_re::attribution::{attribute, described_key, mapped_key, shaped_key};
+        let site = (victory_re::context::key_of(Entry::Placed, &[0x40, 0x50]), [0x40, 0x50, 0, 0, 0, 0], 2);
+        let ((), records) = recorded(|| {
+            // 1 and 2: one call site (none here: no image is set) asks for a range and for a block.
+            virtual_allocated(0x1_0000_0000, 0x100_0000, 0x2000, 0, 4, false);
+            virtual_allocated(0x2_0000_0000, 0x10_0000, 0x3000, 0, 0x404, false);
+            // 3 and 4: two textures of the layer's in the range, the second at the first's address.
+            {
+                let _layer = layer_made();
+                resource_made(0xA0, 0x1_0000_0000, 0, false, 0x1_0000, texture(71, 0));
+                resource_made(0xA1, 0x1_0000_0000, 0, false, 0x1_0000, texture(10, 4));
+            }
+            assert!(!LAYER_MADE.get());
+            // 5: a texture of the layer's made while a call of the title's was on the stack.
+            with(|s| s.resource_made_by(site, 0xA2, 0x1_0002_0000, 0, false, 0x1_0000, texture(71, 0), true));
+            // 6: a resource the title made at that site keeps the site's key.
+            with(|s| s.resource_made(site, 0xA3, 0x1_0004_0000, 0, false, 0x1_0000, texture(71, 0)));
+            // 7: a resource the title made with no frame found is keyed as the layer's are.
+            resource_made(0xA4, 0x1_0006_0000, 0, false, 0x1_0000, texture(28, 0));
+        });
+        let key = |id| key_of_chunk(&records, id);
+        let range = shaped_key(ContextKey(0), 0x2000, 0, 4);
+        assert_eq!(key(1), range);
+        assert_eq!(key(2), shaped_key(ContextKey(0), 0x3000, 0, 0x404));
+        assert_eq!(key(3), described_key(Entry::Placed, range, 3, 71, 0));
+        assert_eq!(key(4), described_key(Entry::Placed, range, 3, 10, 4));
+        assert_eq!(key(5), key(3));
+        assert_eq!(key(6), site.0);
+        assert_eq!(key(7), described_key(Entry::Placed, range, 3, 28, 0));
+        // The layer's texture carries no chain: the frames on the stack were no allocation site.
+        assert!(records.iter().any(
+            |r| matches!(r, Record::Chunk { id: ChunkId(5), chain_len: 0, chain: [0, 0, 0, 0, 0, 0], .. })
+        ));
+        // As an older recorder wrote them (chunk 5 with no frame found, as its thread had none), read by the
+        // reports' rule: the same records.
+        let mut older = records.clone();
+        for record in &mut older {
+            if let Record::Chunk { key, entry, chain, chain_len, .. } = record {
+                *key = victory_re::context::key_of(*entry, &chain[..usize::from(*chain_len)]);
+            }
+        }
+        assert_ne!(older, records);
+        assert_eq!(attribute(&mut older), 6);
+        assert_eq!(older, records);
+        // And reading the recorder's own records changes nothing.
+        let mut again = records.clone();
+        assert_eq!(attribute(&mut again), 0);
+
+        // A mapping that is a chunk, made with no title frame: keyed by the range and by whose pages they are.
+        CHAIN.set(Some(true));
+        let numbers = [0x300usize];
+        let ((), records) = recorded(|| {
+            virtual_allocated(0x1_0000_0000, 0x100_0000, 0x2000, 0, 4, false);
+            physical_allocated(0x300, 1, 0);
+            pages_mapped(0x1_0000_0000, 1, numbers.as_ptr() as usize);
+            with(|s| s.mapped(MapKind::Map, 0x1_0001_0000, PAGE, 2, Some(site)));
+        });
+        CHAIN.set(None);
+        assert_eq!(key_of_chunk(&records, 3), mapped_key(Entry::Map, range, ContextKey(0)));
+        assert_eq!(key_of_chunk(&records, 4), site.0);
+    }
+
+    /// A texture of the layer's has no end of its own (the layer keeps it): its chunk ends when pages are
+    /// mapped into its range or the range is freed, and no longer takes what is done at that address. A
+    /// resource the title made stays until the title lets it go.
+    #[test]
+    fn a_texture_of_the_layers_ends_when_its_range_is_mapped_into_or_freed() {
+        let numbers = [0x300usize];
+        let (rows, records) = recorded(|| {
+            virtual_allocated(0x1_0000_0000, 0x100_0000, 0x2000, 0, 4, false);
+            physical_allocated(0x300, 1, 0);
+            {
+                let _layer = layer_made();
+                resource_made(0xA0, 0x1_0000_0000, 0, false, 4 * PAGE, texture(71, 0));
+                resource_made(0xA1, 0x1_0010_0000, 0, false, 4 * PAGE, texture(71, 0));
+                resource_made(0xA2, 0x1_0020_0000, 0, false, 4 * PAGE, texture(71, 0));
+            }
+            resource_made(0xB0, 0x1_0000_0000 + 2 * PAGE, 0, false, PAGE, [1, 0, 0, PAGE as u32, 1, 1, 1, 1, 0]);
+            with(|s| s.refresh_asked(0x1_0000_0000, 0x1_0000_0000 + PAGE));
+            // A page mapped into the first texture's range: it ends; the title's buffer in it does not.
+            pages_mapped(0x1_0000_0000 + PAGE as usize, 1, numbers.as_ptr() as usize);
+            with(|s| {
+                assert_eq!(s.lookup(0x1_0000_0000), 1);
+                assert_eq!(s.lookup(0x1_0000_0000 + 2 * PAGE), 6);
+                assert_eq!(s.lookup(0x1_0010_0000), 4);
+                s.refresh_asked(0x1_0000_0000, 0x1_0000_0000 + PAGE);
+            });
+            // The texture's later events still name its chunk.
+            texture_uploaded(0xA0);
+            // A decommit over the second; the third stays.
+            virtual_freed(0x1_0010_0000, 0x10_0000, 0x4000);
+            with(|s| assert_eq!((s.lookup(0x1_0010_0000), s.lookup(0x1_0020_0000)), (1, 5)));
+            with(|s| std::mem::take(&mut s.access).into_values().collect::<Vec<Access>>())
+        });
+        assert_eq!(ends(&records), [(3, EndHow::RemappedAway), (4, EndHow::Freed)]);
+        // The asking before the mapping counts for the texture, the one after for the range.
+        let asked: Vec<(u32, u64)> = rows.iter().map(|a| (a.chunk.0, a.gpu_read_asked_bytes)).collect();
+        assert_eq!(asked, [(1, PAGE), (3, PAGE)]);
+        assert!(records.iter().any(|r| matches!(r, Record::Texture { chunk: ChunkId(3), .. })));
+    }
+
+    /// The chunk an address belongs to, as defined: the newest live allocation or resource over it; where that
+    /// is an allocation or nothing, the newest live mapping over it, if any. `live`: id, start, end and kind
+    /// (0 an allocation, 1 a resource, 2 a mapping).
+    fn belongs(live: &[(u32, u64, u64, u8)], at: u64) -> u32 {
+        let newest = |mapping: bool| {
+            live.iter()
+                .filter(|c| c.1 <= at && at < c.2 && (c.3 == 2) == mapping)
+                .max_by_key(|c| c.0)
+        };
+        match (newest(false), newest(true)) {
+            (Some(top), _) if top.3 == 1 => top.0,
+            (_, Some(mapping)) => mapping.0,
+            (top, None) => top.map_or(0, |c| c.0),
+        }
+    }
+
+    /// A seeded sequence of allocations, resources of the title's (made and let go) and mappings that are
+    /// chunks (each mapping away the mappings under it): after each step, [`State::lookup`] at every chunk's
+    /// ends and at random addresses, and [`State::pieces`] of a random range, against [`belongs`].
+    fn mapping_model(seed: u64, newest_shows: bool) -> Option<String> {
+        const SPACE: u64 = 64;
+        let at = |page: u64| 0x10_0000_0000 + page * PAGE;
+        let site = |n: u32| (ContextKey(0x1000 + u64::from(n)), [n, 0, 0, 0, 0, 0], 1);
+        let mut s = State { newest_shows, ..State::new() };
+        let pages = s.physical_allocated(NO_KEY, 0x4000, 4, 0);
+        let mut live: Vec<(u32, u64, u64, u8)> = Vec::new();
+        let mut objects: Vec<(usize, u32)> = Vec::new();
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        for step in 0..200 {
+            let start = rng.below(SPACE);
+            let most = if rng.below(4) == 0 { SPACE } else { 6 };
+            let len = 1 + rng.below(most);
+            let (a, b) = (at(start), at(start + len));
+            match rng.below(10) {
+                0 => {
+                    let id = s.virtual_allocated(NO_KEY, a, b - a, 0x2000, 0, 4, false);
+                    live.push((id, a, b, 0));
+                }
+                1..=3 => {
+                    let object = 0x9000 + step;
+                    let id = s.resource_made(site(1), object, a, 0, false, b - a, texture(71, 0));
+                    live.push((id, a, b, 1));
+                    objects.push((object, id));
+                }
+                4..=5 if !objects.is_empty() => {
+                    let (object, id) = objects.swap_remove(rng.below(objects.len() as u64) as usize);
+                    s.resource_gone(object);
+                    live.retain(|c| c.0 != id);
+                }
+                6..=8 => {
+                    let id = s.next;
+                    s.mapped(MapKind::Map, a, b - a, pages, Some(site(2)));
+                    live.retain(|c| !(c.3 == 2 && c.1 < b && a < c.2));
+                    live.push((id, a, b, 2));
+                }
+                _ => {
+                    // An unmapping: the mappings there go, and nothing comes.
+                    s.mapped(MapKind::Map, a, b - a, 0, Some(site(2)));
+                    live.retain(|c| !(c.3 == 2 && c.1 < b && a < c.2));
+                }
+            }
+            let ends: Vec<u64> = live.iter().flat_map(|c| [c.1, c.2 - 1, c.2]).collect();
+            let random: Vec<u64> = (0..32).map(|_| at(rng.below(SPACE + 8)) + rng.below(PAGE)).collect();
+            for x in ends.into_iter().chain(random) {
+                if s.lookup(x) != belongs(&live, x) {
+                    return Some(format!(
+                        "seed {seed} step {step}: {x:#x} belongs to {}, not {}",
+                        belongs(&live, x),
+                        s.lookup(x)
+                    ));
+                }
+            }
+            let (from, to) = (at(rng.below(SPACE)), at(SPACE + 4));
+            let mut next = from;
+            for (c, d, id) in s.pieces(from, to) {
+                if c != next || d <= c || belongs(&live, c) != id || belongs(&live, d - 1) != id {
+                    return Some(format!("seed {seed} step {step}: piece {c:#x}..{d:#x} of {id}"));
+                }
+                next = d;
+            }
+            if next != to {
+                return Some(format!("seed {seed} step {step}: pieces end at {next:#x}, not {to:#x}"));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_mapping_shows_under_resources_and_over_allocations() {
+        for seed in 1..=60 {
+            assert_eq!(mapping_model(seed, false), None);
+        }
+    }
+
+    /// The negative control: with mappings in the one map (the newest chunk showing, as before), a mapping
+    /// made after a resource takes what is done to the resource, and the model says so.
+    #[test]
+    fn a_mapping_that_hides_the_resource_over_it_fails_the_model() {
+        let failed = (1..=60).filter(|&seed| mapping_model(seed, true).is_some()).count();
+        assert!(failed >= 55, "the broken variant failed only {failed} of 60 seeds");
+    }
+
+    /// Without mappings as chunks (the default), every lookup and every piece is the one address map's, as
+    /// before mappings had a map of their own: over a seeded run of allocations, resources and mappings.
+    #[test]
+    fn without_mappings_as_chunks_the_address_map_alone_answers() {
+        let at = |page: u64| 0x10_0000_0000 + page * PAGE;
+        let mut s = State::new();
+        let pages = s.physical_allocated(NO_KEY, 0x4000, 4, 0);
+        let mut rng = Rng(0x5eed_0101);
+        for step in 0..400usize {
+            let start = rng.below(64);
+            let (a, b) = (at(start), at(start + 1 + rng.below(8)));
+            match rng.below(4) {
+                0 => {
+                    s.virtual_allocated(NO_KEY, a, b - a, 0x2000, 0, 4, false);
+                }
+                1 => {
+                    s.resource_made((ContextKey(9), [9, 0, 0, 0, 0, 0], 1), step, a, 0, false, b - a, texture(71, 0));
+                }
+                2 => s.resource_gone(step.saturating_sub(rng.below(8) as usize)),
+                _ => s.mapped(MapKind::Map, a, b - a, pages, None),
+            }
+            assert!(s.shown.painted.is_empty());
+            for _ in 0..16 {
+                let x = at(rng.below(72)) + rng.below(PAGE);
+                assert_eq!(s.lookup(x), s.map.lookup(x).unwrap_or(0), "step {step}");
+            }
+            assert_eq!(s.pieces(at(0), at(72)), s.map.pieces(at(0), at(72)), "step {step}");
+        }
     }
 }

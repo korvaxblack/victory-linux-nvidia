@@ -542,6 +542,68 @@ fn frame_records() -> Vec<Record> {
     r
 }
 
+/// A Chunk record as a recorder wrote it before keys were made from what an area is: its key the bare hash of
+/// its chain (0 without one).
+fn bare(id: u32, entry: Entry, parent: u32, chain: &[u32], kind: u32, protection: u32, size: u64) -> Record {
+    let mut offsets = [0u32; 6];
+    offsets[..chain.len()].copy_from_slice(chain);
+    Record::Chunk {
+        id: ChunkId(id),
+        frame: 0,
+        key: crate::context::key_of(entry, chain),
+        entry,
+        kind,
+        flags: 0,
+        address: 0x10_0000_0000 + u64::from(id) * 0x10_0000_0000,
+        size,
+        parent: ChunkId(parent),
+        chain_len: chain.len() as u8,
+        chain: offsets,
+        protection,
+    }
+}
+
+/// What an older recorder lumped: one call site that reserves a range pages are mapped into (20) and commits
+/// a write-combined block (21); and two textures the layer made for placed views in the range, with no title
+/// frame (22, which a view shows, and 23, placed later at the same address).
+fn older_records() -> Vec<Record> {
+    let site = [0x8000, 0x8100];
+    let described = |id: u32, format: u16, flags: u32| Record::ResourceDesc {
+        chunk: ChunkId(id),
+        dimension: 3,
+        format,
+        flags,
+        width: 256,
+        height: 256,
+        depth: 1,
+        levels: 1,
+        heap_type: 1,
+        initial_state: 0,
+    };
+    vec![
+        bare(20, Entry::VirtualAlloc, 0, &site, 0x2000, 0x04, GIB),
+        bare(21, Entry::VirtualAlloc, 0, &site, 0x3000, 0x404, 16 * MIB),
+        bare(22, Entry::Placed, 20, &[], 3, 0, MIB),
+        described(22, 71, 0),
+        bare(23, Entry::Placed, 22, &[], 3, 0, MIB),
+        described(23, 10, 0x4),
+        Record::Map {
+            chunk: ChunkId(20),
+            frame: 1,
+            kind: MapKind::Map,
+            address: 0x150_0000_0000,
+            length: 65536,
+            source: ChunkId(0),
+            count: 1,
+        },
+        Record::View {
+            chunk: ChunkId(22),
+            frame: 1,
+            view: ViewAs::Srv,
+        },
+    ]
+}
+
 /// Everything a report can be given, all of it synthetic.
 fn full_inputs() -> Inputs {
     let mut memory = session("re-memory.vre", memory_records());
@@ -564,6 +626,9 @@ fn full_inputs() -> Inputs {
     let mut frames = session("re-frames.vre", frame_records());
     frames.spot = "spot two".into();
     frames.scene = String::new();
+    // The frame session also holds what an older recorder lumped, read as `load_session` reads a file.
+    frames.file.records.extend(older_records());
+    assert_eq!(crate::attribution::attribute(&mut frames.file.records), 4);
     let verdicts = crate::classify::classify(&[&memory.file.records]);
     Inputs {
         sessions: vec![memory, frames],
@@ -1175,7 +1240,7 @@ fn the_sections_figures_are_the_records() {
     ));
     assert!(steps[0][1].contains("0000000000000011 (streamed textures)"));
     // The chain depths: 44 and 55 share their chain to depth 2 and part at depth 3.
-    let depths = cells_of(&doc, "2. The memory map", 1);
+    let depths = cells_of(&doc, "2. The memory map", 2);
     let of = |key: &str| {
         depths
             .iter()
