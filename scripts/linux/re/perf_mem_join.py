@@ -8,7 +8,8 @@ Out: one AccessSample record (type 12: site u32, chunk key u64, loads u32, store
 file of the record file's format (its header, copied, then the records), next to the record file by default.
 
   perf script -i perf.data -F tid,time,event,addr,data_src,ip > perf.txt
-  perf_mem_join.py <dir>/re-<stamp>.vre perf.txt [-o <dir>/re-<stamp>.samples.vre] [--offset-us N | --untimed]
+  perf_mem_join.py <dir>/re-<stamp>.vre perf.txt [-o <dir>/re-<stamp>.samples.vre]
+                   [--offset-us N | --offset-file <dir>/perf-mem-<stamp>.data.offset | --untimed]
 
 The text: per sample, a time ("12345.678901:"), the event ("cpu/mem-loads,ldlat=30/P:", "ibs_op//:"), then the
 data address first and the instruction's address last (bare hex; `data_src` and `weight` between them are fine,
@@ -18,7 +19,8 @@ by the event's name. "-" reads the text from standard input.
 Time: a chunk lives from the last Frame record before its Chunk record to the first Frame record after its
 ChunkEnd record (the record file's clock: Unix microseconds, or microseconds since the header's start time). perf's
 times are taken for Unix time when they are (perf recorded with `-k CLOCK_REALTIME`), or perf's time plus
-`--offset-us`. Otherwise, and with `--untimed`, chunks are matched over the whole run. An address several chunks
+`--offset-us`, or plus the `offset_us` line of the file perf_mem.sh writes beside the data when it chose the clock
+(`--offset-file`). Otherwise, and with `--untimed`, chunks are matched over the whole run. An address several chunks
 held is given to the innermost; where those are alike in size and differ in key, the sample is ambiguous and
 counted, not given.
 
@@ -279,6 +281,16 @@ def inside_checkout(path):
         d = up
 
 
+def read_offset_file(path):
+    """The `offset_us` line of a file perf_mem.sh wrote: Unix time minus perf's clock, in microseconds."""
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "offset_us":
+                return int(parts[1])
+    raise ValueError(f"{path}: no offset_us line")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Joins `perf script` text of a `perf mem` session with a run's record file.")
     p.add_argument("record", help="the run's record file (re-<stamp>.vre)")
@@ -286,8 +298,15 @@ def main(argv=None):
     p.add_argument("-o", "--out", help="the side file (default: <record>.samples.vre beside the record file)")
     when = p.add_mutually_exclusive_group()
     when.add_argument("--offset-us", type=int, help="Unix time minus perf's time, in microseconds")
+    when.add_argument("--offset-file", help="the .offset file perf_mem.sh wrote beside the data")
     when.add_argument("--untimed", action="store_true", help="match chunks over the whole run")
     a = p.parse_args(argv)
+    if a.offset_file:
+        try:
+            a.offset_us = read_offset_file(a.offset_file)
+        except (OSError, ValueError) as e:
+            print(f"perf_mem_join: {e}", file=sys.stderr)
+            return 1
     out = a.out or (os.path.splitext(a.record)[0] + ".samples.vre")
     checkout = inside_checkout(out)
     if checkout:
