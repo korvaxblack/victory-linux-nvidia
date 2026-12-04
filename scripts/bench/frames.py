@@ -308,6 +308,62 @@ CARD_BY_COMMAND = re.compile(
 )
 # How many of the heaviest commands the report names.
 CARD_COMMANDS_SHOWN = 10
+# victory.exe's line on what the run draws (apps/victory/src/run.rs, `picture_line`): the
+# output's size, the scene's (or that it is not known) and who makes the one from the other.
+PICTURE = re.compile(r"^picture\s+output (\d+x\d+), scene (.+?), by (.+?)\s*$")
+# play.sh's choices of the picture's size and the upscaler, in its log's head.
+PLAY_CHOICE = re.compile(r"(PLAY_RES|PLAY_DLSS)=(.*)$")
+# victory.exe's line on DLSS at its start, when DLSS or frame generation was asked for (run.rs).
+UPSCALING = re.compile(r"^upscaling\s+DLSS (on|asked, not available|off), frame generation (on|asked, not available|off)")
+# The layer's lines on DLSS at work (crates/victory-gpu/src/streamline.rs): the sizes of an
+# upscaling it took, said at the first and whenever they change; and, with every frame line,
+# how many it took, failed at or left to the title's own upscaler.
+DLSS_RECORDED = "DLSS: upscaling recorded in place of the title's FidelityFX"
+DLSS_SIZES = re.compile(r"render=\[(\d+), (\d+)\] output=\[(\d+), (\d+)\] mode=(.+?) asked=")
+DLSS_PER_FRAME = re.compile(
+    r"DLSS per frame: ([\d.]+) upscalings by DLSS, ([\d.]+) failed, ([\d.]+) left to the title's FidelityFX "
+    r"\((\d+) by DLSS so far\)"
+)
+
+
+def picture_lines(head, lines, messages):
+    """The report's lines on the render size and the upscaler a run used: what victory.exe
+    said it draws, what play.sh was asked for, and what DLSS did, all from the log."""
+    asked = sorted(f"{m.group(1)}={m.group(2)}" for m in map(PLAY_CHOICE.match, head) if m)
+    asked = "; asked of play.sh: " + (" ".join(asked) if asked else "nothing (PLAY_RES and PLAY_DLSS unset)")
+    said = [m for m in map(PICTURE.match, lines) if m]
+    if said:
+        m = said[-1]
+        out = [f"picture: output {m.group(1)}, scene {scrub(m.group(2), 60)}, by {scrub(m.group(3), 60)}{asked}"]
+    else:
+        out = ["picture: no line (a build before it, or victory.exe did not get to the title)" + asked]
+    start = next((m for m in map(UPSCALING.match, lines) if m), None)
+    wanted = any(re.match(r"VICTORY_DLSS=1$", h) for h in head)
+    took = [m for m in (DLSS_PER_FRAME.search(text) for _, text in messages) if m]
+    sizes = [m for m in (DLSS_SIZES.search(text) for _, text in messages if DLSS_RECORDED in text) if m]
+    if start is None and not wanted and not took:
+        out.append("DLSS: not asked for")
+        return out
+    parts = [f"{start.group(1)} at the start" if start else "no line at the start"]
+    if sizes:
+        w, h, ow, oh, mode = sizes[-1].groups()
+        parts.append(f"a {w}x{h} scene to {ow}x{oh} (mode {mode})" + (f", {len(sizes)} sizes in the run" if len(sizes) > 1 else ""))
+    if took:
+        kept = took[-60:]
+        med = lambda i: statistics.median(float(m.group(i)) for m in kept)  # noqa: E731
+        parts.append(
+            f"a frame {med(1):.2f} upscalings by DLSS, {med(2):.2f} failed, {med(3):.2f} left to the title's own "
+            f"upscaler (median of the last {len(kept)} lines; {took[-1].group(4)} by DLSS in all)"
+        )
+    else:
+        parts.append("no upscaling by DLSS counted")
+    out.append("DLSS: " + "; ".join(parts))
+    # Why not, in the layer's own words: Streamline's warnings (the files, the signature, the card, the driver).
+    if not (start and start.group(1) == "on"):
+        why = [text for level, text in messages if level in ("WARN", "ERROR") and text.startswith("Streamline: ")]
+        for text in why[:3]:
+            out.append("  " + scrub(text, 300))
+    return out
 
 
 def scrub(text, most=400):
@@ -411,6 +467,8 @@ def report(path, defaults):
     for h in head:
         if h.startswith("note: "):
             out.append(scrub(h, 300))
+    # The render size and the upscaler the run used.
+    out.extend(picture_lines(head, lines, messages))
     # (crates/victory-gpu/src/heap.rs says it once, with the first frame line.)
     heap = last(HEAP_LINE)
     out.append(

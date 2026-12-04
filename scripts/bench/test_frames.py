@@ -495,10 +495,13 @@ class Report(unittest.TestCase):
 
 def clean_env():
     """The environment without the switches a playtest run sets (it refuses one set already)."""
-    return {k: v for k, v in os.environ.items() if not k.startswith("VICTORY_") and k not in WAIT_SETTINGS}
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith("VICTORY_") and k not in WAIT_SETTINGS and k not in PLAY_CHOICES}
 
 
 WAIT_SETTINGS = ("WINEFSYNC", "WINEESYNC", "WINENTSYNC")
+# play.sh's choices of the picture's size and the upscaler.
+PLAY_CHOICES = ("PLAY_RES", "PLAY_DLSS")
 
 
 FAKE_PLAY = r"""#!/usr/bin/env bash
@@ -724,6 +727,19 @@ class Playtest(unittest.TestCase):
         # Whether the card waits for the bus or for pixels, on the defaults; none in the default list.
         self.assertEqual(runs["cardwindows"], ["VICTORY_CARD_WINDOWS_MB=4096"])
         self.assertEqual(runs["native1440"], ["VICTORY_NATIVE_1440P=1"])
+        # The render size and the upscaler at the 3840x2160 output (2026-12-04): the scene at the output's own
+        # size with no DLSS, and DLSS quality, balanced and performance, through play.sh's own choices
+        # (PLAY_RES, PLAY_DLSS). None by default: a default changes only after a playtest.
+        self.assertEqual(runs["4knative"], ["PLAY_RES=4k", "PLAY_DLSS=off", "VICTORY_SCENE_NATIVE=1"])
+        self.assertEqual(runs["4kdlssq"], ["PLAY_RES=4k", "PLAY_DLSS=quality"])
+        self.assertEqual(runs["4kdlssb"], ["PLAY_RES=4k", "PLAY_DLSS=balanced"])
+        self.assertEqual(runs["4kdlssp"], ["PLAY_RES=4k", "PLAY_DLSS=performance"])
+        for name in ("4knative", "4kdlssq", "4kdlssb", "4kdlssp"):
+            self.assertNotIn(name, defaults_listed)
+            self.assertNotIn(name, second_listed)
+        with open(os.path.join(here, "..", "..", "apps", "victory", "src", "run.rs")) as f:
+            self.assertIn('std::env::var("VICTORY_SCENE_NATIVE").as_deref() == Ok("1")', f.read())
+        self.assertNotIn("VICTORY_SCENE_NATIVE", linux)
         # Windows in card memory through the resizable BAR won session D (+23 %): play.sh's default since,
         # its run gone, and one run that puts them back in the PC's memory.
         self.assertEqual(linux["VICTORY_WINDOWS_BAR_MB"], "6144")
@@ -970,7 +986,7 @@ exit "${EXIT:-0}"
 
 
 class PlaySh(unittest.TestCase):
-    def run_play(self, d, expect=0, **extra):
+    def run_play(self, d, expect=0, system32=(), **extra):
         import subprocess
         here = os.path.dirname(os.path.abspath(__file__))
         proton = os.path.join(d, "proton")
@@ -982,6 +998,10 @@ class PlaySh(unittest.TestCase):
         game = write(d, "game.exe", "")
         prefix = os.path.join(d, "prefix")
         os.makedirs(os.path.join(prefix, "pfx"))  # made already: no Proton launcher run
+        if system32:  # what Proton put into the prefix's system32 (empty stand-ins)
+            os.makedirs(os.path.join(prefix, "pfx", "drive_c", "windows", "system32"))
+            for name in system32:
+                write(os.path.join(prefix, "pfx", "drive_c", "windows", "system32"), name, "")
         calls = os.path.join(d, "calls.txt")
         env = clean_env()
         env.update(PROTON=proton, GAME_EXE=game, VICTORY_EXE=exe, PREFIX=prefix, VL_HOME=os.path.join(d, "vl"),
@@ -1708,6 +1728,386 @@ class ReportNames(unittest.TestCase):
         self.assertNotIn("99.0 ms", text)
         self.assertNotIn("card stamps", self.run_report(["# nothing"]))
         self.assertNotIn("card time by command", self.run_report(["# nothing"]))
+
+
+class ReportPicture(unittest.TestCase):
+    """The report's lines on the render size and the upscaler a run used, from its log."""
+
+    PER_FRAME = "DLSS per frame: {:.2f} upscalings by DLSS, {:.2f} failed, {:.2f} left to the title's FidelityFX ({} by DLSS so far)"
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def run_report(self, lines):
+        path = write(self.dir.name, "play.log", "\n".join(lines) + "\n")
+        return "\n".join(frames.report(path, {})) + "\n"
+
+    def test_a_run_with_nothing_asked_draws_the_titles_own_picture(self):
+        text = self.run_report([
+            "# VICTORY_THIN=1",
+            "build          Xbox Series master (" + "b9" * 32 + ")",
+            "picture        output 3840x2160, scene 2560x1440, by the title's own temporal pass",
+        ])
+        self.assertIn("picture: output 3840x2160, scene 2560x1440, by the title's own temporal pass; "
+                      "asked of play.sh: nothing (PLAY_RES and PLAY_DLSS unset)\n", text)
+        self.assertIn("DLSS: not asked for\n", text)
+
+    def test_a_dlss_run_says_its_sizes_and_what_dlss_took(self):
+        text = self.run_report([
+            "# PLAY_DLSS=quality", "# PLAY_RES=4k", "# PLAY_STAMP=not-a-choice", "# VICTORY_DLSS=1",
+            "# VICTORY_DLSS_MODE=quality",
+            "upscaling      DLSS on, frame generation off, scene at the quality scale (0.6666667)",
+            "picture        output 3840x2160, scene 2560x1440, by DLSS (quality)",
+            traced("INFO", "victory_gpu::streamline", frames.DLSS_RECORDED, render="[2560, 1440]",
+                   output="[3840, 2160]", mode="quality", asked="quality", preset=0),
+            traced("INFO", "victory_gpu::streamline", self.PER_FRAME.format(0.5, 0.25, 0.25, 30)),
+            traced("INFO", "victory_gpu::streamline", self.PER_FRAME.format(1, 0, 0, 90)),
+            traced("INFO", "victory_gpu::streamline", self.PER_FRAME.format(1, 0, 0, 150)),
+        ])
+        self.assertIn("picture: output 3840x2160, scene 2560x1440, by DLSS (quality); "
+                      "asked of play.sh: PLAY_DLSS=quality PLAY_RES=4k\n", text)
+        self.assertIn("DLSS: on at the start; a 2560x1440 scene to 3840x2160 (mode quality); a frame 1.00 upscalings "
+                      "by DLSS, 0.00 failed, 0.00 left to the title's own upscaler (median of the last 3 lines; "
+                      "150 by DLSS in all)\n", text)
+        self.assertNotIn("Streamline:", text)
+
+    def test_the_scene_dlss_took_is_the_last_said_and_changes_are_counted(self):
+        sizes = [traced("INFO", "victory_gpu::streamline", frames.DLSS_RECORDED, render=f"[{w}, {h}]",
+                        output="[3840, 2160]", mode=mode, asked="balanced")
+                 for w, h, mode in ((1280, 720, "performance"), (2227, 1252, "balanced"))]
+        text = self.run_report(["# VICTORY_DLSS=1", *sizes])
+        self.assertIn("DLSS: no line at the start; a 2227x1252 scene to 3840x2160 (mode balanced), 2 sizes in the run; "
+                      "no upscaling by DLSS counted\n", text)
+
+    def test_dlss_asked_for_and_not_there_says_why(self):
+        text = self.run_report([
+            "# PLAY_DLSS=quality", "# VICTORY_DLSS=1",
+            traced("WARN", "victory_gpu::streamline",
+                   "Streamline: no sl.interposer.dll in that folder (VICTORY_STREAMLINE_DIR); DLSS and frame "
+                   "generation stay off, the title's own upscaling and our present run",
+                   folder="Z:\\home\\someone\\nvidia-sdk\\Streamline\\bin\\x64"),
+            traced("WARN", "victory_gpu::host", "something else"),
+            "upscaling      DLSS asked, not available, frame generation off",
+            "picture        output 3840x2160, scene 2560x1440, by the title's own temporal pass",
+        ])
+        self.assertIn("picture: output 3840x2160, scene 2560x1440, by the title's own temporal pass; "
+                      "asked of play.sh: PLAY_DLSS=quality\n", text)
+        self.assertIn("DLSS: asked, not available at the start; no upscaling by DLSS counted\n"
+                      "  Streamline: no sl.interposer.dll in that folder (VICTORY_STREAMLINE_DIR); DLSS and frame "
+                      "generation stay off, the title's own upscaling and our present run folder=<path>\n", text)
+        self.assertNotIn("someone", text)
+        self.assertNotIn("something else", text)
+
+    def test_a_log_without_the_line_says_so(self):
+        text = self.run_report(["# VICTORY_THIN=1"])
+        self.assertIn("picture: no line (a build before it, or victory.exe did not get to the title); "
+                      "asked of play.sh: nothing (PLAY_RES and PLAY_DLSS unset)\n", text)
+        # An unknown build's scene is not named, and the report keeps the layer's word for it.
+        text = self.run_report(["picture        output 3840x2160, scene of a size not known (not the known build), "
+                                "by the title's own temporal pass"])
+        self.assertIn("picture: output 3840x2160, scene of a size not known (not the known build), by the title's own "
+                      "temporal pass; asked", text)
+
+    def test_the_lines_read_are_the_ones_victory_writes(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "..", "apps", "victory", "src", "run.rs")) as f:
+            run_rs = f.read()
+        # The picture line is made in one place, and every form its own tests pin is read here.
+        self.assertIn('format!("picture        output {}x{}, scene {scene}, by {by}", output[0], output[1])', run_rs)
+        self.assertIn('println!("{}", picture_line(output, scene, by));', run_rs)
+        pinned = re.findall(r'"(picture        output [^"]*)"', run_rs)
+        pinned = [p for p in pinned if "{" not in p]
+        self.assertGreaterEqual(len(pinned), 8)
+        for line in pinned:
+            self.assertIsNotNone(frames.PICTURE.match(line), line)
+        self.assertEqual(frames.PICTURE.match(pinned[0]).groups(),
+                         ("3840x2160", "2560x1440", "the title's own temporal pass"))
+        # victory.exe's word on DLSS at its start, in each of its three states.
+        self.assertIn('"upscaling      DLSS {}, frame generation {}{}"', run_rs)
+        self.assertIn('if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" }', run_rs)
+        with open(os.path.join(here, "..", "..", "crates", "victory-gpu", "src", "streamline.rs")) as f:
+            streamline = f.read()
+        self.assertIn('"' + frames.DLSS_RECORDED + '"', streamline)
+        recorded = streamline[: streamline.index('"' + frames.DLSS_RECORDED + '"')]
+        said = recorded[recorded.rindex("tracing::info!("):]
+        self.assertRegex(said, r"render = \?camera\.render,\s+output = \?camera\.output,\s+"
+                               r"mode = plan::sl_mode_name\(recorded\.mode\),\s+asked = ")
+        self.assertIn('"DLSS per frame: {:.2} upscalings by DLSS, {:.2} failed, {:.2} left to the title\'s FidelityFX '
+                      '({} by DLSS so far){}"', streamline)
+        self.assertIsNotNone(frames.DLSS_PER_FRAME.search(self.PER_FRAME.format(1, 0, 0, 7)))
+
+
+def dry_run(d, *args, **extra):
+    """play.sh --dry-run with `extra` set: its status, what it printed of the environment, and its notes."""
+    import subprocess
+    here = os.path.dirname(os.path.abspath(__file__))
+    env = clean_env()
+    env.update(VL_HOME=os.path.join(d, "vl"), PROTON=os.path.join(d, "proton"), GAME_EXE=os.path.join(d, "game.exe"),
+               MAX_MAP_COUNT_FILE=write(d, "max_map_count", "1048576\n"), **extra)
+    done = subprocess.run(["bash", os.path.join(here, "..", "linux", "play.sh"), "--dry-run", *args], env=env,
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    printed = {line for line in done.stdout.splitlines() if re.match(r"(VICTORY_|PLAY_)[A-Z0-9_]+=", line)}
+    return done, printed
+
+
+def nvidia_files(d):
+    """A folder as get-dlss.sh leaves it under VL_HOME, with an empty stand-in for the interposer."""
+    folder = os.path.join(d, "vl", "nvidia-sdk", "Streamline", "bin", "x64")
+    os.makedirs(folder, exist_ok=True)
+    write(folder, "sl.interposer.dll", "")
+    return folder
+
+
+def as_wine_names(path):
+    return "Z:" + os.path.realpath(path).replace("/", "\\")
+
+
+class PlayChoices(unittest.TestCase):
+    """play.sh's PLAY_RES and PLAY_DLSS: the switches `victory play` makes of --res and --dlss."""
+
+    HERE = os.path.dirname(os.path.abspath(__file__))
+    PICTURE_SWITCHES = ("VICTORY_NATIVE_1440P", "VICTORY_RENDER_1080P", "VICTORY_DLSS", "VICTORY_DLSS_MODE",
+                        "VICTORY_STREAMLINE_DIR", "VICTORY_SCENE_NATIVE", "VICTORY_FRAMEGEN", "VICTORY_FSR_FRAMEGEN")
+
+    def choices_list(self):
+        with open(os.path.join(self.HERE, "..", "linux", "play-choices.txt")) as f:
+            lines = [l for l in f.read().splitlines() if l.strip() and not l.startswith("#")]
+        return [(tuple(name.split()), switches.split()) for name, switches in (l.split(":", 1) for l in lines)]
+
+    def test_play_sh_turns_its_choices_into_the_launchers_switches(self):
+        # One list holds both launchers: play.rs's own test holds settings() to it
+        # (the_linux_launchers_choices_are_this_launchers), this one play.sh, for every console, picture size
+        # and DLSS mode `victory play` takes, with NVIDIA's files there and not.
+        with open(os.path.join(self.HERE, "..", "..", "apps", "victory", "src", "play.rs")) as f:
+            play_rs = f.read()
+        names = lambda const: re.findall(r'"([^"]*)"', re.search(  # noqa: E731
+            r"^const " + const + r": \[&str; \d+\] = \[(.*)\];$", play_rs, re.M).group(1))
+        resolutions, modes = names("RESOLUTIONS"), names("DLSS_MODES")
+        self.assertEqual((len(resolutions), len(modes)), (3, 6))
+        listed = self.choices_list()
+        self.assertEqual([name for name, _ in listed],
+                         [(c, r, m, f) for c in ("series-x", "series-s") for r in resolutions for m in modes
+                          for f in ("files", "nofiles")])
+        # (settings() is held to the same file, read into its test as it is.)
+        self.assertIn('fn the_linux_launchers_choices_are_this_launchers() {\n'
+                      '        let list = include_str!("../../../scripts/linux/play-choices.txt");', play_rs)
+        for files in ("files", "nofiles"):
+            with tempfile.TemporaryDirectory() as d:
+                folder = nvidia_files(d) if files == "files" else None
+                for console in ("series-x", "series-s"):
+                    base, before = dry_run(d, "--" + console)
+                    self.assertEqual(base.returncode, 0, base.stderr)
+                    for (c, res, mode, f), switches in listed:
+                        if (c, f) != (console, files):
+                            continue
+                        done, printed = dry_run(d, "--" + console, PLAY_RES=res, PLAY_DLSS=mode)
+                        self.assertEqual(done.returncode, 0, done.stderr)
+                        wanted = {s.replace("=DIR", "=" + as_wine_names(folder)) if folder else s for s in switches}
+                        self.assertEqual(printed - before, wanted | {f"PLAY_RES={res}", f"PLAY_DLSS={mode}"},
+                                         (c, res, mode, f))
+                        self.assertEqual(before - printed, set(), "no default is taken away")
+                        # Asked for and not there: said, as `victory play` says it.
+                        self.assertEqual("NVIDIA's files are not there" in done.stderr, mode != "off" and not folder)
+
+    def test_with_nothing_asked_nothing_of_the_picture_is_set(self):
+        # The defaults are as before: the title's own picture, with NVIDIA's files there or not; and 4k
+        # with DLSS off is the same as nothing asked.
+        with tempfile.TemporaryDirectory() as d:
+            _, bare = dry_run(d)
+            nvidia_files(d)
+            done, printed = dry_run(d)
+            _, plain = dry_run(d, PLAY_RES="4k", PLAY_DLSS="off")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(printed, bare)
+        for key in self.PICTURE_SWITCHES + PLAY_CHOICES:
+            self.assertFalse(any(line.startswith(key + "=") for line in printed), key)
+        self.assertEqual(plain - printed, {"PLAY_RES=4k", "PLAY_DLSS=off"})
+        self.assertNotIn("note", done.stderr)
+        # Neither is a default of the Linux launcher's own, which the report would then hide.
+        linux = frames.linux_defaults(os.path.join(self.HERE, "..", "linux", "play.sh"))
+        for key in self.PICTURE_SWITCHES:
+            self.assertNotIn(key, linux)
+
+    def test_a_choice_that_is_not_one_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            done, _ = dry_run(d, PLAY_RES="8k")
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("ERROR: PLAY_RES=8k: not one of 1440 1080to1440 4k\n", done.stderr)
+            done, _ = dry_run(d, PLAY_DLSS="fsr")
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("ERROR: PLAY_DLSS=fsr: not one of off dlaa quality balanced performance ultraperformance\n",
+                          done.stderr)
+
+    def test_a_switch_set_by_hand_wins_and_the_folder_can_be_named(self):
+        with tempfile.TemporaryDirectory() as d:
+            nvidia_files(d)
+            _, printed = dry_run(d, PLAY_DLSS="quality", VICTORY_DLSS_MODE="performance")
+            self.assertIn("VICTORY_DLSS_MODE=performance", printed)
+            self.assertIn("VICTORY_DLSS=1", printed)
+        with tempfile.TemporaryDirectory() as d:
+            other = os.path.join(d, "other folder")
+            os.makedirs(other)
+            # A folder named without the files in it: no DLSS, and said.
+            done, printed = dry_run(d, PLAY_DLSS="quality", VICTORY_STREAMLINE_DIR=other)
+            self.assertNotIn("VICTORY_DLSS=1", printed)
+            self.assertIn("NVIDIA's files are not there", done.stderr)
+            write(other, "sl.interposer.dll", "")
+            done, printed = dry_run(d, PLAY_DLSS="quality", VICTORY_STREAMLINE_DIR=other)
+            self.assertIn("VICTORY_DLSS=1", printed)
+            # Handed to Wine by its own name for the folder, as the other folders are.
+            self.assertIn("VICTORY_STREAMLINE_DIR=" + as_wine_names(other), printed)
+            self.assertNotIn("note", done.stderr)
+            # A Windows name is taken as it is: only the layer can look there.
+            _, printed = dry_run(d, PLAY_DLSS="dlaa", VICTORY_STREAMLINE_DIR="C:\\nvidia")
+            self.assertIn("VICTORY_STREAMLINE_DIR=C:\\nvidia", printed)
+            self.assertIn("VICTORY_DLSS_MODE=dlaa", printed)
+
+
+class PlayShDlss(unittest.TestCase):
+    """A run of play.sh with DLSS asked for: what its log and report say of the setup."""
+
+    run_play = PlaySh.run_play
+
+    def head_and_report(self, d, **extra):
+        # (A kernel that allows enough mappings: no note of play.sh's on that.)
+        _, logs = self.run_play(d, MAX_MAP_COUNT_FILE=write(d, "max_map_count", "1048576\n"), **extra)
+        with open(os.path.join(logs, "play-t.log")) as f:
+            head = f.read()
+        with open(os.path.join(logs, "play-t.report.txt")) as f:
+            return head, f.read()
+
+    def test_the_choices_and_a_missing_file_reach_the_log_and_the_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            head, report = self.head_and_report(d, PLAY_RES="4k", PLAY_DLSS="quality")
+        self.assertIn("# PLAY_DLSS=quality\n", head)
+        self.assertIn("# PLAY_RES=4k\n", head)
+        self.assertNotIn("# PLAY_STAMP", head)
+        self.assertNotIn("# VICTORY_DLSS=", head)
+        self.assertIn("# note: PLAY_DLSS=quality but NVIDIA's files are not there (no sl.interposer.dll): DLSS stays off",
+                      head)
+        self.assertIn("note: PLAY_DLSS=quality but NVIDIA's files are not there (no sl.interposer.dll): DLSS stays off "
+                      "and the title's own upscaling runs; get-dlss.sh, beside play.sh, fetches them\n", report)
+        self.assertIn("asked of play.sh: PLAY_DLSS=quality PLAY_RES=4k\n", report)
+        self.assertIn("DLSS: not asked for\n", report)
+
+    def test_a_prefix_without_ngx_is_said_and_one_with_it_is_not(self):
+        # DLSS under Proton reaches NVIDIA's NGX through nvngx.dll and _nvngx.dll in the prefix's system32
+        # and dxvk-nvapi's nvapi64.dll: looked for when DLSS is asked for, and only then.
+        with tempfile.TemporaryDirectory() as d:
+            nvidia_files(d)
+            head, report = self.head_and_report(d, PLAY_DLSS="balanced")
+        self.assertIn("# VICTORY_DLSS=1\n# VICTORY_DLSS_MODE=balanced\n", head)
+        self.assertIn("# VICTORY_STREAMLINE_DIR=Z:\\", head)
+        note = ("note: DLSS is asked for and the prefix's system32 has no nvngx.dll _nvngx.dll nvapi64.dll: Proton puts "
+                "them there when it makes a prefix on a PC with the NVIDIA driver")
+        self.assertIn("# " + note, head)
+        self.assertIn(note, report)
+        self.assertIn("switches beyond the defaults: VICTORY_DLSS=1 VICTORY_DLSS_MODE=balanced\n", report)
+        self.assertIn("DLSS: no line at the start; no upscaling by DLSS counted\n", report)
+        with tempfile.TemporaryDirectory() as d:
+            nvidia_files(d)
+            head, _ = self.head_and_report(d, PLAY_DLSS="balanced", system32=("nvngx.dll", "_nvngx.dll", "nvapi64.dll"))
+        self.assertNotIn("# note:", head)
+        with tempfile.TemporaryDirectory() as d:
+            nvidia_files(d)
+            head, _ = self.head_and_report(d, VICTORY_DLSS="1", system32=("nvngx.dll", "nvapi64.dll"))
+        self.assertIn("system32 has no _nvngx.dll: Proton", head)
+        with tempfile.TemporaryDirectory() as d:
+            head, _ = self.head_and_report(d)
+        self.assertNotIn("# note:", head)
+
+
+class GetDlss(unittest.TestCase):
+    """scripts/linux/get-dlss.sh: NVIDIA's files from the release's archive, kept only as the pinned bytes."""
+
+    HERE = os.path.dirname(os.path.abspath(__file__))
+    NAMES = ("sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll",
+             "nvngx_dlss.dll", "nvngx_dlssg.dll")
+
+    def archive(self, d):
+        """A stand-in for the release's archive: the listed names (not NVIDIA's bytes), a file not listed,
+        another copy in the development folder, and the licence texts."""
+        import zipfile
+        path = os.path.join(d, "release.zip")
+        with zipfile.ZipFile(path, "w") as z:
+            for name in self.NAMES:
+                z.writestr("bin/x64/" + name, "stand-in for " + name)
+                z.writestr("bin/x64/development/" + name, "the development copy of " + name)
+            z.writestr("bin/x64/sl.nis.dll", "not listed")
+            z.writestr("bin/x64/nvngx_dlss.license.txt", "a licence")
+            z.writestr("license.txt", "the SDK's licence")
+        return path
+
+    def pins(self, d, wrong=()):
+        import hashlib
+        lines = ["param(", "    [string]$StreamlineTag = 'v0.0.1',", ")", "$pinned = @{", "    'v0.0.1' = @{"]
+        for name in self.NAMES:
+            digest = hashlib.sha256(("stand-in for " + name).encode()).hexdigest().upper()
+            lines.append(f"        '{name}' = '{'0' * 64 if name in wrong else digest}'")
+        return write(d, "pins.ps1", "\r\n".join(lines + ["    }", "}", ""]))
+
+    def fetch(self, d, **extra):
+        import subprocess
+        env = clean_env()
+        env.update(VL_HOME=os.path.join(d, "vl"), STREAMLINE_ZIP=self.archive(d), **extra)
+        return subprocess.run(["bash", os.path.join(self.HERE, "..", "linux", "get-dlss.sh")], env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+
+    def test_the_listed_files_are_kept_where_play_sh_looks(self):
+        with tempfile.TemporaryDirectory() as d:
+            done = self.fetch(d, PINS_FROM=self.pins(d))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("NVIDIA Streamline v0.0.1", done.stdout)
+            folder = os.path.join(d, "vl", "nvidia-sdk", "Streamline", "bin", "x64")
+            self.assertEqual(sorted(os.listdir(folder)), sorted(self.NAMES + ("nvngx_dlss.license.txt",)))
+            with open(os.path.join(folder, "sl.interposer.dll")) as f:
+                self.assertEqual(f.read(), "stand-in for sl.interposer.dll")
+            self.assertTrue(os.path.isfile(os.path.join(d, "vl", "nvidia-sdk", "Streamline", "license.txt")))
+            # An archive the caller named is the caller's: kept.
+            self.assertTrue(os.path.isfile(os.path.join(d, "release.zip")))
+            # And play.sh finds them there.
+            _, printed = dry_run(d, PLAY_DLSS="quality")
+            self.assertIn("VICTORY_STREAMLINE_DIR=" + as_wine_names(folder), printed)
+            # A second time, nothing is unpacked.
+            again = self.fetch(d, PINS_FROM=self.pins(d))
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("all there already", again.stdout)
+
+    def test_a_file_that_is_not_the_pinned_bytes_is_not_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            done = self.fetch(d, PINS_FROM=self.pins(d, wrong=("sl.dlss.dll", "sl.interposer.dll")))
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("not kept: sl.interposer.dll sl.dlss.dll\n", done.stderr)
+            folder = os.path.join(d, "vl", "nvidia-sdk", "Streamline", "bin", "x64")
+            self.assertNotIn("sl.interposer.dll", os.listdir(folder))
+            self.assertNotIn("sl.dlss.dll", os.listdir(folder))
+            # Without the interposer, play.sh takes the folder as empty.
+            done, printed = dry_run(d, PLAY_DLSS="quality")
+            self.assertNotIn("VICTORY_DLSS=1", printed)
+
+    def test_the_release_and_the_pins_are_the_windows_fetchers(self):
+        # With the real list (scripts/get-nvidia-sdks.ps1), stand-ins are none of NVIDIA's files: all
+        # eight are named and none is kept, which also shows the list and its release are read.
+        with tempfile.TemporaryDirectory() as d:
+            done = self.fetch(d)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("NVIDIA Streamline v2.14.16", done.stdout)
+            self.assertIn("not NVIDIA's v2.14.16 files (missing, or not the pinned SHA-256), not kept: "
+                          + " ".join(self.NAMES) + "\n", done.stderr)
+            self.assertEqual(os.listdir(os.path.join(d, "vl", "nvidia-sdk", "Streamline", "bin", "x64")),
+                             ["nvngx_dlss.license.txt"])
+
+    def test_nvidias_files_stay_outside_the_repository(self):
+        import subprocess
+        inside = os.path.join(self.HERE, "nvidia-sdk")
+        done = subprocess.run(["bash", os.path.join(self.HERE, "..", "linux", "get-dlss.sh"), "--to", inside],
+                              env=clean_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("is inside the repository", done.stderr)
+        self.assertFalse(os.path.exists(inside))
 
 
 if __name__ == "__main__":

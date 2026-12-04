@@ -1,0 +1,80 @@
+# What the picture's size and the DLSS mode become: the switches `victory play` sets for
+# --res and --dlss (apps/victory/src/play.rs, settings()) and scripts/linux/play.sh sets
+# for PLAY_RES and PLAY_DLSS, beyond the launcher's table (SETTINGS). One line for every
+# console, picture size and DLSS mode, with NVIDIA's files there ("files") and not
+# ("nofiles"); DIR stands for their folder. Two tests hold the two launchers to this
+# list: the_linux_launchers_choices_are_this_launchers (play.rs) and
+# test_play_sh_turns_its_choices_into_the_launchers_switches (scripts/bench/test_frames.py).
+# Not edited alone: a change here is a change of both launchers.
+series-x 1440 off files: VICTORY_NATIVE_1440P=1
+series-x 1440 off nofiles: VICTORY_NATIVE_1440P=1
+series-x 1440 dlaa files: VICTORY_NATIVE_1440P=1 VICTORY_DLSS=1 VICTORY_DLSS_MODE=dlaa VICTORY_STREAMLINE_DIR=DIR
+series-x 1440 dlaa nofiles: VICTORY_NATIVE_1440P=1
+series-x 1440 quality files: VICTORY_NATIVE_1440P=1 VICTORY_DLSS=1 VICTORY_DLSS_MODE=quality VICTORY_STREAMLINE_DIR=DIR
+series-x 1440 quality nofiles: VICTORY_NATIVE_1440P=1
+series-x 1440 balanced files: VICTORY_NATIVE_1440P=1 VICTORY_DLSS=1 VICTORY_DLSS_MODE=balanced VICTORY_STREAMLINE_DIR=DIR
+series-x 1440 balanced nofiles: VICTORY_NATIVE_1440P=1
+series-x 1440 performance files: VICTORY_NATIVE_1440P=1 VICTORY_DLSS=1 VICTORY_DLSS_MODE=performance VICTORY_STREAMLINE_DIR=DIR
+series-x 1440 performance nofiles: VICTORY_NATIVE_1440P=1
+series-x 1440 ultraperformance files: VICTORY_NATIVE_1440P=1 VICTORY_DLSS=1 VICTORY_DLSS_MODE=ultraperformance VICTORY_STREAMLINE_DIR=DIR
+series-x 1440 ultraperformance nofiles: VICTORY_NATIVE_1440P=1
+series-x 1080to1440 off files: VICTORY_RENDER_1080P=1
+series-x 1080to1440 off nofiles: VICTORY_RENDER_1080P=1
+series-x 1080to1440 dlaa files: VICTORY_RENDER_1080P=1 VICTORY_DLSS=1 VICTORY_DLSS_MODE=dlaa VICTORY_STREAMLINE_DIR=DIR
+series-x 1080to1440 dlaa nofiles: VICTORY_RENDER_1080P=1
+series-x 1080to1440 quality files: VICTORY_RENDER_1080P=1 VICTORY_DLSS=1 VICTORY_DLSS_MODE=quality VICTORY_STREAMLINE_DIR=DIR
+series-x 1080to1440 quality nofiles: VICTORY_RENDER_1080P=1
+series-x 1080to1440 balanced files: VICTORY_RENDER_1080P=1 VICTORY_DLSS=1 VICTORY_DLSS_MODE=balanced VICTORY_STREAMLINE_DIR=DIR
+series-x 1080to1440 balanced nofiles: VICTORY_RENDER_1080P=1
+series-x 1080to1440 performance files: VICTORY_RENDER_1080P=1 VICTORY_DLSS=1 VICTORY_DLSS_MODE=performance VICTORY_STREAMLINE_DIR=DIR
+series-x 1080to1440 performance nofiles: VICTORY_RENDER_1080P=1
+series-x 1080to1440 ultraperformance files: VICTORY_RENDER_1080P=1 VICTORY_DLSS=1 VICTORY_DLSS_MODE=ultraperformance VICTORY_STREAMLINE_DIR=DIR
+series-x 1080to1440 ultraperformance nofiles: VICTORY_RENDER_1080P=1
+series-x 4k off files:
+series-x 4k off nofiles:
+series-x 4k dlaa files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=dlaa VICTORY_STREAMLINE_DIR=DIR
+series-x 4k dlaa nofiles:
+series-x 4k quality files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=quality VICTORY_STREAMLINE_DIR=DIR
+series-x 4k quality nofiles:
+series-x 4k balanced files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=balanced VICTORY_STREAMLINE_DIR=DIR
+series-x 4k balanced nofiles:
+series-x 4k performance files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=performance VICTORY_STREAMLINE_DIR=DIR
+series-x 4k performance nofiles:
+series-x 4k ultraperformance files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=ultraperformance VICTORY_STREAMLINE_DIR=DIR
+series-x 4k ultraperformance nofiles:
+series-s 1440 off files:
+series-s 1440 off nofiles:
+series-s 1440 dlaa files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=dlaa VICTORY_STREAMLINE_DIR=DIR
+series-s 1440 dlaa nofiles:
+series-s 1440 quality files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=quality VICTORY_STREAMLINE_DIR=DIR
+series-s 1440 quality nofiles:
+series-s 1440 balanced files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=balanced VICTORY_STREAMLINE_DIR=DIR
+series-s 1440 balanced nofiles:
+series-s 1440 performance files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=performance VICTORY_STREAMLINE_DIR=DIR
+series-s 1440 performance nofiles:
+series-s 1440 ultraperformance files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=ultraperformance VICTORY_STREAMLINE_DIR=DIR
+series-s 1440 ultraperformance nofiles:
+series-s 1080to1440 off files:
+series-s 1080to1440 off nofiles:
+series-s 1080to1440 dlaa files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=dlaa VICTORY_STREAMLINE_DIR=DIR
+series-s 1080to1440 dlaa nofiles:
+series-s 1080to1440 quality files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=quality VICTORY_STREAMLINE_DIR=DIR
+series-s 1080to1440 quality nofiles:
+series-s 1080to1440 balanced files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=balanced VICTORY_STREAMLINE_DIR=DIR
+series-s 1080to1440 balanced nofiles:
+series-s 1080to1440 performance files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=performance VICTORY_STREAMLINE_DIR=DIR
+series-s 1080to1440 performance nofiles:
+series-s 1080to1440 ultraperformance files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=ultraperformance VICTORY_STREAMLINE_DIR=DIR
+series-s 1080to1440 ultraperformance nofiles:
+series-s 4k off files:
+series-s 4k off nofiles:
+series-s 4k dlaa files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=dlaa VICTORY_STREAMLINE_DIR=DIR
+series-s 4k dlaa nofiles:
+series-s 4k quality files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=quality VICTORY_STREAMLINE_DIR=DIR
+series-s 4k quality nofiles:
+series-s 4k balanced files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=balanced VICTORY_STREAMLINE_DIR=DIR
+series-s 4k balanced nofiles:
+series-s 4k performance files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=performance VICTORY_STREAMLINE_DIR=DIR
+series-s 4k performance nofiles:
+series-s 4k ultraperformance files: VICTORY_DLSS=1 VICTORY_DLSS_MODE=ultraperformance VICTORY_STREAMLINE_DIR=DIR
+series-s 4k ultraperformance nofiles:

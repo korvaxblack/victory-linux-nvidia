@@ -102,6 +102,148 @@ Wayland, NVIDIA 620.73.04, kernel 7.3.6):
   60 s: get to the same spot in control, keep hands off for 70 s (10 to settle,
   60 measured), then quit at once.
 
+## Render size and upscaler under `play.sh` (read from the code, 2026-12-04)
+
+Nothing here has been played yet: this is what the code does, and the runs that
+will measure it. Lines are as of the commit that added this section.
+
+**What a `play.sh` run draws today.** `play.sh` starts `victory.exe run`
+(`scripts/linux/play.sh:341`), not `victory play`. It reads the launcher's table
+of switches (`SETTINGS`, `apps/victory/src/play.rs:60`, read at `play.sh:127`),
+but the picture's size, the upscaler, frame generation and the frame cap are not
+in that table: `victory play` makes them in `settings()` (`play.rs:356`) from
+`--res` (default `1440`, `play.rs:180`) and `--dlss` (default `quality`,
+`play.rs:183`) and from what the F1 menu saved:
+
+| Choice | Switches `settings()` sets | Line |
+|---|---|---|
+| `--res 1440` (Series X) | `VICTORY_NATIVE_1440P=1`: output and scene 2560x1440 | `play.rs:392` |
+| `--res 1080to1440` (Series X) | `VICTORY_RENDER_1080P=1`: output 2560x1440, scene 1920x1080 | `play.rs:393` |
+| `--res 4k` | none: the title's own 3840x2160 output | `play.rs:394` |
+| `--dlss <mode>` with NVIDIA's files | `VICTORY_DLSS=1`, `VICTORY_DLSS_MODE=<mode>`, `VICTORY_STREAMLINE_DIR=<folder>` | `play.rs:402` |
+| `--dlss off`, or no files | none | `play.rs:398` |
+| `--framegen N` (with DLSS on) | `VICTORY_FRAMEGEN=1`, `VICTORY_FRAMEGEN_X=N`, `VICTORY_TEXTURE_ROOM_PERCENT=80`, and with `--fg-type auto` `VICTORY_FSR_FRAMEGEN=1` | `play.rs:411`, `:426` |
+| `--fps N` | `VICTORY_FRAME_INTERVAL_US` (`play.sh` sets 1000 itself) | `play.rs:438` |
+
+None of these reach a `play.sh` run, so `victory.exe run` finds nothing asked
+(`Asked::from_env`, `apps/victory/src/run.rs:183`): Streamline is not loaded, no
+upscaler path is patched in, and the title's image is the stock one
+(`run.rs:319`). On the Series X profile the title then presents 3840x2160 from
+a scene it draws at 2560x1440 (two thirds each way) and scales up with its own
+temporal pass, renderer 6 (`apps/victory/src/native_1440p.rs:1`, the stock
+temporal scale checked at `native_1440p.rs:150`; the title picks its FidelityFX
+path only on Series S, `docs/dlss.md`). So a Linux run renders **2560x1440,
+upscaled to 3840x2160 by the title's own temporal pass, with no DLSS and no
+frame generation**: not `victory play`'s default (a 2560x1440 output with DLSS
+quality from 1706x960), and not native 4K. `playtest.sh`'s `native1440` shrinks
+the output to 2560x1440 and leaves the scene at 2560x1440.
+
+**The F1 menu's saved choices do nothing under `play.sh`.** The menu saves to
+`victory-settings.txt` under `VICTORY_HOME` or `%LOCALAPPDATA%\victory` (in the
+prefix) when `VICTORY_MENU_FILE` is not set
+(`crates/victory-gpu/src/host/menu.rs:233`), and says "APPLIES WHEN VICTORY.EXE
+STARTS THE GAME". Only `victory play` reads that file (`play.rs:991`), so the
+picture size, DLSS mode, frame generation and frame rate picked there are not
+applied by `play.sh`; items the menu changes live still change.
+
+**The run says what it drew.** `victory.exe run` prints one line in every run,
+which the report repeats (`scripts/bench/frames.py`, `picture_lines`):
+
+```text
+picture        output 3840x2160, scene 2560x1440, by the title's own temporal pass
+picture        output 3840x2160, scene 2560x1440, by DLSS (quality)
+```
+
+The scene's size is read from the image as it is mapped, patched or stock
+(`stock_picture` and `picture_line` in `run.rs`); for a build that is not the
+known one it says the size is not known. The report adds what `play.sh` was
+asked for and a `DLSS:` line: what `victory.exe` said at its start
+(`upscaling      DLSS on | asked, not available`, `run.rs:202`), the sizes of the
+last upscaling DLSS took (`DLSS: upscaling recorded in place of the title's
+FidelityFX render=[..] output=[..] mode=..`) and, per frame, how many DLSS took,
+failed at, or left to the title (`DLSS per frame: ...`). When DLSS was asked for
+and is not on, the report copies the layer's `Streamline: ...` warnings.
+
+**Choosing them: `PLAY_RES` and `PLAY_DLSS`.** `play.sh` takes the same choices
+as variables and sets the same switches (section 1b of the script):
+`PLAY_RES=1440|1080to1440|4k` and
+`PLAY_DLSS=off|dlaa|quality|balanced|performance|ultraperformance`. Unset,
+nothing changes: the defaults are as before. `scripts/linux/play-choices.txt`
+lists every combination with its switches; a test of `play.rs`
+(`the_linux_launchers_choices_are_this_launchers`) holds `settings()` to that
+list and `scripts/bench/test_frames.py` holds `play.sh` to it. A `VICTORY_...`
+switch set by hand still wins. Frame generation is not mapped: set
+`VICTORY_FRAMEGEN=1 VICTORY_FRAMEGEN_X=2` by hand with `PLAY_DLSS` (it has not
+been tried under Proton, and `settings()`'s restart after a first start with it
+does not exist here).
+
+`VICTORY_SCENE_NATIVE=1` (new, Series X, the 3840x2160 output, no DLSS) sets the
+title's temporal scene scale to 1, so the scene is drawn at 3840x2160 and the
+temporal pass only anti-aliases (`native_1440p::prepare_scene_native`). It is the
+field the 1440p output and DLAA already set to 1; at this output it has not run
+yet. With DLSS the same scene size is `PLAY_DLSS=dlaa`. The title's own
+FidelityFX cannot stand in for DLSS at these sizes: its upscaler is made for
+1280x720 or 1920x1080 in and 1920x1080 out only
+(`crates/victory-hle/src/modules/fidelityfx.rs:257`).
+
+**DLSS under Proton: what it needs.**
+
+1. NVIDIA's files. `victory get-dlss` and `Get-NVIDIA-DLSS.cmd` run a PowerShell
+   script (`play.rs:507`), which a Proton prefix does not have, and the layer's
+   default folder is a Windows path (`crates/victory-gpu/src/streamline.rs:50`).
+   `scripts/linux/get-dlss.sh` fetches the same release from NVIDIA's GitHub and
+   keeps the same eight files only as the SHA-256s `scripts/get-nvidia-sdks.ps1`
+   pins, in `$VL_HOME/nvidia-sdk/Streamline/bin/x64`, where `play.sh` looks
+   (`VICTORY_STREAMLINE_DIR=<a Linux folder>` names another; it is handed to
+   Wine as `Z:\...`). Without them `play.sh` leaves DLSS off and says so in the
+   log and the report, as `victory play` does.
+2. The interposer's signature. The layer loads `sl.interposer.dll` only if
+   `WinVerifyTrust` accepts it (`streamline.rs`, `verify_signature`). Under Wine
+   that depends on the root certificates Wine takes from the host (the file is
+   signed through DigiCert's Trusted Root G4). Where the check fails, the file
+   is now also taken if its SHA-256 is the pinned release's
+   (`signed_or_pinned`), and the log says which way it was taken; any other
+   file is refused as before.
+3. NGX in the prefix. DLSS itself is NVIDIA's NGX, reached under Proton through
+   `nvngx.dll` and `_nvngx.dll` in the prefix's `system32` (Proton copies them
+   from the driver's `nvidia/wine` folder when it makes the prefix, which
+   `play.sh` has it do with `PROTON_ENABLE_NVAPI=1`) and dxvk-nvapi's
+   `nvapi64.dll` (`WINEDLLOVERRIDES` has `nvapi,nvapi64=n`, `DXVK_ENABLE_NVAPI=1`
+   and `dxgi.hideNvidiaGpu = False` are set, `play.sh:200`-`209`). `play.sh`
+   looks for the three when DLSS is asked for and notes a prefix without them
+   (section 7 of the script); it copies nothing.
+
+Whether the three together work on GE-Proton11-15 is not known until the first
+run with `PLAY_DLSS`. Its log answers it: `Streamline: DLSS Super Resolution is
+supported on this GPU` with the driver it detected, or `Streamline: ... is not
+supported here: <why>` / `Streamline: <why>; DLSS and frame generation stay
+off` (`streamline.rs:378`, `:631`, `:635`), then `Streamline loaded ...
+dlss=true mode=quality`, then the `upscaling` and `picture` lines, then one
+`DLSS: upscaling recorded ...` with the real sizes. If DLSS is not available
+the run goes on with the title's own picture (the stock image), so the run is
+not lost, and its `picture` line says so.
+
+**The playtest rows** (`scripts/linux/playtest.sh`, none in the default list):
+
+| Run | Switches | Scene at the 3840x2160 output |
+|---|---|---|
+| `base` | none | 2560x1440, the title's temporal pass |
+| `4knative` | `PLAY_RES=4k PLAY_DLSS=off VICTORY_SCENE_NATIVE=1` | 3840x2160, the title's temporal pass (2.25 times the pixels) |
+| `4kdlssq` | `PLAY_RES=4k PLAY_DLSS=quality` | 2560x1440, DLSS (the upscaler alone changes) |
+| `4kdlssb` | `PLAY_RES=4k PLAY_DLSS=balanced` | 2227x1252, DLSS (0.76 of the pixels) |
+| `4kdlssp` | `PLAY_RES=4k PLAY_DLSS=performance` | 1920x1080, DLSS (0.56 of the pixels) |
+
+```sh
+scripts/linux/get-dlss.sh        # once: NVIDIA's files, about 70 MB kept
+env -u DISPLAY scripts/linux/playtest.sh 4kdlssq 4kdlssb 4kdlssp 4knative base2
+```
+
+Each run's report has the `picture` and `DLSS` lines beside its frame times; a
+default changes only after a run beats both the base before it and the base2
+after it with the picture fine. A run on the FidelityFX path (the DLSS runs)
+draws through passes the default does not use, so its first start may make
+pipelines of its own: a second start of the same run is the one to judge.
+
 ## Shader compiler crash with proton-cachyos
 
 | Proton | vkd3d-proton | What happened |
@@ -154,4 +296,6 @@ This got past the first shader only to stop at the second.
 
 DLSS, frame generation (DLSS or FSR 3), HDR, other cards and drivers, and long
 play sessions. `Get-NVIDIA-DLSS.cmd` and the built-in download need Windows
-PowerShell, which was not set up in these runs.
+PowerShell, which was not set up in these runs; `scripts/linux/get-dlss.sh`
+fetches the same files without it ("Render size and upscaler" above, which also
+says what a first DLSS run's log will show).

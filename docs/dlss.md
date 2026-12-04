@@ -50,6 +50,17 @@ own upscaling and our plain present run as before.
 Windows 10 2004 or later, a GeForce RTX GPU (frame generation: RTX 40 or
 later), hardware-accelerated GPU scheduling on (frame generation needs it).
 
+On Linux under Proton: `scripts/linux/get-dlss.sh` fetches the files and
+`scripts/linux/play.sh` takes `PLAY_DLSS=<mode>`; what it needs there and what
+the log says is in [linux-proton.md](linux-proton.md), "Render size and
+upscaler". `sl.interposer.dll` is loaded if its signature is valid or, where
+that cannot be checked (Wine without the root certificate), if its SHA-256 is
+the one `scripts/get-nvidia-sdks.ps1` pins for NVIDIA's release.
+
+`VICTORY_SCENE_NATIVE=1` (Series X, the 3840x2160 output, no DLSS): the scene
+at the output's size through the title's own temporal pass, for measuring what
+the pixels cost; with DLSS that size is `VICTORY_DLSS_MODE=dlaa`.
+
 ## Black screen after shader precompilation
 
 The first launch after precompilation or an update can take a few minutes.

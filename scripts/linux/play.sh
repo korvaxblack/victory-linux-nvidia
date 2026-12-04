@@ -55,6 +55,18 @@
 #                 on a card with more than 20 GB of its own, short-lived render targets
 #                 and UAV textures each in memory of their own; on a smaller card, on
 #                 pages they share. 0 or 1 chooses either way.
+#   PLAY_RES, PLAY_DLSS: the picture's size and the upscaler, as `victory play` takes
+#                 them with --res and --dlss, turned into the same switches (section 1b
+#                 below). PLAY_RES: 1440 (output and scene 2560x1440), 1080to1440 (a
+#                 1920x1080 scene scaled to 1440p by the title) or 4k (the title's own
+#                 3840x2160 output). PLAY_DLSS: off, or dlaa, quality, balanced,
+#                 performance, ultraperformance: DLSS in place of the title's upscaling,
+#                 the scene at that mode's share of the output; needs NVIDIA's files
+#                 (scripts/linux/get-dlss.sh fetches them; VICTORY_STREAMLINE_DIR names
+#                 another folder with them). Unset, as before: the title's own 4K output
+#                 from a 2560x1440 scene through its own temporal pass, no DLSS (not
+#                 `victory play`'s defaults of 1440 and quality). The run's log and
+#                 report say what was drawn (the "picture" line).
 #
 # Nothing here is title-specific: no paths, names or bytes of a game.
 set -euo pipefail
@@ -117,6 +129,65 @@ SETTINGS="$(sed -n '/^const SETTINGS/,/^];/p' "$REPO_DIR/apps/victory/src/play.r
     | sed -E 's/\("([^"]+)", "([^"]*)"\)/\1 \2/')"
 [ -n "$SETTINGS" ] || fail "could not read SETTINGS from apps/victory/src/play.rs"
 while read -r key value; do default "$key" "$value"; done <<< "$SETTINGS"
+
+# 1b. The picture's size and the upscaler, which `victory play` turns into switches in
+#     its settings() from --res and --dlss (and the F1 menu's saved choices): here from
+#     PLAY_RES and PLAY_DLSS, into the same switches. scripts/linux/play-choices.txt
+#     lists every combination with its switches; a test of play.rs holds settings() to
+#     that list and a test of this script holds these lines to it
+#     (scripts/bench/test_frames.py), so the two cannot drift apart. Unset, nothing is
+#     set, as before: victory.exe is started with `run`, not `play`, so none of
+#     settings() runs, the F1 menu's saved choices are read by nothing, and the title
+#     draws its own picture (Series X: a 2560x1440 scene scaled to 3840x2160 by its own
+#     temporal pass). Frame generation is not taken from here: VICTORY_FRAMEGEN=1 and
+#     VICTORY_FRAMEGEN_X=<2..6> by hand, with PLAY_DLSS (docs/linux-proton.md).
+#     The names each choice may have, from play.rs (RESOLUTIONS, DLSS_MODES).
+choices() {
+    sed -n "s/^const $1: \[&str; [0-9]*\] = \[\(.*\)\];\$/\1/p" "$REPO_DIR/apps/victory/src/play.rs" \
+        | grep -o '"[^"]*"' | tr -d '"'
+}
+# Sets a switch a choice stands for, unless the caller has set it.
+choice() { default "$1" "$2"; }
+# Checks that a choice is one of its names.
+one_of() {
+    local names
+    names="$(choices "$2")"
+    [ -n "$names" ] || fail "could not read $2 from apps/victory/src/play.rs"
+    grep -qxF -- "${!1}" <<< "$names" || fail "$1=${!1}: not one of $(echo $names)"
+}
+# What the run's log and report say of its setup (a default or a choice left off, and why).
+NOTES=()
+note() { NOTES+=("$1"); echo "note     $1" >&2; }
+if [ -n "${PLAY_RES:-}" ]; then
+    one_of PLAY_RES RESOLUTIONS
+    # (The Series S profile has one picture size: as settings() does, nothing is set.)
+    if [ "$CONSOLE" = series-x ]; then
+        case "$PLAY_RES" in
+            1440) choice VICTORY_NATIVE_1440P 1 ;;
+            1080to1440) choice VICTORY_RENDER_1080P 1 ;;
+        esac
+    fi
+fi
+if [ -n "${PLAY_DLSS:-}" ]; then
+    one_of PLAY_DLSS DLSS_MODES
+    if [ "$PLAY_DLSS" != off ]; then
+        # NVIDIA's files: the folder VICTORY_STREAMLINE_DIR names, else where
+        # scripts/linux/get-dlss.sh puts them. (A Windows path is taken as it is.)
+        STREAMLINE="${VICTORY_STREAMLINE_DIR:-$VL_HOME/nvidia-sdk/Streamline/bin/x64}"
+        case "$STREAMLINE" in
+            /*) [ -f "$STREAMLINE/sl.interposer.dll" ] || STREAMLINE="" ;;
+        esac
+        if [ -n "$STREAMLINE" ]; then
+            choice VICTORY_DLSS 1
+            choice VICTORY_DLSS_MODE "$PLAY_DLSS"
+            export VICTORY_STREAMLINE_DIR="$STREAMLINE"
+        else
+            # As settings() without the files: no DLSS, the title's own upscaling.
+            # (No paths in a note: the report takes them out.)
+            note "PLAY_DLSS=$PLAY_DLSS but NVIDIA's files are not there (no sl.interposer.dll): DLSS stays off and the title's own upscaling runs; get-dlss.sh, beside play.sh, fetches them"
+        fi
+    fi
+fi
 
 # 2. Wine and vkd3d-proton: the recipe tested on an RTX 5060 Ti (README,
 #    "Running on Linux"). Native D3D12/DXGI beside victory.exe, Microsoft's
@@ -238,14 +309,12 @@ default VICTORY_INDIRECT_WIDE_NV "1"
 default VICTORY_MEMORY_MAP "0"
 MAX_MAPS="$(cat "${MAX_MAP_COUNT_FILE:-/proc/sys/vm/max_map_count}" 2>/dev/null || true)"
 case "$MAX_MAPS" in ''|*[!0-9]*) MAX_MAPS=0 ;; esac
-NOTE=""
 if [ "$MAX_MAPS" -ge 262144 ]; then
     default VICTORY_WINE_MAP "1"
     default VICTORY_GPU_ONLY "1"
     default VICTORY_WRITE_TRACK "scan"
 elif [ -z "${VICTORY_WINE_MAP+x}" ]; then
-    NOTE="vm.max_map_count is $MAX_MAPS: VICTORY_WINE_MAP, VICTORY_GPU_ONLY and VICTORY_WRITE_TRACK stay off (they need 262144 or more); sudo sysctl -w vm.max_map_count=1048576 turns them on"
-    echo "note     $NOTE" >&2
+    note "vm.max_map_count is $MAX_MAPS: VICTORY_WINE_MAP, VICTORY_GPU_ONLY and VICTORY_WRITE_TRACK stay off (they need 262144 or more); sudo sysctl -w vm.max_map_count=1048576 turns them on"
 fi
 
 # 5. Benchmark logs (FRAMES=1), and Wine's names for the paths of both.
@@ -256,9 +325,10 @@ if [ "${FRAMES:-0}" = 1 ]; then
 fi
 # (So are the launcher's own folders when given as Linux paths: VICTORY_DATA_DIR holds the saves, so a test save
 # can be kept apart from your own with VICTORY_DATA_DIR=/some/folder; VICTORY_CACHE_DIR the caches. And the
-# frame recorder's folder, VICTORY_RECORD: docs/replay.md.)
+# frame recorder's folder, VICTORY_RECORD: docs/replay.md. And the folder of NVIDIA's files, VICTORY_STREAMLINE_DIR,
+# with the one for Streamline's own log, VICTORY_STREAMLINE_LOG.)
 for var in VICTORY_FRAMETIME VICTORY_FRAMELOG VICTORY_RE VICTORY_RE_READ VICTORY_RE_TABLE \
-           VICTORY_DATA_DIR VICTORY_CACHE_DIR VICTORY_RECORD; do
+           VICTORY_DATA_DIR VICTORY_CACHE_DIR VICTORY_RECORD VICTORY_STREAMLINE_DIR VICTORY_STREAMLINE_LOG; do
     case "${!var:-}" in /*) export "$var=$(winpath "${!var}")" ;; esac
 done
 
@@ -280,7 +350,7 @@ if [ "$DRY" -eq 1 ]; then
     echo "prefix   $WINEPREFIX"
     echo "network  $NETWORK"
     echo "command  ${CMD[*]}"
-    env | grep -E '^(VICTORY_|VKD3D_|DXVK_|WINE)' | sort
+    env | grep -E '^(VICTORY_|VKD3D_|DXVK_|WINE|PLAY_RES=|PLAY_DLSS=)' | sort
     exit 0
 fi
 
@@ -310,6 +380,24 @@ if [ -x "$WINESERVER" ]; then
     "$WINESERVER" -w >/dev/null 2>&1 || true
 fi
 
+# 7. DLSS under Proton (VICTORY_DLSS=1, from PLAY_DLSS or by hand; frame generation too):
+#    NVIDIA's NGX is reached through nvngx.dll and _nvngx.dll in the prefix's system32,
+#    which Proton copies there from the NVIDIA driver's nvidia/wine folder when it makes a
+#    prefix, and through dxvk-nvapi's nvapi64.dll (there, or beside victory.exe). Only
+#    looked for: a prefix without them gets a line in the log and the report, and the
+#    layer's own lines then say what Streamline answered ("Streamline: ..." and
+#    "upscaling ...", docs/linux-proton.md).
+if [ "${VICTORY_DLSS:-}" = 1 ] || [ "${VICTORY_FRAMEGEN:-}" = 1 ]; then
+    SYSTEM32="$WINEPREFIX/drive_c/windows/system32"
+    MISSING=""
+    for dll in nvngx.dll _nvngx.dll nvapi64.dll; do
+        [ -f "$SYSTEM32/$dll" ] || { [ "$dll" = nvapi64.dll ] && [ -f "$(dirname "$VICTORY_EXE")/$dll" ]; } || MISSING="$MISSING $dll"
+    done
+    if [ -n "$MISSING" ]; then
+        note "DLSS is asked for and the prefix's system32 has no$MISSING: Proton puts them there when it makes a prefix on a PC with the NVIDIA driver (the two nvngx files from the driver's own wine folder); without them, see the Streamline lines below"
+    fi
+fi
+
 mkdir -p "$LOG_DIR" "$VKD3D_SHADER_CACHE_PATH"
 LOG="$LOG_DIR/play-$STAMP.log"
 echo "log      $LOG"
@@ -324,9 +412,9 @@ exe_named() {
 {
     echo "# $(date -Is) victory-linux play.sh, $(git -C "$REPO_DIR" log -1 --format='%h %s' 2>/dev/null || echo 'no git')"
     echo "# exe sha256 $(exe_named "$VICTORY_EXE")"
-    if [ -n "$NOTE" ]; then echo "# note: $NOTE"; fi
+    for line in ${NOTES[@]+"${NOTES[@]}"}; do echo "# note: $line"; done
     echo "# proton $PROTON ($PROTON_VERSION), prefix $WINEPREFIX, console $CONSOLE"
-    env | grep -E '^(VICTORY_|VKD3D_|DXVK_|WINE|__GL_)' | sort | sed 's/^/# /'
+    env | grep -E '^(VICTORY_|VKD3D_|DXVK_|WINE|__GL_|PLAY_RES=|PLAY_DLSS=)' | sort | sed 's/^/# /'
 } > "$LOG"
 cd "$(dirname "$VICTORY_EXE")"
 # Processor time by thread, read from outside (FRAMES=1): every 5 s
