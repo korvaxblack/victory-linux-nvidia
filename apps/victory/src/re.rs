@@ -83,6 +83,16 @@ enum Command {
     },
     /// The keys whose class or access differs between two sessions.
     Diff { a: PathBuf, b: PathBuf },
+    /// Write a record file again with every chunk's key as the reports read it (the key of what a chunk is,
+    /// where its chain of title offsets cannot tell uses apart), for tools that read record files themselves:
+    /// the `perf mem` join.
+    Attribute {
+        /// A record file (`re-<stamp>.vre`).
+        file: PathBuf,
+        /// The file to write, outside the source tree.
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Function fingerprints of an executable's exception table: offset, length, masked hash. Local output only.
     Fingerprint {
         executable: PathBuf,
@@ -131,6 +141,7 @@ pub(crate) fn run(options: Options) -> Result<()> {
         }
         Command::Hazards { file, frame } => said(commands::hazards(&file, frame)),
         Command::Diff { a, b } => said(commands::diff(&a, &b)),
+        Command::Attribute { file, output } => said(commands::attribute_to(&file, &output)),
         Command::Fingerprint { executable, output } => fingerprint(&executable, &output),
     }
 }

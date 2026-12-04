@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::attribution::Part;
 use crate::classify::{Class, Evidence, Rules, Verdict, Verdicts, classify, evidence_in};
 use crate::format::File;
 use crate::table::Table;
@@ -240,6 +241,32 @@ pub struct DeadWork {
     pub command: u32,
     pub program: u64,
     pub why: String,
+}
+
+/// A resource dimension, in words (the title's numbers: 1 a buffer, 2 to 4 textures).
+pub fn dimension_name(dimension: u8) -> String {
+    match dimension {
+        1 => "buffer".into(),
+        2 => "1D texture".into(),
+        3 => "2D texture".into(),
+        4 => "3D texture".into(),
+        other => format!("dimension {other}"),
+    }
+}
+
+/// What a key made from what an area is stands for, in the few words that go beside the key.
+pub fn part_words(part: &Part) -> String {
+    match *part {
+        Part::Described { dimension, format, flags, .. } => format!(
+            "the layer's, for a placed view: {}, format {format}, flags {flags:#x}",
+            dimension_name(dimension)
+        ),
+        Part::Shaped { kind, flags, protection, .. } => {
+            let console = if flags == 0 { String::new() } else { format!(", flags {flags:#x}") };
+            format!("asked as type {kind:#x}{console}, protection {protection:#x}")
+        }
+        Part::Mapped { .. } => "a mapping without a title frame".into(),
+    }
 }
 
 /// Everything `victory re report` is given.
@@ -664,6 +691,9 @@ pub struct Data<'a> {
     /// chunk at the address), and none ever names physical pages (they have no address). So "nothing read
     /// it" says nothing of them, and the ledgers recommend no placement for them ([`Data::placement`]).
     pub through: BTreeSet<ContextKey>,
+    /// The keys made from what an area is, and what each stands for ([`crate::attribution::parts`], over
+    /// every session).
+    pub parts: BTreeMap<ContextKey, Part>,
 }
 
 impl<'a> Data<'a> {
@@ -839,7 +869,14 @@ impl<'a> Data<'a> {
                 }
             }
         }
+        let mut parts = BTreeMap::new();
+        for session in &inputs.sessions {
+            for (key, part) in crate::attribution::parts(&session.file.records) {
+                parts.entry(key).or_insert(part);
+            }
+        }
         Data {
+            parts,
             inputs,
             verdicts,
             snapshot,
@@ -933,10 +970,21 @@ impl<'a> Data<'a> {
         match area {
             None => "host-only objects".into(),
             Some(ContextKey(0)) => "0000000000000000 (no title frame)".into(),
-            Some(key) => match self.inputs.roles.get(&key.0) {
-                Some(role) => format!("{:016x} ({role})", key.0),
-                None => format!("{:016x}", key.0),
-            },
+            Some(key) => {
+                let words: Vec<String> = self
+                    .inputs
+                    .roles
+                    .get(&key.0)
+                    .cloned()
+                    .into_iter()
+                    .chain(self.parts.get(&key).map(part_words))
+                    .collect();
+                if words.is_empty() {
+                    format!("{:016x}", key.0)
+                } else {
+                    format!("{:016x} ({})", key.0, words.join("; "))
+                }
+            }
         }
     }
 

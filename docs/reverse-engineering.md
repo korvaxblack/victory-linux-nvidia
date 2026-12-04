@@ -221,7 +221,7 @@ PROTON=... GAME_EXE=... FRAMES=1 \
 | `--read FILE` | `VICTORY_RE_READ=FILE` | the read watch on the context keys FILE lists (slow on purpose) |
 | `--read-open-ms N`, `--read-force` | `VICTORY_RE_READ_OPEN_MS`, `VICTORY_RE_READ_FORCE=1` | with `--read`: how long a watched page stays open; also areas our layer reads (can slow the session to a crawl) |
 | `--table FILE` | `VICTORY_RE_TABLE=FILE`, `VICTORY_RE_CHECK=1` | check mode against a placement table: contradictions, nothing placed |
-| `--chain-depth N`, `--chain-maps` | `VICTORY_RE_CHAIN_DEPTH`, `VICTORY_RE_CHAIN_MAPS=1` | the context key's depth (1 to 6); mappings keyed by their own chain |
+| `--chain-depth N`, `--chain-maps` | `VICTORY_RE_CHAIN_DEPTH`, `VICTORY_RE_CHAIN_MAPS=1` | the context key's depth (1 to 6); every mapping a chunk of its own, keyed by the title's mapping call (see "What a key is") |
 
 `VICTORY_RE` is always set, to the session's folder (`--dir`, default
 `$VL_RE/sessions/<stamp>-<spot>-<scene>`). `play.sh` hands `VICTORY_RE`, `VICTORY_RE_READ` and `VICTORY_RE_TABLE`
@@ -242,6 +242,48 @@ four, covering two world spots, one interior, one cutscene and one loading trans
 
 Every record of a session carries one frame number: it starts at 0 and rises by one at each present, with the
 Frame record that present writes.
+
+### What a key is
+
+An area is the chunks of one context key. A key is the hash of the title's return offsets at the call that made
+the chunk (up to `VICTORY_RE_CHAIN_DEPTH` of them, 6 by default, among the 16 return addresses nearest the
+call). Where such a chain cannot tell uses apart, the key is made from what the chunk is
+(`crates/victory-re/src/attribution.rs`):
+
+| Chunk | Why its chain does not do | Its key |
+|---|---|---|
+| A texture the layer makes itself for a view the title placed at an address (`resource::texture_at`) | It is made at the view's first use, on a thread of ours or inside a draw: no call of the title's allocates it. All of them had key 0 and were one area, "(no title frame)" | The entry, the key of the outermost chunk its address lies in (the title's own allocation of that range), and the view's dimension, format and resource flags |
+| A virtual allocation | One short chain can ask for a reservation pages are mapped into, a committed block and a write-combined block alike | The chain's key and what the title asked for: allocation type, flags, page protection |
+| A mapping that is a chunk (`--chain-maps`) made with no title frame | No chain | The entry, the outermost chunk it maps into, and the outermost chunk its pages come from |
+
+Every input is an argument of the title's or another chunk's key: none is an address, a size or a time, so a
+use has the same key in every session of one build. The outermost chunk is used, not the nearest: what lies
+between (an older texture at the same address, a mapping) differs from run to run.
+
+The reports apply the same rule to a file recorded before the recorder did (its Chunk and ResourceDesc records
+hold everything the rule needs), so **an existing recording needs no new session for this**: run `victory re
+report` again. Section 2's table "Areas keyed by what they are" lists every such key, what it stands for and the
+key its chunks shared before. Two things an existing recording cannot give:
+
+- **Access samples already joined** (`re-<stamp>.samples.vre`) name areas by key, so they name the key the
+  parts shared. The reports count such a sample for every part (the command says how many), which can only
+  weaken their classes. To give each sample its own part, write the session's file with the new keys and join
+  again from the kept `perf.txt`:
+  `victory re attribute <dir>/re-<stamp>.vre -o <dir>/keyed/re-<stamp>.vre`, then `perf_mem_join.py` on that
+  file.
+- **What lies under an old texture of the layer's.** The layer never lets such a texture go, and the older
+  recorder never ended its chunk: it went on taking what was done at its address after the title had put other
+  memory there. So in an existing recording the time of buffer mechanisms (asking, guarding, refresh copies)
+  on such an area is of refreshes of buffer copies whose span covers its bytes, not of the texture. A recording
+  made from now on ends the chunk when pages are mapped into its range or the range is freed.
+
+**Inside a range the title maps pages into**, an access goes to the resource at that address; where there is
+none it goes to the range itself, which is then one area whatever the pages are used for. An Access record
+names a chunk, not an address, so an existing recording cannot be split further. `--chain-maps` makes every
+mapping a chunk: an access with no resource over it then goes to the mapping that shows at that address, keyed
+by the title's mapping call (or, without one, by the range and by whose pages they are). Mappings lie under the
+title's resources and heaps and over its allocations, so a resource keeps what is done to it when pages are
+mapped under it. A range that is still one costly area needs one new `--mem --chain-maps` session.
 
 ### The link back: a record added to the format
 
@@ -348,6 +390,7 @@ runs it under Proton's Wine in `play.sh`'s prefix, with no network, and hands ab
 | `victory re report <files...> [--table t.toml] [--framelog f.csv] [--profile p] [--threads t.csv] [--roles roles.tsv] [--console x\|s] [--card-gb n] -o <dir>` | `report.md` and a self-contained `report.html` |
 | `victory re classify <files...> -o table.toml` | a class for every memory area, as a placement table (one build's sessions) |
 | `victory re diff <a.vre> <b.vre>` | areas whose class or accesses differ between two sessions |
+| `victory re attribute <file.vre> -o <out.vre>` | the record file again with every chunk's key as the reports read it ("What a key is"), for tools that read record files themselves: the `perf mem` join |
 | `victory re hazards <file.vre> [--frame n]` | each barrier and queue wait of the recorded frames needed or redundant, by pass; overlap candidates; dead work |
 | `victory re fingerprint <executable> -o functions.tsv` | the unmasked function fingerprints (below), as a fact file |
 | `victory replay <capture> --prune-check` | the replay proof on a captured frame (below) |

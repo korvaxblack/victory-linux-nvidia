@@ -4896,6 +4896,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     let mut out = std::ptr::null();
+    // (The harness's recorder keys the chunk by what the texture is: no call of the title's allocates it.)
+    #[cfg(feature = "diagnostics")]
+    let layer_made = crate::re_mem::layer_made();
     let made = create_at_address(
         std::ptr::null(),
         address,
@@ -4905,6 +4908,8 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         &RESOURCE_IIDS[0],
         &mut out,
     );
+    #[cfg(feature = "diagnostics")]
+    drop(layer_made);
     if made != S_OK {
         return None;
     }

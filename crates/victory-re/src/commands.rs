@@ -9,7 +9,7 @@ use crate::classify::{Class, Verdicts, classify};
 use crate::format::{self, FLAG_DIAGNOSTICS, FLAG_WINE, PROFILE_SERIES_S};
 use crate::hazard::{self, BarrierVerdict, Hazard, Verdict};
 use crate::report::{self, Framelog, Hazards, Inputs, PassVerdicts, Profile, Session};
-use crate::{Origin, Record};
+use crate::{Origin, Record, attribution};
 use crate::table::Table;
 
 /// Why a subcommand could not do its work, in words for the terminal.
@@ -107,6 +107,9 @@ pub struct Loaded {
     pub side: Vec<Record>,
     /// Lines of side files that could not be read.
     pub bad_lines: u64,
+    /// Access samples that named a key the sessions' chunks no longer share, counted for every part of it
+    /// ([`attribution::spread_samples`]).
+    pub spread_samples: u64,
 }
 
 pub fn load(files: &[PathBuf]) -> Result<Loaded, Error> {
@@ -114,6 +117,7 @@ pub fn load(files: &[PathBuf]) -> Result<Loaded, Error> {
         sessions: Vec::new(),
         side: Vec::new(),
         bad_lines: 0,
+        spread_samples: 0,
     };
     for path in files {
         let bytes = with_path(std::fs::read(path), path)?;
@@ -145,7 +149,49 @@ pub fn load(files: &[PathBuf]) -> Result<Loaded, Error> {
             loaded.bad_lines += bad;
         }
     }
+    let mut parts = std::collections::BTreeMap::new();
+    for session in &loaded.sessions {
+        for (key, part) in attribution::parts(&session.file.records) {
+            parts.entry(key).or_insert(part);
+        }
+    }
+    loaded.spread_samples = attribution::spread_samples(&mut loaded.side, &parts);
     Ok(loaded)
+}
+
+/// What a command says when samples were spread over the parts of a key ([`Loaded::spread_samples`]).
+fn spread_note(loaded: &Loaded) -> String {
+    if loaded.spread_samples == 0 {
+        return String::new();
+    }
+    format!(
+        "note: {} access samples name a key whose chunks are several areas now; each counts for every one of \
+         them. Join the samples again against a file written by `victory re attribute` to give each its own.\n",
+        loaded.spread_samples
+    )
+}
+
+/// `victory re attribute`: the record file at `from` written to `to` with every chunk's key as the reports read
+/// it ([`attribution::attribute`]), for tools that read a record file themselves (the `perf mem` join).
+pub fn attribute_to(from: &Path, to: &Path) -> Result<String, Error> {
+    if let Some(root) = crate::writer::checkout_above(to) {
+        return Err(format!(
+            "{} is inside the source tree at {}; record files stay outside it",
+            to.display(),
+            root.display()
+        )
+        .into());
+    }
+    let mut file = with_path(format::read(from), from)?;
+    let changed = attribution::attribute(&mut file.records);
+    let mut bytes = Vec::new();
+    with_path(format::write(&mut bytes, &file.header, &file.records), to)?;
+    with_path(std::fs::write(to, bytes), to)?;
+    Ok(format!(
+        "{} records written to {}; {changed} chunks got the key of what they are\n",
+        file.records.len(),
+        to.display()
+    ))
 }
 
 fn verdicts_of(loaded: &Loaded) -> Verdicts {
@@ -201,6 +247,7 @@ pub fn classify_to(files: &[PathBuf], out: &Path) -> Result<String, Error> {
             "note: the sessions' headers carry no build hash; the table's build is all zeros\n",
         );
     }
+    summary.push_str(&spread_note(&loaded));
     Ok(summary)
 }
 
@@ -241,6 +288,7 @@ pub fn report_to(files: &[PathBuf], extra: ReportFiles, out: &Path) -> Result<St
         Some(path) => Some(with_path(Table::parse(&read(path)?), path)?),
         None => None,
     };
+    let spread = spread_note(&loaded);
     let inputs = Inputs {
         sessions: loaded.sessions,
         side: loaded.side,
@@ -294,6 +342,7 @@ pub fn report_to(files: &[PathBuf], extra: ReportFiles, out: &Path) -> Result<St
             loaded.bad_lines
         );
     }
+    summary.push_str(&spread);
     Ok(summary)
 }
 
@@ -845,5 +894,110 @@ mod tests {
         let junk = tmp.path().join("junk.txt");
         std::fs::write(&junk, "hello\nworld\n").unwrap();
         assert!(load(&[junk]).is_err());
+    }
+
+    /// A file of a recorder that keyed chunks by their chain alone, through the command line: two textures the
+    /// layer made (no title frame) in a range the title reserved. The subcommands read them as an area each,
+    /// `attribute` writes a file that holds those keys, and a sample that names the key they shared is said to
+    /// count for both.
+    #[test]
+    fn a_file_keyed_by_chains_alone_reads_as_areas_by_what_they_are() {
+        use crate::{ContextKey, Entry, attribution, context};
+        let bare = |id: u32, entry: Entry, parent: u32, chain: &[u32], kind: u32| {
+            let mut offsets = [0u32; 6];
+            offsets[..chain.len()].copy_from_slice(chain);
+            Record::Chunk {
+                id: ChunkId(id),
+                frame: 0,
+                key: context::key_of(entry, chain),
+                entry,
+                kind,
+                flags: 0,
+                address: 0x1000_0000 * u64::from(id),
+                size: 1 << 20,
+                parent: ChunkId(parent),
+                chain_len: chain.len() as u8,
+                chain: offsets,
+                protection: 4,
+            }
+        };
+        let described = |id: u32, format: u16| Record::ResourceDesc {
+            chunk: ChunkId(id),
+            dimension: 3,
+            format,
+            flags: 0,
+            width: 64,
+            height: 64,
+            depth: 1,
+            levels: 1,
+            heap_type: 1,
+            initial_state: 0,
+        };
+        let records = vec![
+            Record::Frame { frame: 0, time_us: 0, draws: 1, submissions: 1, phase: Phase::Play, dropped: 0 },
+            bare(1, Entry::VirtualAlloc, 0, &[0x100], 0x2000),
+            bare(2, Entry::Placed, 1, &[], 3),
+            described(2, 71),
+            bare(3, Entry::Placed, 1, &[], 3),
+            described(3, 10),
+            Record::View { chunk: ChunkId(2), frame: 0, view: ViewAs::Srv },
+        ];
+        let header = Header { version: 1, build: [7; 16], flags: FLAG_DIAGNOSTICS, ..Header::default() };
+        let mut bytes = Vec::new();
+        format::write(&mut bytes, &header, &records).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("old.vre");
+        std::fs::write(&old, bytes).unwrap();
+
+        let range = attribution::shaped_key(context::key_of(Entry::VirtualAlloc, &[0x100]), 0x2000, 0, 4);
+        let shown = attribution::described_key(Entry::Placed, range, 3, 71, 0);
+        let other = attribution::described_key(Entry::Placed, range, 3, 10, 0);
+        // The table: three keys, none of them 0; the texture a view shows is card-only, the other is not read.
+        let table_path = tmp.path().join("table.toml");
+        let summary = classify_to(std::slice::from_ref(&old), &table_path).unwrap();
+        assert!(summary.starts_with("3 keys from 1 sessions"), "{summary}");
+        let table = Table::parse(&std::fs::read_to_string(&table_path).unwrap()).unwrap();
+        assert_eq!(
+            (table.class(shown), table.class(other), table.class(range), table.class(ContextKey(0))),
+            (Class::CardOnly, Class::NotReadByCard, Class::NotReadByCard, Class::Unknown)
+        );
+        // The file written again holds those keys, reads the same through the subcommands, and is not
+        // changed by being written once more.
+        let new = tmp.path().join("new.vre");
+        let said = attribute_to(&old, &new).unwrap();
+        assert!(said.contains("3 chunks got the key of what they are"), "{said}");
+        let keys = |path: &Path| -> Vec<u64> {
+            format::read(path)
+                .unwrap()
+                .records
+                .iter()
+                .filter_map(|r| match r {
+                    Record::Chunk { key, .. } => Some(key.0),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(keys(&old), [context::key_of(Entry::VirtualAlloc, &[0x100]).0, 0, 0]);
+        assert_eq!(keys(&new), [range.0, shown.0, other.0]);
+        assert!(diff(&old, &new).unwrap().starts_with("3 keys in a, 3 in b, 0 differ"));
+        let again = tmp.path().join("again.vre");
+        assert!(attribute_to(&new, &again).unwrap().contains("0 chunks got"));
+        assert_eq!(std::fs::read(&new).unwrap(), std::fs::read(&again).unwrap());
+        // Not written into the source tree.
+        let tree = tmp.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join(".victory-root"), "").unwrap();
+        assert!(attribute_to(&old, &tree.join("x.vre")).unwrap_err().to_string().contains("inside the source tree"));
+        // A sample joined against the old keys names key 0: it counts for both textures, and the command says so.
+        let samples = tmp.path().join("samples.tsv");
+        std::fs::write(&samples, "site\tkey\tloads\tstores\n0x40\t0000000000000000\t3\t0\n").unwrap();
+        let loaded = load(&[old.clone(), samples.clone()]).unwrap();
+        assert_eq!((loaded.spread_samples, loaded.side.len()), (1, 2));
+        let out = tmp.path().join("report");
+        let summary = report_to(&[old, samples], ReportFiles::default(), &out).unwrap();
+        assert!(summary.contains("1 access samples name a key whose chunks are several areas now"), "{summary}");
+        let markdown = std::fs::read_to_string(out.join("report.md")).unwrap();
+        assert!(markdown.contains(&format!("| {:016x} (the layer's, for a placed view: 2D texture, format 71", shown.0)));
+        assert!(!markdown.contains("(no title frame) | placed"));
     }
 }

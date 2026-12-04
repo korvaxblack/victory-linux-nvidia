@@ -208,9 +208,9 @@ Which of ours can go is the last column: by a placement (sends, compares and ali
 | Session | Build | Console profile | Build kind | Spot | Scene | Frames (m) | Load / play / cutscene (d) | Records (m) | Dropped by a full queue (m) | Skipped (unknown to this reader) (m) | Cut-short tail (m) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | re-memory.vre | abababababababababababababababab | larger console | diagnostics | spot one | day | 10 | 2 / 8 / 0 | 62 | 0 | 0 | none |
-| re-frames.vre | abababababababababababababababab | larger console | diagnostics | spot two | - | 4 | 0 / 4 / 0 | 48 | 5 | 0 | none |
+| re-frames.vre | abababababababababababababababab | larger console | diagnostics | spot two | - | 4 | 0 / 4 / 0 | 56 | 5 | 0 | none |
 
-7 keys were seen; 1 of them in every session. A key is trusted by default when it is seen in each of at least four sessions covering two world spots, one interior, one cutscene and one loading transition.
+11 keys were seen; 1 of them in every session. A key is trusted by default when it is seen in each of at least four sessions covering two world spots, one interior, one cutscene and one loading transition.
 
 ## 2. The memory map
 
@@ -227,8 +227,25 @@ Which of ours can go is the last column: by a placement (sends, compares and ali
 | 0000000000000044 | committed | 0x3 | 30 | 1 | 1.00 GiB | 1.00 GiB | 1.00 GiB | - | 1 | 0 | 0 | 0 | 0 | - |
 | 0000000000000055 | committed | 0x3 | 30 | 1 | 1.00 GiB | 1.00 GiB | 1.00 GiB | - | 1 | 0 | 0 | 0 | 0 | - |
 | 0000000000000066 | placed | 0x3 | 30 | 1 | 1.00 GiB | 0 B | 1.00 GiB | - | 1 | 1 | 0 | 0 | 0 | - |
+| 8952144c089976d9 (asked as type 0x2000, protection 0x4) | virtual alloc | 0x2000 | 30 | 1 | 1.00 GiB | 0 B | 1.00 GiB | - | 1 | 0 | 1 | 0 | 1 | - |
+| adc50c36a9a0841f (asked as type 0x3000, protection 0x404) | virtual alloc | 0x3000 | 24 | 1 | 16.00 MiB | 16.00 MiB | 16.00 MiB | - | 1 | 0 | 0 | 1 | 0 | - |
+| 4031e7aff1f892cd (the layer's, for a placed view: 2D texture, format 71, flags 0x0) | placed | 0x3 | 20 | 1 | 1.00 MiB | 0 B | 1.00 MiB | - | 1 | 1 | 0 | 0 | 0 | 3, 71 |
+| 92217b495eaf832a (the layer's, for a placed view: 2D texture, format 10, flags 0x4) | placed | 0x3 | 20 | 1 | 1.00 MiB | 0 B | 1.00 MiB | - | 1 | 1 | 0 | 0 | 0 | 3, 10 |
 
 The address span is the lengths of every instance's range over every session, summed: instances of one key overlap in time and in address, lie inside other chunks and show pages that are other chunks', so it is not memory. Own bytes are what the instances hold themselves (the memory ledger says how they are counted), also summed over every instance and session: a size of the allocations made, not of what is held at one time. An instance pages are mapped into (or into a chunk inside it) is a range that shows pages: it holds none of its own.
+
+**Areas keyed by what they are**
+
+*Built from: Chunk, ResourceDesc (the allocation type, flags and protection of a virtual allocation; the dimension, format and flags of a resource the layer made for a placed view; the outermost chunk each lies in).*
+
+| Area | Keyed by | The key its chunks shared before | Lies in (the outermost chunk's area) | Instances (m) | Class (d) |
+|---|---|---|---|---|---|
+| 4031e7aff1f892cd (the layer's, for a placed view: 2D texture, format 71, flags 0x0) | what the title's view says the resource is; made by the layer at the view's first use, on no allocation call of the title's | 0000000000000000 (no title frame) | 8952144c089976d9 (asked as type 0x2000, protection 0x4) | 1 | 1 (card-only) |
+| 92217b495eaf832a (the layer's, for a placed view: 2D texture, format 10, flags 0x4) | what the title's view says the resource is; made by the layer at the view's first use, on no allocation call of the title's | 0000000000000000 (no title frame) | 8952144c089976d9 (asked as type 0x2000, protection 0x4) | 1 | 5 (not read by the card) |
+| 8952144c089976d9 (asked as type 0x2000, protection 0x4) | the chain of title offsets and what the title asked for | d9f5a9ffacb2519d | - | 1 | 5 (not read by the card) |
+| adc50c36a9a0841f (asked as type 0x3000, protection 0x404) | the chain of title offsets and what the title asked for | d9f5a9ffacb2519d | - | 1 | 5 (not read by the card) |
+
+A chain of title offsets names an allocation call. Where it cannot tell uses apart, the key is made from what the area is instead, so each use is an area with a class of its own. A resource the layer makes for a view the title placed at an address has no allocation call (the layer makes it at the view's first use): it is keyed by its dimension, format and flags and by the area of the outermost chunk its address lies in. A virtual allocation is keyed by its chain and by the allocation type, flags and page protection the title asked for: one call site that reserves ranges and commits blocks is one area for each. In a recording made before the recorder ended them, a resource of the layer's is never ended: it goes on naming its address after the title has put other memory there, and the time of buffer mechanisms (asking, guarding, refresh copies) counted for it is of refreshes of buffer copies whose span covers its bytes.
 
 **How deep a chain a key needs**
 
@@ -238,6 +255,8 @@ The address span is the lengths of every instance's range over every session, su
 |---|---|---|---|---|---|---|---|
 | 0000000000000033 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 | 0000000000000077 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| 8952144c089976d9 (asked as type 0x2000, protection 0x4) | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| adc50c36a9a0841f (asked as type 0x3000, protection 0x404) | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
 | 0000000000000022 | 2 | 1 | 1 | 1 | 1 | 1 | 1 |
 | 0000000000000011 (streamed textures) | 2 | 1 | 1 | 1 | 1 | 1 | 1 |
 | 0000000000000044 | 3 | 2 | 2 | 1 | 1 | 1 | 3 |
@@ -254,10 +273,14 @@ The address span is the lengths of every instance's range over every session, su
 |---|---|---|---|---|---|
 | 0000000000000011 (streamed textures) | 1 (card-only) | the card reads it (1000000 bytes asked, 400000 sent, 2 views) | no card read and no view of it (then: not read by the card) | 2 | yes |
 | 0000000000000066 | 1 (card-only) | the card reads it (0 bytes asked, 0 sent, 1 views) | no card read and no view of it (then: not read by the card) | 1 | yes |
+| 4031e7aff1f892cd (the layer's, for a placed view: 2D texture, format 71, flags 0x0) | 1 (card-only) | the card reads it (0 bytes asked, 0 sent, 1 views) | no card read and no view of it (then: not read by the card) | 1 | yes |
 | 0000000000000022 | 2 (CPU writes, card reads) | the card reads it (1600000 bytes asked, 400000 sent, 0 views); the processor wrote it after creation (400000 bytes, 0 write faults, 40 store samples) | no processor write after the frame of creation (then: card-only) | 1 | yes |
 | 0000000000000044 | 4 (shader writes or card reads, CPU reads at few sites) | the card reads it (0 bytes asked, 0 sent, 1 views); shaders declared 8192 bytes of writes; the processor read it (1 read faults, 0 load samples, 1 sites) | no shader write and no processor read (then: card-only) | 1 | yes |
 | 0000000000000033 | 5 (not read by the card) | pages were mapped into it after creation (3 calls) | nothing stronger: it need not be on the card | 1 | yes |
 | 0000000000000077 | 5 (not read by the card) | nothing rules it out: the card was not seen to read it | nothing stronger: it need not be on the card | 1 | yes |
+| 8952144c089976d9 (asked as type 0x2000, protection 0x4) | 5 (not read by the card) | pages were mapped into it after creation (1 calls); but the card uses it through other areas (areas inside its chunks, or ranges that show its pages), which is where the layer records the access: no placement follows from this class | nothing stronger: it need not be on the card | 1 | yes |
+| adc50c36a9a0841f (asked as type 0x3000, protection 0x404) | 5 (not read by the card) | nothing rules it out: the card was not seen to read it | nothing stronger: it need not be on the card | 1 | yes |
+| 92217b495eaf832a (the layer's, for a placed view: 2D texture, format 10, flags 0x4) | 5 (not read by the card) | nothing rules it out: the card was not seen to read it | nothing stronger: it need not be on the card | 1 | yes |
 | 0000000000000055 | 6 (mixed) | the card reads it (0 bytes asked, 10000 sent, 0 views); the processor wrote it after creation (10000 bytes, 0 write faults, 0 store samples); the processor read it (1 read faults, 0 load samples, 1 sites) | no processor read (then: CPU writes, card reads), or no processor write (then: class 4) | 1 | yes |
 
 **Keys the read watch could not confirm**
