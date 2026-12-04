@@ -18,6 +18,7 @@ GHIDRA = os.path.join(HERE, "ghidra")
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 sys.path.insert(0, HERE)
 sys.path.insert(0, GHIDRA)
+import dccore  # noqa: E402
 import diff_builds  # noqa: E402
 import facts  # noqa: E402
 import fpcore  # noqa: E402
@@ -1025,6 +1026,19 @@ class DiffBuilds(unittest.TestCase):
 
 FAKE_GHIDRA_MODULES = {
     "ghidra/__init__.py": "",
+    "ghidra/app/__init__.py": "",
+    "ghidra/app/decompiler.py": (
+        "class DecompInterface(object):\n"
+        "    open, disposed = [], []\n"
+        "    def openProgram(self, program):\n"
+        "        DecompInterface.open.append(program)\n"
+        "        return True\n"
+        "    def decompileFunction(self, function, seconds, monitor):\n"
+        "        return function.result(seconds)\n"
+        "    def dispose(self):\n"
+        "        DecompInterface.disposed.append(self)\n"),
+    "java/__init__.py": "",
+    "java/util.py": "class ArrayList(list):\n    pass\n",
     "ghidra/program/__init__.py": "",
     "ghidra/program/model/__init__.py": "",
     "ghidra/program/model/address.py": (
@@ -1245,7 +1259,7 @@ class Scripts(unittest.TestCase):
     def test_the_passes_do_nothing_outside_ghidra(self):
         # Imported without Ghidra they define main and run nothing (Ghidra's globals are not there).
         code = ("import sys; sys.path.insert(0, %r)\n"
-                "for name in ('fingerprint', 'functions', 'xrefs', 'pointer_use', 'wait_loop'):\n"
+                "for name in ('fingerprint', 'functions', 'xrefs', 'pointer_use', 'wait_loop', 'decompile'):\n"
                 "    module = __import__(name)\n"
                 "    assert callable(module.main), name\n"
                 "print('ok')\n") % GHIDRA
@@ -1264,9 +1278,25 @@ class Scripts(unittest.TestCase):
         build = "0" * 32
         for args in (["nothex", "functions"], [build, "decompile"], [build, "xrefs"], [build, "xrefs", "main"],
                      [build, "pointer-use", "0x1000", "ptr"], [build, "pointer-use", "0x1000", "r/../x"],
-                     [build, "wait-loop", "0x1", "0x2"], [build, "fingerprint", "0x1"]):
+                     [build, "wait-loop", "0x1", "0x2"], [build, "fingerprint", "0x1"],
+                     [build, "decompile", "a.txt", "b.txt"], [build, "decompile", "a.txt", "--callers", "4"],
+                     [build, "decompile", "a.txt", "--callers"], [build, "decompile", "a.txt", "--timeout", "0"],
+                     [build, "decompile", "a.txt", "--code"]):
             with self.subTest(args=args):
                 run(["bash", script, *args], env, 2)
+        # decompile: its offsets file is read before Ghidra or the knowledge base is asked for, and a line that
+        # is no offset is named by its number, not shown.
+        d = tmpdir(self)
+        done = run(["bash", script, build, "decompile", os.path.join(d, "none.txt")], env, 1)
+        self.assertIn("is not a file", done.stderr)
+        bad = write(d, "bad.txt", "+0x10\nmov rax, rbx\n")
+        done = run(["bash", script, build, "decompile", bad], env, 1)
+        self.assertIn("line 2: not an image offset", done.stderr)
+        self.assertNotIn("mov rax", done.stdout + done.stderr)
+        inside = write(os.path.join(d, "checkout"), "offsets.txt", "+0x10\n")
+        write(os.path.join(d, "checkout"), ".victory-root", "")
+        done = run(["bash", script, build, "decompile", inside], env, 1)
+        self.assertIn("inside the checkout", done.stderr)
         # Well-formed, but no knowledge base there.
         done = run(["bash", script, build, "xrefs", "0x1000"], env, 1)
         self.assertIn("kb-init.sh", done.stderr)
@@ -1286,6 +1316,10 @@ case "${FAKE_MODE:-good}" in
     good) [ -z "$out" ] || printf '#facts xrefs 1\noffset\tfunction\trelation\tpeer\n0x10\t-\tnone\t-\n' > "$out" ;;
     code) [ -z "$out" ] || printf '#facts xrefs 1\noffset\tfunction\trelation\tpeer\nmov rax, rbx\t-\tnone\t-\n' > "$out" ;;
     fail) exit 1 ;;
+    decompile) printf '# a run\noffset\tfunction\tsize\tlines\tstatus\n0x10\t0x10\t48\t2\tok\n0x20 ret\t-\t-\t-\tno-function\n' \
+            > "$out/index.tsv"
+        printf '/* ours */\nvoid f(void) { the_decompiled_text(); }\n' > "$out/0x10.c" ;;
+    decompile-nothing) ;;
 esac
 """
 
@@ -1365,6 +1399,333 @@ class GhidraShell(unittest.TestCase):
         calls = len(self.calls())
         run(["bash", os.path.join(GHIDRA, "pass.sh"), "cd" * 16, "functions"], self.env, 1)
         self.assertEqual(len(self.calls()), calls)
+
+    def test_the_decompile_pass_writes_into_the_knowledge_base_and_says_counts_only(self):
+        build = self.imported()
+        offsets = write(self.d, "offsets.txt", "# two\n+0x10\t# a site\n0x20 ret\n")
+        out = os.path.join(self.kb, "ghidra", "decompiled")
+        done = run(["bash", os.path.join(GHIDRA, "pass.sh"), build, "decompile", offsets, "--callers", "1"],
+                   dict(self.env, FAKE_MODE="decompile"), 0)
+        scripts = os.path.join(self.kb, "ghidra", "scripts")
+        self.assertEqual(self.calls(), [f"pyghidraRun --headless {self.kb}/ghidra re/{build} -process -readOnly "
+                                        f"-noanalysis -scriptPath {scripts} -postScript decompile.py {out} "
+                                        f"{offsets} 1 120"])
+        self.assertIn("offsets  2\n", done.stdout)
+        self.assertIn("2 offsets in 1 functions: 1 decompiled, 1 offsets in no function\n", done.stdout)
+        self.assertIn("written  " + out, done.stdout)
+        self.assertNotIn("the_decompiled_text", done.stdout + done.stderr)
+        self.assertNotIn("the-program-name", done.stdout + done.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(out, "0x10.c")))
+        self.assertEqual(stat.S_IMODE(os.stat(out).st_mode) & 0o077, 0)
+        for name in ("dccore.py", "decompile.py"):
+            self.assertTrue(os.path.isfile(os.path.join(scripts, name)), name)
+        # A run that writes no index failed, and says where Ghidra's log is; --timeout reaches the pass.
+        done = run(["bash", os.path.join(GHIDRA, "pass.sh"), build, "decompile", offsets, "--timeout", "30"],
+                   dict(self.env, FAKE_MODE="decompile-nothing"), 1)
+        self.assertIn("wrote nothing", done.stderr)
+        self.assertFalse(os.path.exists(os.path.join(out, "index.tsv")))
+        self.assertTrue(self.calls()[-1].endswith(f" {offsets} 0 30"), self.calls()[-1])
+
+
+# -- the decompile pass: dccore.py, and decompile.py against a stand-in of the Ghidra classes it uses ----------------
+
+class KbCase(unittest.TestCase):
+    def kb(self):
+        """A knowledge base's ghidra/decompiled folder, and a folder inside a checkout."""
+        d = tmpdir(self)
+        write(os.path.join(d, "kb"), ".victory-kb", "")
+        write(os.path.join(d, "checkout"), ".victory-root", "")
+        out = os.path.join(d, "kb", "ghidra", "decompiled")
+        os.makedirs(out)
+        return d, out
+
+
+class DecompileCore(KbCase):
+    def test_an_offsets_file_is_offsets_and_nothing_else(self):
+        text = "# from victory re sites\n+0x1a2b\t# a key: loads 3\n0x10 ret # a chain\n\n  +0x1A2B  \n0x10\n"
+        self.assertEqual(dccore.parse_offsets(text), [(0x10, False), (0x10, True), (0x1a2b, False)])
+        for bad, line in (("+0x10\nmain\n", 2), ("1a2b\n", 1), ("+0x123456789\n", 1), ("+0x10 call\n", 1),
+                          ("+0x10 ret ret\n", 1), ("# nothing\n", 1), ("\n\n+0x10\n-0x10\n", 4)):
+            with self.subTest(bad=bad):
+                with self.assertRaises(dccore.OffsetsError) as raised:
+                    dccore.parse_offsets(bad)
+                self.assertEqual(raised.exception.line, line)
+                self.assertNotIn("main", str(raised.exception))
+        many = "".join("+0x%x\n" % i for i in range(dccore.MAX_OFFSETS + 1))
+        self.assertRaises(dccore.OffsetsError, dccore.parse_offsets, many)
+
+    # Three functions: 0x1000 (0x30 bytes), 0x1030 (0x40), 0x2000 (0x10); 0x1030 and 0x2000 call 0x1000, and
+    # 0x2000 calls 0x1030 and itself.
+    SIZES = {0x1000: 0x30, 0x1030: 0x40, 0x2000: 0x10}
+    CALLERS = {0x1000: [0x2000, 0x1030, 0x1030], 0x1030: [0x2000], 0x2000: [0x2000]}
+
+    def locate(self, offset):
+        for entry, size in self.SIZES.items():
+            if entry <= offset < entry + size:
+                return entry, size
+        return None
+
+    def callers_of(self, entry):
+        return [(caller, self.SIZES[caller]) for caller in self.CALLERS[entry]]
+
+    def test_each_function_once_and_callers_within_bounds(self):
+        asked = [(0x1004, False), (0x1010, False), (0x1030, True), (0x1030, False), (0x5000, False)]
+        functions, rows, left_out = dccore.plan(asked, self.locate, self.callers_of, 0)
+        # A return address at a function's first byte belongs to the function before it: the call is there.
+        self.assertEqual(rows, [(0x1004, False, 0x1000), (0x1010, False, 0x1000), (0x1030, True, 0x1000),
+                                (0x1030, False, 0x1030), (0x5000, False, None)])
+        self.assertEqual(sorted(functions), [0x1000, 0x1030])
+        self.assertEqual(functions[0x1000], {"size": 0x30, "asked": asked[:3], "calls": [], "level": 0})
+        self.assertEqual(left_out, 0)
+        # One level up: 0x2000 joins as a caller of both; 0x1030, asked for itself, also calls 0x1000.
+        functions, _, _ = dccore.plan(asked[:4], self.locate, self.callers_of, 1)
+        self.assertEqual(sorted(functions), [0x1000, 0x1030, 0x2000])
+        self.assertEqual((functions[0x2000]["level"], functions[0x2000]["calls"]), (1, [0x1000, 0x1030]))
+        self.assertEqual((functions[0x1030]["level"], functions[0x1030]["calls"]), (0, [0x1000]))
+        # Two levels from 0x1000 alone: 0x1030 and 0x2000 at level 1; a function calling itself adds nothing.
+        functions, _, _ = dccore.plan([(0x1000, False)], self.locate, self.callers_of, 2)
+        self.assertEqual({e: f["level"] for e, f in functions.items()}, {0x1000: 0, 0x1030: 1, 0x2000: 1})
+        self.assertEqual(functions[0x2000]["calls"], [0x1000, 0x1030])
+        self.assertRaises(ValueError, dccore.plan, asked, self.locate, self.callers_of, dccore.MAX_CALLER_DEPTH + 1)
+        # The bounds: callers of one function, and functions a run.
+        crowd = lambda entry: [(0x10000 + 0x10 * i, 0x10) for i in range(dccore.MAX_CALLERS_EACH + 3)]  # noqa: E731
+        functions, _, left_out = dccore.plan([(0x1000, False)], self.locate, crowd, 1)
+        self.assertEqual((len(functions), left_out), (1 + dccore.MAX_CALLERS_EACH, 3))
+        self.assertEqual(max(functions), 0x10000 + 0x10 * (dccore.MAX_CALLERS_EACH - 1))
+        everywhere = lambda offset: (offset, 1)  # noqa: E731
+        full = [(i, False) for i in range(dccore.MAX_FUNCTIONS)]
+        functions, _, left_out = dccore.plan(full, everywhere, crowd, 1)
+        self.assertEqual((len(functions), left_out), (dccore.MAX_FUNCTIONS, dccore.MAX_FUNCTIONS * 11))
+        self.assertRaises(ValueError, dccore.plan, full + [(0x999999, False)], everywhere, crowd, 0)
+
+    def test_offsets_are_marked_on_the_lines_the_decompiler_places_them(self):
+        marks = [(0x1000, 0x1003, 2), (0x1004, 0x1008, 4), (0x1004, 0x1008, 5), (0x1010, 0x1014, 4),
+                 (0x1020, 0x1024, 99), (0x1009, 0x1008, 3)]
+        asked = [(0x1006, False), (0x1009, True), (0x100c, False), (0x0fff, False), (0x1022, False)]
+        self.assertEqual(dccore.marked_lines(6, asked, marks), {
+            (0x1006, False): (True, [4, 5]),
+            (0x1009, True): (True, [4, 5]),      # the byte before a return address: the call
+            (0x100c, False): (False, [4, 5]),    # in no token: the nearest that starts below it
+            (0x1022, False): (False, [4]),       # its own token names a line the text does not have
+        })
+
+    def test_a_function_file_is_our_header_then_the_text(self):
+        function = {"size": 48, "asked": [(0x1006, False), (0x1009, True), (0x0fff, False)], "calls": [0x900],
+                    "level": 2}
+        text = "\nvoid f(long *p)\n{\n  *p = 1;\n  g(p);\n}\n\n"
+        content, count = dccore.function_file(0x1000, function, "ok", text,
+                                              [(0x1004, 0x1008, 4), (0x1004, 0x1008, 5)], 120)
+        lines = content.split("\n")
+        self.assertEqual(count, 6)
+        header = lines[:lines.index(" */") + 2]
+        self.assertEqual(header[:8], [
+            "/*",
+            " * function  +0x1000",
+            " * size      48 bytes",
+            " * asked     +0x1006: line %d, %d" % (len(header) + 4, len(header) + 5),
+            " * asked     +0x1009 (a return address: the call before it): line %d, %d" % (len(header) + 4,
+                                                                                       len(header) + 5),
+            " * asked     +0xfff: no line known",
+            " * caller    2 up, of +0x900",
+            " * status    ok",
+        ])
+        self.assertEqual(lines[len(header):], [
+            "", "void f(long *p)", "{", "  *p = 1;  /* <== +0x1006 */  /* <== +0x1009 */",
+            "  g(p);  /* <== +0x1006 */  /* <== +0x1009 */", "}", ""])
+        # The line the header names is the line of the file.
+        self.assertEqual(lines[len(header) + 4 - 1], "  *p = 1;  /* <== +0x1006 */  /* <== +0x1009 */")
+        self.assertTrue(content.endswith("}\n"))
+        content, count = dccore.function_file(0x1000, dict(function, level=0), "timeout", None, [], 45)
+        self.assertEqual(count, 0)
+        self.assertIn(" * status    the decompiler did not finish in 45 seconds\n", content)
+        self.assertNotIn("caller", content)
+
+    def test_a_run_writes_each_function_once_and_an_index(self):
+        d, out = self.kb()
+        write(out, "0xdead.c", "an earlier run\n")
+        write(out, "index.tsv", "an earlier run\n")
+        write(out, "notes.txt", "the owner's own\n")
+        asked_of = []
+
+        def decompile(entry):
+            asked_of.append(entry)
+            if entry == 0x1030:
+                return "timeout", "half a text", []
+            return "ok", u"void f_%x(void)\n{\n  return; // é\n}\n" % entry, [(entry + 4, entry + 8, 3)]
+
+        counts = dccore.run(out, "+0x1004\n+0x1005 # the same function\n0x1040\n+0x5000\n", self.locate,
+                            self.callers_of, decompile, depth=1, timeout=7)
+        self.assertEqual(asked_of, [0x1000, 0x1030, 0x2000])
+        self.assertEqual(sorted(os.listdir(out)), ["0x1000.c", "0x2000.c", "index.tsv", "notes.txt"])
+        with open(os.path.join(out, "index.tsv")) as f:
+            self.assertEqual(f.read().split("\n")[1:], [
+                "offset\tfunction\tsize\tlines\tstatus",
+                "0x1004\t0x1000\t48\t4\tok",
+                "0x1005\t0x1000\t48\t4\tok",
+                "0x1040\t0x1030\t64\t0\ttimeout",
+                "0x5000\t-\t-\t-\tno-function",
+                "-\t0x2000\t16\t4\tok",
+                ""])
+        self.assertEqual(counts, {"offsets": 4, "functions": 3, "callers": 1, "left_out": 0, "ok": 2, "timeout": 1,
+                                  "failed": 0, "no-function": 1})
+        self.assertEqual(dccore.summary_text(counts), "4 offsets in 2 functions, 1 callers: 2 decompiled, "
+                                                      "1 not finished in time, 1 offsets in no function")
+        with open(os.path.join(out, "0x1000.c"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn(" * function  +0x1000\n", text)
+        self.assertIn(u"  return; // é  /* <== +0x1004 */  /* <== +0x1005 */\n", text)
+        with open(os.path.join(out, "0x2000.c")) as f:
+            self.assertIn(" * caller    1 up, of +0x1000 +0x1030\n", f.read())
+        # The same through the command line: counts, and an index that is not one refused by its line.
+        done = run([sys.executable, "-I", os.path.join(GHIDRA, "dccore.py"), "summary", out], clean_env(), 0)
+        self.assertEqual(done.stdout, "4 offsets in 2 functions, 1 callers: 2 decompiled, 1 not finished in time, "
+                                      "1 offsets in no function\n")
+        with open(os.path.join(out, "index.tsv"), "a") as f:
+            f.write("0x10\t0x10\t1\t1\tvoid f(void)\n")
+        done = run([sys.executable, "-I", os.path.join(GHIDRA, "dccore.py"), "summary", out], clean_env(), 1)
+        self.assertIn("line 8: not an index row", done.stderr)
+        self.assertNotIn("void", done.stdout + done.stderr)
+
+    def test_nothing_is_written_outside_a_knowledge_base_or_inside_the_checkout(self):
+        d, out = self.kb()
+        nothing = lambda *a: self.fail("asked before the folder was checked")  # noqa: E731
+        inside = os.path.join(d, "checkout", "decompiled")
+        os.makedirs(inside)
+        nowhere = os.path.join(d, "elsewhere")
+        os.makedirs(nowhere)
+        # A knowledge base that lies inside a checkout is still inside the checkout; so is a link into one.
+        nested = os.path.join(d, "checkout", "kb", "ghidra")
+        write(os.path.join(d, "checkout", "kb"), ".victory-kb", "")
+        os.makedirs(nested)
+        link = os.path.join(d, "kb", "ghidra", "link")
+        os.symlink(inside, link)
+        for folder, why in ((inside, "inside the checkout"), (nested, "inside the checkout"),
+                            (link, "inside the checkout"), (nowhere, "not inside a knowledge base")):
+            with self.subTest(folder=folder):
+                with self.assertRaises(ValueError) as raised:
+                    dccore.run(folder, "+0x1000\n", nothing, nothing, nothing)
+                self.assertIn(why, str(raised.exception))
+                self.assertEqual(os.listdir(folder), [])
+        # An offsets file that is not one is refused before anything of an earlier run is removed.
+        write(out, "0x10.c", "kept\n")
+        self.assertRaises(dccore.OffsetsError, dccore.run, out, "main\n", nothing, nothing, nothing)
+        self.assertEqual(os.listdir(out), ["0x10.c"])
+
+
+class DecompileFunction(object):
+    """A function as decompile.py asks Ghidra of it: its entry, its body's size, who calls it, and what the
+    decompiler answers (text and tokens, 'timeout', or 'failed')."""
+
+    def __init__(self, entry, size, answer, callers=()):
+        self.entry, self.size, self.answer, self.callers, self.asked = entry, size, answer, list(callers), []
+
+    def isExternal(self):
+        return self.entry is None
+
+    def getEntryPoint(self):
+        return Address(BASE + self.entry)
+
+    def getBody(self):
+        size = self.size
+        return type("Body", (), {"getNumAddresses": lambda s: size})()
+
+    def getCallingFunctions(self, monitor):
+        return self.callers
+
+    def result(self, seconds):
+        self.asked.append(seconds)
+        answer = self.answer
+
+        def token(low, high, line):
+            address = lambda off: None if off is None else Address(BASE + off)  # noqa: E731
+            parent = None if line is None else type("Line", (), {"getLineNumber": lambda s: line})()
+            return type("Token", (), {"getMinAddress": lambda s: address(low), "getMaxAddress": lambda s: address(high),
+                                      "getLineParent": lambda s: parent})()
+
+        text, tokens = answer if isinstance(answer, tuple) else (None, [])
+        done = None if text is None else type("Done", (), {"getC": lambda s: text})()
+        if tokens == "broken":
+            markup = type("Markup", (), {"flatten": lambda s, into: 1 // 0})()
+        else:
+            markup = type("Markup", (), {"flatten": lambda s, into: into.extend(token(*t) for t in tokens)})()
+        return type("Results", (), {
+            "isTimedOut": lambda s: answer == "timeout",
+            "decompileCompleted": lambda s: text is not None,
+            "getDecompiledFunction": lambda s: done,
+            "getCCodeMarkup": lambda s: markup})()
+
+
+class DecompileProgram(object):
+    def __init__(self, functions):
+        self.functions = functions
+
+    def getImageBase(self):
+        return Address(BASE)
+
+    def getMemory(self):
+        return type("Memory", (), {"contains": lambda s, a: a.space == "ram" and BASE <= a.value < BASE + 0x3000})()
+
+    def getFunctionManager(self):
+        functions = self.functions
+        return type("Functions", (), {"getFunctionContaining": lambda s, a: next(
+            (f for f in functions if f.entry is not None and f.entry <= a.value - BASE < f.entry + f.size), None)})()
+
+
+class DecompileScript(KbCase):
+    def setUp(self):
+        fake = tmpdir(self)
+        for name, text in FAKE_GHIDRA_MODULES.items():
+            write(fake, name, text)
+        sys.path.insert(0, fake)
+        self.addCleanup(sys.path.remove, fake)
+        forget = lambda: [sys.modules.pop(m) for m in list(sys.modules)  # noqa: E731
+                          if m.split(".")[0] in ("ghidra", "java", "decompile")]
+        forget()
+        self.addCleanup(forget)
+        import decompile
+        self.script = decompile
+
+    def test_the_functions_holding_the_offsets_are_written_with_their_callers(self):
+        d, out = self.kb()
+        outer = DecompileFunction(0x2000, 0x10, "timeout")
+        imported = DecompileFunction(None, 0, "failed")
+        elsewhere = DecompileFunction(0x9000, 0x10, "failed")       # not in the image's memory
+        middle = DecompileFunction(0x1030, 0x40, ("void middle(void)\n{\n  inner();\n}\n", "broken"), [outer])
+        inner = DecompileFunction(0x1000, 0x30, ("void inner(long *p)\n{\n  *p = 1;\n}\n", [
+            (0x1004, 0x1008, 3), (None, None, 1), (0x1004, 0x1008, None), (0x9000, 0x9004, 2)]),
+            [middle, imported, elsewhere])
+        offsets = write(d, "offsets.txt", "+0x1006\t# a store\n+0x1035 ret\n+0x2800\n")
+        out_text = io.StringIO()
+        with contextlib.redirect_stdout(out_text):
+            self.script.main(DecompileProgram([inner, middle, outer]), None, [out, offsets, "1", "33"])
+        self.assertEqual(out_text.getvalue(), "decompile  3 offsets in 2 functions, 1 callers: 2 decompiled, "
+                                              "1 not finished in time, 1 offsets in no function\n")
+        self.assertEqual((inner.asked, middle.asked, outer.asked, imported.asked), ([33], [33], [33], []))
+        self.assertEqual(sorted(os.listdir(out)), ["0x1000.c", "0x1030.c", "index.tsv"])
+        with open(os.path.join(out, "index.tsv")) as f:
+            self.assertEqual(f.read().split("\n")[2:], [
+                "0x1006\t0x1000\t48\t4\tok", "0x1035 ret\t0x1030\t64\t4\tok", "0x2800\t-\t-\t-\tno-function",
+                "-\t0x2000\t16\t0\ttimeout", ""])
+        with open(os.path.join(out, "0x1000.c")) as f:
+            text = f.read()
+        self.assertIn("  *p = 1;  /* <== +0x1006 */\n", text)
+        # Tokens Ghidra does not answer for as expected: the text without marks.
+        with open(os.path.join(out, "0x1030.c")) as f:
+            text = f.read()
+        self.assertIn(" * asked     +0x1035 (a return address: the call before it): no line known\n", text)
+        self.assertIn("\nvoid middle(void)\n{\n  inner();\n}\n", text)
+        from ghidra.app.decompiler import DecompInterface
+        self.assertEqual((len(DecompInterface.open), len(DecompInterface.disposed)), (1, 1))
+
+    def test_the_script_refuses_a_folder_that_is_no_knowledge_base(self):
+        d, out = self.kb()
+        offsets = write(d, "offsets.txt", "+0x1006\n")
+        inside = os.path.join(d, "checkout", "out")
+        os.makedirs(inside)
+        with self.assertRaises(ValueError):
+            self.script.main(DecompileProgram([]), None, [inside, offsets, "0", "120"])
+        self.assertRaises(ValueError, self.script.main, DecompileProgram([]), None, [out, offsets, "0"])
+        self.assertEqual(os.listdir(inside), [])
 
 
 if __name__ == "__main__":

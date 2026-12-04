@@ -93,6 +93,20 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// The title offsets the records hold for the keys of a keys file, for the decompile pass
+    /// (`scripts/linux/re/ghidra/pass.sh`): the return addresses of their allocations' call chains and the
+    /// instructions seen to load or store in their memory. Local output only.
+    Sites {
+        /// Record files, and side files of access samples.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// The keys, one a line as the reports write them (16 hex characters; `#` starts a comment).
+        #[arg(long)]
+        keys: PathBuf,
+        /// The offsets file to write, outside the source tree.
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Function fingerprints of an executable's exception table: offset, length, masked hash. Local output only.
     Fingerprint {
         executable: PathBuf,
@@ -142,6 +156,11 @@ pub(crate) fn run(options: Options) -> Result<()> {
         Command::Hazards { file, frame } => said(commands::hazards(&file, frame)),
         Command::Diff { a, b } => said(commands::diff(&a, &b)),
         Command::Attribute { file, output } => said(commands::attribute_to(&file, &output)),
+        Command::Sites {
+            files,
+            keys,
+            output,
+        } => said(commands::sites_to(&files, &keys, &output)),
         Command::Fingerprint { executable, output } => fingerprint(&executable, &output),
     }
 }
@@ -266,7 +285,30 @@ mod tests {
             parse(&["fingerprint", "title.bin", "-o", "functions.tsv"]),
             Ok(Command::Fingerprint { .. })
         ));
+        let line = [
+            "sites",
+            "a.vre",
+            "s.vre",
+            "--keys",
+            "keys.txt",
+            "-o",
+            "offsets.txt",
+        ];
+        let Ok(Command::Sites {
+            files,
+            keys,
+            output,
+        }) = parse(&line)
+        else {
+            panic!("sites")
+        };
+        assert_eq!(
+            (files.len(), keys, output),
+            (2, PathBuf::from("keys.txt"), PathBuf::from("offsets.txt"))
+        );
         // What the spec requires is required.
+        assert!(parse(&["sites", "a.vre", "-o", "offsets.txt"]).is_err());
+        assert!(parse(&["sites", "--keys", "keys.txt", "-o", "offsets.txt"]).is_err());
         assert!(parse(&["classify", "a.vre"]).is_err());
         assert!(parse(&["report", "-o", "out"]).is_err());
         assert!(parse(&["diff", "a.vre"]).is_err());

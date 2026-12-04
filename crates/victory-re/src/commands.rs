@@ -9,7 +9,7 @@ use crate::classify::{Class, Verdicts, classify};
 use crate::format::{self, FLAG_DIAGNOSTICS, FLAG_WINE, PROFILE_SERIES_S};
 use crate::hazard::{self, BarrierVerdict, Hazard, Verdict};
 use crate::report::{self, Framelog, Hazards, Inputs, PassVerdicts, Profile, Session};
-use crate::{Origin, Record, attribution};
+use crate::{ContextKey, Origin, Record, attribution};
 use crate::table::Table;
 
 /// Why a subcommand could not do its work, in words for the terminal.
@@ -579,6 +579,244 @@ pub fn diff(a: &Path, b: &Path) -> Result<String, Error> {
     Ok(out)
 }
 
+/// The keys of a keys file: a key a line (hex, at most 16 characters, `0x` optional). What follows the key on
+/// its line, and what follows a `#`, is passed over, so a cell copied from a report reads as its key.
+pub fn parse_keys(text: &str) -> Result<BTreeSet<ContextKey>, String> {
+    let mut keys = BTreeSet::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("");
+        let Some(word) = line.split_whitespace().next() else {
+            continue;
+        };
+        let digits = word.strip_prefix("0x").unwrap_or(word);
+        let key = (digits.len() <= 16 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| u64::from_str_radix(digits, 16).ok())
+            .flatten()
+            .ok_or_else(|| {
+                format!(
+                    "line {}: not a key (hex, at most 16 characters)",
+                    number + 1
+                )
+            })?;
+        keys.insert(ContextKey(key));
+    }
+    if keys.is_empty() {
+        return Err("no key (a key a line, as the reports write it)".into());
+    }
+    Ok(keys)
+}
+
+/// What the records say of one title offset for one key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SiteUse {
+    /// For a return address of an allocation's call chain: its place in the chain, 1 for the innermost.
+    pub chain_place: u8,
+    /// Faults and samples that read there.
+    pub loads: u64,
+    /// Faults and samples that wrote there.
+    pub stores: u64,
+}
+
+/// The title offsets the records hold for a set of keys ([`sites`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Sites {
+    /// By offset and whether it is a return address (a chain's) or an instruction's own (a load or store site):
+    /// what each key has there.
+    pub offsets: BTreeMap<(u32, bool), BTreeMap<ContextKey, SiteUse>>,
+    /// Keys asked for that no chain and no site names.
+    pub unseen: Vec<ContextKey>,
+}
+
+/// For `keys`: the title offsets of their allocations' call chains (Chunk records' chains, return addresses) and
+/// the instructions seen to load or store in their memory (ReadFault records, by the chunk's key; AccessSample
+/// records of the sessions and the side files). An offset of 0 names no instruction and is left out.
+pub fn sites(loaded: &Loaded, keys: &BTreeSet<ContextKey>) -> Sites {
+    /// What `found` holds for `key` at `offset`, made if it is one of `keys` and the offset names an instruction.
+    fn at<'a>(
+        (found, seen): (&'a mut Sites, &mut BTreeSet<ContextKey>),
+        keys: &BTreeSet<ContextKey>,
+        key: ContextKey,
+        (offset, returns): (u32, bool),
+    ) -> Option<&'a mut SiteUse> {
+        if offset == 0 || !keys.contains(&key) {
+            return None;
+        }
+        seen.insert(key);
+        let by_key = found.offsets.entry((offset, returns)).or_default();
+        Some(by_key.entry(key).or_default())
+    }
+    let mut found = Sites::default();
+    let mut seen = BTreeSet::new();
+    for session in &loaded.sessions {
+        // A chunk's id names it until it ends; a later chunk may carry the id again.
+        let mut key_of: BTreeMap<u32, ContextKey> = BTreeMap::new();
+        for record in &session.file.records {
+            match *record {
+                Record::Chunk {
+                    id,
+                    key,
+                    chain_len,
+                    chain,
+                    ..
+                } => {
+                    key_of.insert(id.0, key);
+                    let chain = &chain[..usize::from(chain_len).min(chain.len())];
+                    for (place, &offset) in (1u8..).zip(chain) {
+                        if let Some(at) = at((&mut found, &mut seen), keys, key, (offset, true))
+                            && (at.chain_place == 0 || place < at.chain_place)
+                        {
+                            at.chain_place = place;
+                        }
+                    }
+                }
+                Record::ReadFault {
+                    chunk, site, write, ..
+                } => {
+                    if let Some(&key) = key_of.get(&chunk.0)
+                        && let Some(at) = at((&mut found, &mut seen), keys, key, (site, false))
+                    {
+                        if write {
+                            at.stores += 1;
+                        } else {
+                            at.loads += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let sessions = loaded.sessions.iter().flat_map(|s| &s.file.records);
+    for record in sessions.chain(&loaded.side) {
+        if let Record::AccessSample {
+            site,
+            key,
+            loads,
+            stores,
+        } = *record
+            && (loads > 0 || stores > 0)
+            && let Some(at) = at((&mut found, &mut seen), keys, key, (site, false))
+        {
+            at.loads += u64::from(loads);
+            at.stores += u64::from(stores);
+        }
+    }
+    found.unseen = keys.difference(&seen).copied().collect();
+    found
+}
+
+/// The offsets file of [`sites`], as the decompile pass reads it (`scripts/linux/re/ghidra/pass.sh`): an offset
+/// a line, the word `ret` after a return address, and after `#` what the records hold there.
+pub fn sites_text(found: &Sites, build: Option<&str>) -> String {
+    let mut out = String::from(
+        "# Title offsets for the decompile pass (scripts/linux/re/ghidra/pass.sh <build id> decompile <this file>).\n\
+         # ret: a return address of an allocation's call chain; its function is the one that made the call.\n\
+         # Local only: this file stays outside the source tree.\n",
+    );
+    if let Some(build) = build {
+        let _ = writeln!(out, "# build {build}");
+    }
+    for (&(offset, returns), by_key) in &found.offsets {
+        let words: Vec<String> = by_key
+            .iter()
+            .map(|(key, at)| {
+                if returns {
+                    format!(
+                        "{:016x} allocation chain, place {}",
+                        key.0, at.chain_place
+                    )
+                } else {
+                    format!(
+                        "{:016x} loads {}, stores {}",
+                        key.0, at.loads, at.stores
+                    )
+                }
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "+{offset:#x}{}\t# {}",
+            if returns { " ret" } else { "" },
+            words.join("; ")
+        );
+    }
+    out
+}
+
+/// `victory re sites`: the offsets file of the keys in `keys`, written to `out` (outside the source tree). The
+/// sessions must be of one build: offsets are of one build's image.
+pub fn sites_to(files: &[PathBuf], keys: &Path, out: &Path) -> Result<String, Error> {
+    if let Some(root) = crate::writer::checkout_above(out) {
+        return Err(format!(
+            "{} is inside the source tree at {}; the title's offsets stay outside it",
+            out.display(),
+            root.display()
+        )
+        .into());
+    }
+    let keys_text = with_path(std::fs::read_to_string(keys), keys)?;
+    let asked = with_path(parse_keys(&keys_text), keys)?;
+    let loaded = load(files)?;
+    let first = loaded.sessions.first();
+    if let Some(first) = first
+        && let Some(other) = loaded
+            .sessions
+            .iter()
+            .find(|s| s.file.header.build != first.file.header.build)
+    {
+        return Err(format!(
+            "{} is of build {} and {} of build {}: offsets are of one build",
+            first.name,
+            first.file.header.build_hex(),
+            other.name,
+            other.file.header.build_hex()
+        )
+        .into());
+    }
+    let found = sites(&loaded, &asked);
+    if found.offsets.is_empty() {
+        return Err(format!(
+            "no allocation chain and no load or store site of the {} keys given is in the files (keys as the \
+             report writes them; sites come from a read-watch or a perf-sampling session)",
+            asked.len()
+        )
+        .into());
+    }
+    let build = first
+        .filter(|s| s.file.header.build != [0; 16])
+        .map(|s| s.file.header.build_hex());
+    with_path(
+        std::fs::write(out, sites_text(&found, build.as_deref())),
+        out,
+    )?;
+    let count = |f: &dyn Fn(bool, &SiteUse) -> bool| {
+        found
+            .offsets
+            .iter()
+            .filter(|((_, returns), by_key)| by_key.values().any(|at| f(*returns, at)))
+            .count()
+    };
+    let mut summary = format!(
+        "{} offsets written to {}: {} of allocation chains, {} loading, {} storing; {} of {} keys seen\n",
+        found.offsets.len(),
+        out.display(),
+        count(&|returns, _| returns),
+        count(&|returns, at| !returns && at.loads > 0),
+        count(&|returns, at| !returns && at.stores > 0),
+        asked.len() - found.unseen.len(),
+        asked.len()
+    );
+    for key in &found.unseen {
+        let _ = writeln!(
+            summary,
+            "note: no chain and no site of key {:016x}",
+            key.0
+        );
+    }
+    summary.push_str(&spread_note(&loaded));
+    Ok(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,6 +1107,224 @@ mod tests {
         report_to(&[memory], ReportFiles::default(), &without).unwrap();
         let markdown = std::fs::read_to_string(without.join("report.md")).unwrap();
         assert!(markdown.contains("The hazard interpreter's verdicts are not in this report"));
+    }
+
+    /// A keys file reads keys as the reports write them, and names the line it cannot read, not its content.
+    #[test]
+    fn a_keys_file_is_read_a_key_a_line() {
+        let keys = parse_keys(
+            "# the costliest\n00000000000000aa (constants ring writer)\n0xBB # another\n\n  cc\n00000000000000aa\n",
+        )
+        .unwrap();
+        assert_eq!(
+            keys.into_iter().map(|k| k.0).collect::<Vec<_>>(),
+            [0xaa, 0xbb, 0xcc]
+        );
+        assert_eq!(
+            parse_keys("aa\nnot-a-key\n").unwrap_err(),
+            "line 2: not a key (hex, at most 16 characters)"
+        );
+        assert!(parse_keys("11112222333344445\n").is_err());
+        assert!(parse_keys("+aa\n").is_err());
+        assert!(
+            parse_keys("# nothing\n\n")
+                .unwrap_err()
+                .starts_with("no key")
+        );
+    }
+
+    fn chained(id: u32, key: u64, chain: &[u32]) -> Record {
+        let mut offsets = [0; 6];
+        offsets[..chain.len()].copy_from_slice(chain);
+        Record::Chunk {
+            id: ChunkId(id),
+            frame: 0,
+            key: ContextKey(key),
+            entry: crate::Entry::VirtualAlloc,
+            kind: 0,
+            flags: 0,
+            address: 0x1000_0000 + u64::from(id) * 0x100_0000,
+            size: 1 << 20,
+            parent: ChunkId(0),
+            chain_len: chain.len() as u8,
+            chain: offsets,
+            protection: 0,
+        }
+    }
+
+    fn fault(chunk: u32, site: u32, write: bool) -> Record {
+        Record::ReadFault {
+            chunk: ChunkId(chunk),
+            frame: 1,
+            time_us: 0,
+            site,
+            reader: ContextKey(0),
+            offset: 0,
+            write,
+        }
+    }
+
+    /// `victory re sites`: for the keys asked, the chains' return addresses and the load and store sites of
+    /// faults and samples, each offset once; other keys' offsets, a chunk id carried again by another key, and
+    /// the offset 0 left out; nothing written into the source tree or when nothing is found.
+    #[test]
+    fn the_sites_of_the_keys_asked_are_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let records = vec![
+            Record::Frame {
+                frame: 0,
+                time_us: 0,
+                draws: 1,
+                submissions: 1,
+                phase: Phase::Play,
+                dropped: 0,
+            },
+            chained(1, 0xaa, &[0x1005, 0x2005]),
+            chained(2, 0xbb, &[0x2005, 0x1005, 0]),
+            chained(3, 0xdd, &[0x9005]),
+            fault(1, 0x3000, false),
+            fault(1, 0x3000, false),
+            fault(1, 0x3004, true),
+            fault(3, 0x9100, false),
+            fault(1, 0, false),
+            fault(77, 0x9200, false),
+            Record::ChunkEnd {
+                id: ChunkId(1),
+                frame: 2,
+                how: crate::EndHow::Freed,
+            },
+            // The id again, for another key: its faults are that key's.
+            chained(1, 0xdd, &[0x9005]),
+            fault(1, 0x3000, false),
+            Record::AccessSample {
+                site: 0x3000,
+                key: ContextKey(0xaa),
+                loads: 5,
+                stores: 1,
+            },
+        ];
+        let header = Header {
+            version: 1,
+            build: [7; 16],
+            flags: FLAG_DIAGNOSTICS,
+            ..Header::default()
+        };
+        let mut bytes = Vec::new();
+        format::write(&mut bytes, &header, &records).unwrap();
+        let session = tmp.path().join("a.vre");
+        std::fs::write(&session, &bytes).unwrap();
+        let samples = tmp.path().join("samples.tsv");
+        std::fs::write(
+            &samples,
+            "site\tkey\tloads\tstores\n0x4000\t00000000000000bb\t0\t7\n0\t00000000000000bb\t3\t0\n\
+             0x4000\t00000000000000dd\t9\t9\n0x4008\t00000000000000bb\t0\t0\n",
+        )
+        .unwrap();
+        // These chunks keep the key of their chain (nothing is mapped into them).
+        let loaded = load(&[session.clone(), samples.clone()]).unwrap();
+        let chunk_keys: BTreeSet<u64> = loaded.sessions[0]
+            .file
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Chunk { key, .. } => Some(key.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chunk_keys, BTreeSet::from([0xaa, 0xbb, 0xdd]));
+
+        let asked = BTreeSet::from([ContextKey(0xaa), ContextKey(0xbb), ContextKey(0xee)]);
+        let found = sites(&loaded, &asked);
+        let use_of = |chain_place, loads, stores| SiteUse {
+            chain_place,
+            loads,
+            stores,
+        };
+        let (aa, bb) = (ContextKey(0xaa), ContextKey(0xbb));
+        let expected: BTreeMap<(u32, bool), BTreeMap<ContextKey, SiteUse>> = BTreeMap::from([
+            (
+                (0x1005, true),
+                BTreeMap::from([(aa, use_of(1, 0, 0)), (bb, use_of(2, 0, 0))]),
+            ),
+            (
+                (0x2005, true),
+                BTreeMap::from([(aa, use_of(2, 0, 0)), (bb, use_of(1, 0, 0))]),
+            ),
+            ((0x3000, false), BTreeMap::from([(aa, use_of(0, 7, 1))])),
+            ((0x3004, false), BTreeMap::from([(aa, use_of(0, 0, 1))])),
+            ((0x4000, false), BTreeMap::from([(bb, use_of(0, 0, 7))])),
+        ]);
+        assert_eq!(found.offsets, expected);
+        assert_eq!(found.unseen, [ContextKey(0xee)]);
+
+        let keys = tmp.path().join("keys.txt");
+        std::fs::write(&keys, "00000000000000aa (a role)\n00000000000000bb\nee\n").unwrap();
+        let out = tmp.path().join("offsets.txt");
+        let files = [session.clone(), samples];
+        let said = sites_to(&files, &keys, &out).unwrap();
+        assert!(
+            said.starts_with(&format!(
+                "5 offsets written to {}: 2 of allocation chains, 1 loading, 3 storing; 2 of 3 keys seen\n",
+                out.display()
+            )),
+            "{said}"
+        );
+        assert!(
+            said.contains("note: no chain and no site of key 00000000000000ee\n"),
+            "{said}"
+        );
+        let text = std::fs::read_to_string(&out).unwrap();
+        let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(
+            lines,
+            [
+                "+0x1005 ret\t# 00000000000000aa allocation chain, place 1; 00000000000000bb allocation chain, place 2",
+                "+0x2005 ret\t# 00000000000000aa allocation chain, place 2; 00000000000000bb allocation chain, place 1",
+                "+0x3000\t# 00000000000000aa loads 7, stores 1",
+                "+0x3004\t# 00000000000000aa loads 0, stores 1",
+                "+0x4000\t# 00000000000000bb loads 0, stores 7",
+            ]
+        );
+        assert!(text.contains("# build 07070707070707070707070707070707\n"));
+
+        // Nothing found: said, and nothing written.
+        std::fs::write(&keys, "ee\n").unwrap();
+        let none = tmp.path().join("none.txt");
+        let refused = sites_to(&files, &keys, &none).unwrap_err().to_string();
+        assert!(
+            refused.starts_with("no allocation chain and no load or store site of the 1 keys"),
+            "{refused}"
+        );
+        assert!(!none.exists());
+        // A keys file that is not one names its line; sessions of two builds are refused.
+        std::fs::write(&keys, "aa\nzz\n").unwrap();
+        let refused = sites_to(&files, &keys, &none).unwrap_err().to_string();
+        assert!(
+            refused.ends_with("line 2: not a key (hex, at most 16 characters)"),
+            "{refused}"
+        );
+        std::fs::write(&keys, "aa\n").unwrap();
+        let other = tmp.path().join("other.vre");
+        let mut bytes = Vec::new();
+        let header = Header {
+            build: [8; 16],
+            ..header
+        };
+        format::write(&mut bytes, &header, &records).unwrap();
+        std::fs::write(&other, bytes).unwrap();
+        let refused = sites_to(&[session.clone(), other], &keys, &none)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("offsets are of one build"), "{refused}");
+        // Not written into the source tree.
+        let tree = tmp.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join(".victory-root"), "").unwrap();
+        let inside = tree.join("offsets.txt");
+        let refused = sites_to(&[session], &keys, &inside)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("inside the source tree") && !inside.exists());
     }
 
     #[test]

@@ -15,7 +15,8 @@
 #   builds/<build id>/   one folder a build of the title, named by the first 16 bytes of its BLAKE3:
 #                        facts/ (the static passes' fact files), functions.tsv, contexts.tsv
 #   reports/             victory re report output (report.md, report.html)
-#   ghidra/              the Ghidra project (ghidra/import.sh) and the copies of the passes it runs
+#   ghidra/              the Ghidra project (ghidra/import.sh), the copies of the passes it runs, and
+#                        decompiled/ (the decompile pass: code text of the functions the harness names)
 #   notes/               prose in our own words
 #   roles.tsv            our role word for a function identity (length, masked hash)
 #   thread-groups.tsv    local thread-name patterns for threads.sh's groups
