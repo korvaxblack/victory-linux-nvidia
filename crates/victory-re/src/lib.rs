@@ -139,6 +139,24 @@ pub enum TextureEvent {
     Shown = 3,
 }
 
+/// The causes of a [`Record::StandIn`], in the order of their numbers from 1: what each says of the slot.
+pub const STAND_IN_CAUSES: [(&str, &str); 14] = [
+    ("queued", "a placed texture's view, written and not looked at by the texture pass since"),
+    ("object", "a texture object with no host copy yet (made at its first use)"),
+    ("pass_time", "the texture pass stopped before it, out of its time"),
+    ("pass_bytes", "the texture pass stopped before it, out of the frame's bytes"),
+    ("pass_room", "the texture pass stopped before it, the card having no room"),
+    ("pass_memory", "the texture pass stopped before it, memory refusing an upload (the PC's commit reserve, a staging buffer or a pool block not to be had)"),
+    ("unmapped", "none of its memory was mapped (not streamed in yet)"),
+    ("gone", "its memory went after it was shown"),
+    ("card_full", "held back: no room on the card"),
+    ("evicted", "its host copy was evicted"),
+    ("upload", "its upload had not run yet"),
+    ("lists", "lists sent before its texture was made might still run"),
+    ("refused", "the host made no view of it"),
+    ("stale", "its memory held another texture's view"),
+];
+
 /// Why GPU results came back into title memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -345,6 +363,11 @@ pub enum Record {
     /// layer, the system) touched `chunk`, so the chunk was given back unwatched (`VICTORY_RE_READ_FORCE=1`
     /// watches it all the same). `why`: 1, a touch from outside the title's image.
     ReadUnconfirmed { chunk: ChunkId, key: ContextKey, frame: u32, why: u8 },
+    /// 17: a slot of a view heap stopped showing the grey stand-in the layer puts where a texture's own view
+    /// cannot be shown yet. `cause`: why it had shown it, as it stood at the end ([`STAND_IN_CAUSES`], counted
+    /// from 1; a number past the names is a cause of a later recorder). `shown_ms`: for how long. A recorder
+    /// from before writes none; a reader from before skips the type by its length.
+    StandIn { frame: u32, time_us: u64, cause: u8, shown_ms: u32 },
     /// 20: a pass (§2.5).
     Pass { frame: u32, index: u16, queue: u8, name: u64, first_command: u32, commands: u16, targets: u64 },
     /// 21: a command.
@@ -405,6 +428,7 @@ impl Record {
             Record::Texture { .. } => 14,
             Record::ReadBack { .. } => 15,
             Record::ReadUnconfirmed { .. } => 16,
+            Record::StandIn { .. } => 17,
             Record::Pass { .. } => 20,
             Record::Command { .. } => 21,
             Record::Touch { .. } => 22,

@@ -2042,6 +2042,26 @@ pub(crate) fn texture_shown(view: &crate::descriptor::View) {
     })
 }
 
+/// A title slot stopped showing the grey stand-in (`crate::standin`): by the cause at `cause` in
+/// `crate::standin::CAUSE_NAMES` as it stood at the end, after `shown_ms`.
+#[inline]
+pub(crate) fn stood_in(cause: usize, shown_ms: u64) {
+    if !on() {
+        return;
+    }
+    cold(|| {
+        with(|s| {
+            let frame = s.frame;
+            s.emit(Record::StandIn {
+                frame,
+                time_us: now_us(),
+                cause: cause as u8 + 1,
+                shown_ms: sat32(shown_ms),
+            });
+        });
+    })
+}
+
 /// The harness's frame boundary at time `now`: the frame that ends gets its one Frame record, written by
 /// `victory_re` (its draws and submissions as given; the records its writer dropped), and the next begins.
 /// Returns the number of the frame that begins: `victory_re::current_frame()`, the only frame counter in
@@ -3140,6 +3160,40 @@ pub(crate) mod tests {
             _ => None,
         });
         assert_eq!(copy_source, Some(3));
+    }
+
+    /// A slot that stops showing the grey stand-in gives one StandIn record, with the cause it had at its end
+    /// (numbered from 1, in the order of the harness's names) and for how long it had shown it; a slot given
+    /// the stand-in, told of, or cleared when it showed none gives no record.
+    #[test]
+    fn a_stand_in_that_ends_is_recorded_with_its_cause() {
+        use crate::standin::{Cause, Counts, Slots, Why};
+        // The names here and in the harness are the same, in the same order.
+        let names: Vec<&str> = victory_re::STAND_IN_CAUSES.iter().map(|c| c.0).collect();
+        assert_eq!(names, crate::standin::CAUSE_NAMES);
+        let ((), records) = recorded(|| {
+            let slots = Slots::new(4, Box::leak(Box::new(Counts::new())));
+            slots.cleared(0, || 5);
+            slots.given(0, Why::Waits, 100);
+            slots.cut(0, Cause::PassBytes);
+            slots.given(1, Why::Away, 200);
+            slots.told(1, Why::Room, || 300);
+            slots.cause(1, Cause::Evicted);
+            slots.given(2, Why::Refused, 400);
+            slots.cleared(0, || 1_350);
+            slots.cleared(1, || 9_200);
+            slots.cleared(1, || 9_300);
+            slots.cleared(2, || 420);
+        });
+        let stood: Vec<(u8, u32)> = records
+            .iter()
+            .filter_map(|r| match *r {
+                Record::StandIn { cause, shown_ms, .. } => Some((cause, shown_ms)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stood, [(4, 1_250), (10, 9_000), (13, 20)]);
+        assert_eq!([names[3], names[9], names[12]], ["pass_bytes", "evicted", "refused"]);
     }
 
     /// Heaps, resources placed in them, views (first use only), textures, storage and host copies, through the

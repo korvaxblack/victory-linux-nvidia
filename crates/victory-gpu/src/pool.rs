@@ -785,16 +785,141 @@ fn small_placement() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_none_or(|v| v != "0"))
 }
 
-/// Diagnostics: whether the card reads a pooled texture inside the piece it
-/// was placed in. A block's address is taken as the lowest of its textures'
+/// The texels of a block of DXGI format `format` each way, and a block's
+/// bytes: block-compressed formats and the plain ones textures are made
+/// in. `None`: a format not known here (planar, depth with stencil, video).
+#[cfg(any(test, feature = "diagnostics"))]
+fn texel_block(format: i32) -> Option<(u64, u64)> {
+    Some(match format {
+        // BC1, BC4: 8 bytes a block of 4x4; BC2, BC3, BC5, BC6H, BC7: 16.
+        70..=72 | 79..=81 => (4, 8),
+        73..=78 | 82..=84 | 94..=99 => (4, 16),
+        1..=4 => (1, 16),
+        9..=18 => (1, 8),
+        23..=43 | 67 | 87 | 88 | 90..=93 => (1, 4),
+        48..=59 | 85 | 86 | 115 => (1, 2),
+        60..=65 => (1, 1),
+        _ => return None,
+    })
+}
+
+/// The bytes of a level of `width` x `height` x `depth` texels in `format`
+/// at the least, wherever it lies: its rows of blocks with nothing between
+/// them. The card's own layout of a level may take more (its tiles), never
+/// less. `None`: [`texel_block`] does not know the format.
+#[cfg(any(test, feature = "diagnostics"))]
+fn level_bytes(format: i32, width: u64, height: u64, depth: u64) -> Option<u64> {
+    let (texels, bytes) = texel_block(format)?;
+    Some(width.max(1).div_ceil(texels) * bytes * height.max(1).div_ceil(texels) * depth.max(1))
+}
+
+/// What is wrong with a placement, by D3D12's rules for placed resources.
+#[cfg(any(test, feature = "diagnostics"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Misplaced {
+    /// The piece is shorter than the texture's allocation.
+    Short,
+    /// It does not start at a multiple of the allocation's alignment.
+    Unaligned,
+    /// It ends past its block.
+    PastBlock,
+}
+
+/// Whether `piece` is a right place for a texture whose allocation the host
+/// gives as `size` bytes at multiples of `align` (`GetResourceAllocationInfo`
+/// of the very description it is placed with): D3D12 has a placed resource
+/// take `size` bytes of its heap from its offset, which must be a multiple
+/// of `align`, and nothing outside them; where in those bytes a level lies
+/// is the host's alone, and no call tells it. So this is all there is to
+/// check of a piece's size, and all a piece must be.
+#[cfg(any(test, feature = "diagnostics"))]
+fn misplaced(piece: Piece, size: u64, align: u64) -> Option<Misplaced> {
+    if piece.len < size {
+        Some(Misplaced::Short)
+    } else if !piece.start.is_multiple_of(align.max(1)) {
+        Some(Misplaced::Unaligned)
+    } else if piece.start.checked_add(piece.len).is_none_or(|end| end > BLOCK) {
+        Some(Misplaced::PastBlock)
+    } else {
+        None
+    }
+}
+
+/// Whether a level of `level` bytes that begins `into` bytes into a piece of
+/// `len` ends past it.
+#[cfg(any(test, feature = "diagnostics"))]
+fn ends_past(into: u64, level: u64, len: u64) -> bool {
+    into.checked_add(level).is_none_or(|end| end > len)
+}
+
+/// Whether a descriptor's bytes are the card's own, with a texture's
+/// address in them as `crate::book::decode` reads it: on an AMD card under
+/// Windows's own D3D12. Under Wine the heap's memory is vkd3d-proton's own
+/// records, on any card, and on another vendor's the bits mean other
+/// things: an "address" decoded from either is none.
+#[cfg(any(test, feature = "diagnostics"))]
+fn descriptors_hold_addresses(vendor: Option<u32>, wine: bool) -> bool {
+    vendor == Some(0x1002) && !wine
+}
+
+/// Diagnostics: whether a pooled texture lies inside the piece it was
+/// placed in.
+///
+/// By D3D12's rules ([`misplaced`]): `size` and `align` are the host's
+/// allocation of the description the texture was placed with. Said loudly
+/// if the piece is not that; this is the pool's own sizing, on every card.
+///
+/// And by where the card reads, where a descriptor tells it
+/// ([`descriptors_hold_addresses`]; ported from Belobug/VIctory-Belobug-AMD
+/// c278f0d): a block's address is taken as the lowest of its textures'
 /// descriptor bases less their pieces' starts (a texture's first level may
-/// lie past its piece's start, never before it); a texture whose first level
-/// the card would read from past its piece's end is said loudly. (Ported
-/// from Belobug/VIctory-Belobug-AMD c278f0d.)
+/// lie past its piece's start, never before it); a texture whose first
+/// level ([`level_bytes`]: the least it can take) would end past its piece
+/// is said loudly.
+///
+/// It measured the first level by `GetCopyableFootprints`, and on every
+/// card. That is the layout of a copy of the level in a buffer: each row
+/// begins at a multiple of 256 bytes, so a level whose rows are shorter is
+/// counted larger than it is, up to more than the texture's whole
+/// allocation (16 texels of one byte by 1024 rows are 16 KiB in memory,
+/// 256 KiB as a copy, in an allocation of 64 KiB), and it says nothing of
+/// where the level lies in the card's memory. And under Wine, or on a card
+/// that is not AMD's, the base was not an address: the lines "the card
+/// reads a pooled texture's first level past the end of the piece" of the
+/// NVIDIA runs with device-removed data on (the only runs that keep the
+/// book this needs) measured vkd3d-proton's records, not the card.
 #[cfg(feature = "diagnostics")]
-fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piece) {
-    static BLOCKS: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piece, size: u64, align: u64) {
     static SAID: AtomicU64 = AtomicU64::new(0);
+    // SAFETY: a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    if let Some(what) = misplaced(piece, size, align) {
+        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 50 || n.is_power_of_two() {
+            tracing::error!(
+                times = n,
+                what = ?what,
+                piece_start = format_args!("{:#x}", piece.start),
+                piece_len = format_args!("{:#x}", piece.len),
+                allocation = format_args!("{size:#x}"),
+                alignment = format_args!("{align:#x}"),
+                width = desc.Width,
+                height = desc.Height,
+                levels = desc.MipLevels,
+                format = desc.Format.0,
+                "POOL: a pooled texture's piece is not the place the host's allocation of it asks for"
+            );
+        }
+    }
+    static CARDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let cards = *CARDS.get_or_init(|| {
+        let vendor = crate::host::made_host().and_then(|host| crate::indirect::vendor(&host.device));
+        descriptors_hold_addresses(vendor, crate::pipeline::on_wine())
+    });
+    if !cards {
+        return;
+    }
+    static BLOCKS: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
     let Some(base) = crate::book::address(texture) else { return };
     let Some(seen) = base.checked_sub(piece.start) else { return };
     let raw = heap.as_raw() as usize;
@@ -815,15 +940,12 @@ fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piec
         }
     };
     let into = base - block - piece.start;
-    // SAFETY: a live texture.
-    let desc = unsafe { texture.GetDesc() };
-    // The first level's bytes, as a copy would have them.
-    let mut level = 0u64;
-    if let Some(host) = crate::host::made_host() {
-        // SAFETY: plain query of a valid description.
-        unsafe { host.device.GetCopyableFootprints(&desc, 0, 1, 0, None, None, None, Some(&raw mut level)) };
-    }
-    if into + level > piece.len {
+    // The first level's bytes at the least, as they lie in memory.
+    let depth = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { u64::from(desc.DepthOrArraySize) } else { 1 };
+    let level = level_bytes(desc.Format.0, desc.Width, u64::from(desc.Height), depth);
+    if let Some(level) = level
+        && ends_past(into, level, piece.len)
+    {
         let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 50 || n.is_power_of_two() {
             tracing::error!(
@@ -831,13 +953,14 @@ fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piec
                 base = format_args!("{base:#x}"),
                 piece_start = format_args!("{:#x}", piece.start),
                 piece_len = format_args!("{:#x}", piece.len),
+                allocation = format_args!("{size:#x}"),
                 into = format_args!("{into:#x}"),
                 first_level_bytes = format_args!("{level:#x}"),
                 width = desc.Width,
                 height = desc.Height,
                 levels = desc.MipLevels,
                 format = desc.Format.0,
-                "POOL: the card reads a pooled texture's first level past the end of the piece it was placed in"
+                "POOL: by its descriptor's base, the card reads a pooled texture's first level past the end of the piece it was placed in"
             );
         }
     }
@@ -1043,7 +1166,7 @@ pub(crate) unsafe fn texture(
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
-                where_the_card_reads(&heap, &made, piece);
+                where_the_card_reads(&heap, &made, piece, info.SizeInBytes, info.Alignment.max(1));
                 crate::book::block(&heap, &made, piece.start, BLOCK);
                 crate::book::note(made.as_raw() as usize, || {
                     let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
@@ -1365,6 +1488,243 @@ mod tests {
             let checked = std::env::var_os("VICTORY_ACCEPTANCE").is_some_and(|v| v == "1");
             assert!(!checked || cfg!(debug_assertions) || ratio >= 5.0, "{kind:?}: {ratio:.2} times as fast, asked for 5");
         }
+    }
+
+    /// A seeded texture description: a format, its size and its levels.
+    #[derive(Clone, Copy, Debug)]
+    struct Seeded {
+        format: i32,
+        width: u64,
+        height: u64,
+        levels: u32,
+    }
+
+    /// The same sequence for a seed, on every machine.
+    fn xorshift(x: &mut u64) -> u64 {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *x
+    }
+
+    /// Descriptions over BC1, BC4, BC5, BC7 and plain formats of 1, 2, 4, 8
+    /// and 16 bytes a texel; widths and heights from 1 to 4096, many of them
+    /// no power of two and many narrow and tall; one level to the full chain.
+    fn seeded(n: usize) -> Vec<Seeded> {
+        const FORMATS: [i32; 10] = [71, 72, 80, 83, 98, 99, 61, 49, 28, 10];
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        (0..n)
+            .map(|_| {
+                let side = |r: u64| match r % 4 {
+                    0 => 1 << ((r >> 8) % 13),
+                    1 => 1 + (r >> 8) % 64,
+                    _ => 1 + (r >> 8) % 4096,
+                };
+                let (width, height) = (side(xorshift(&mut x)), side(xorshift(&mut x)));
+                let chain = 64 - width.max(height).leading_zeros();
+                let levels = match xorshift(&mut x) % 3 {
+                    0 => 1,
+                    1 => chain,
+                    r => 1 + (r >> 8) as u32 % chain,
+                };
+                Seeded { format: FORMATS[(xorshift(&mut x) % 10) as usize], width, height, levels }
+            })
+            .collect()
+    }
+
+    /// A reference for a texture's memory, written out the long way and
+    /// apart from [`level_bytes`]: every level's blocks counted row by row,
+    /// rows and levels packed with nothing between them. No card stores a
+    /// texture in less.
+    fn reference_bytes(d: Seeded) -> (u64, u64) {
+        let (texels, block): (u64, u64) = match d.format {
+            71 | 72 | 80 => (4, 8),
+            83 | 98 | 99 => (4, 16),
+            61 => (1, 1),
+            49 => (1, 2),
+            28 => (1, 4),
+            10 => (1, 8),
+            other => panic!("format {other}"),
+        };
+        let level = |i: u32| {
+            let (w, h) = ((d.width >> i).max(1), (d.height >> i).max(1));
+            let mut bytes = 0;
+            let mut row = 0;
+            while row < h {
+                bytes += w.div_ceil(texels) * block;
+                row += texels;
+            }
+            bytes
+        };
+        (level(0), (0..d.levels).map(level).sum())
+    }
+
+    /// A reference for the host's allocation of it (what
+    /// `GetResourceAllocationInfo` answers, at its tightest): its bytes up
+    /// to a multiple of the placement alignment, which is 4 KiB for a
+    /// texture whose first level is 64 KiB at most where `small` allows
+    /// it, else 64 KiB.
+    fn reference_allocation(d: Seeded, small: bool) -> (u64, u64) {
+        let (first, all) = reference_bytes(d);
+        let align = if small && first <= 64 << 10 { 4 << 10 } else { 64 << 10 };
+        (all.next_multiple_of(align), align)
+    }
+
+    /// The bytes of a copy of the first level in a buffer, as
+    /// `GetCopyableFootprints` counts them for one subresource from offset
+    /// 0: each row at a multiple of 256 bytes
+    /// (`D3D12_TEXTURE_DATA_PITCH_ALIGNMENT`), the last one not padded. What
+    /// the check of where the card reads measured the level by.
+    fn copy_bytes(d: Seeded) -> u64 {
+        let (texels, block) = texel_block(d.format).unwrap();
+        let (row, rows) = (d.width.div_ceil(texels) * block, d.height.div_ceil(texels));
+        (rows - 1) * row.next_multiple_of(256) + row
+    }
+
+    /// The first level's bytes are the reference's for every seeded
+    /// description, and known sizes are what they are.
+    #[test]
+    fn a_levels_bytes_are_the_references() {
+        let all = seeded(20_000);
+        for &d in &all {
+            assert_eq!(level_bytes(d.format, d.width, d.height, 1), Some(reference_bytes(d).0), "{d:?}");
+        }
+        // Not a narrow set: every format, small and large, narrow and tall.
+        for format in [71, 72, 80, 83, 98, 99, 61, 49, 28, 10] {
+            assert!(all.iter().filter(|d| d.format == format).count() > 1_000);
+        }
+        assert!(all.iter().any(|d| d.width <= 8 && d.height >= 2048));
+        // BC1 256x256: 64 rows of 64 blocks of 8 bytes. BC7 the same in 16.
+        assert_eq!(level_bytes(71, 256, 256, 1), Some(32 << 10));
+        assert_eq!(level_bytes(98, 256, 256, 1), Some(64 << 10));
+        // BC5 of 20x20: 5 by 5 blocks. Sizes that are no multiple of 4 end in a whole block.
+        assert_eq!(level_bytes(83, 20, 20, 1), Some(400));
+        assert_eq!(level_bytes(71, 1, 1, 1), Some(8));
+        assert_eq!(level_bytes(71, 5, 9, 1), Some(2 * 3 * 8));
+        assert_eq!(level_bytes(28, 100, 100, 1), Some(40_000));
+        assert_eq!(level_bytes(28, 16, 16, 8), Some(8 << 10), "a volume's slices");
+        assert_eq!(level_bytes(0, 16, 16, 1), None, "an unknown format is not measured");
+    }
+
+    /// A texture placed rightly (a piece of the host's allocation of it) is
+    /// never said to be read past its piece, where its first level begins at
+    /// the piece's start: over the seeded descriptions with a reference
+    /// allocation, at 4 KiB and at 64 KiB placement.
+    ///
+    /// Negative control, the measure the check used before: by the bytes of
+    /// a copy of the level in a buffer the same textures are said to be read
+    /// past their pieces, by hundreds, of every block-compressed format.
+    #[test]
+    fn a_rightly_placed_texture_is_not_said_to_be_read_past_its_piece() {
+        let all = seeded(20_000);
+        let (mut by_copy, mut by_copy_bc, mut narrower) = (0, [0; 100], 0);
+        for &d in &all {
+            let level = level_bytes(d.format, d.width, d.height, 1).unwrap();
+            let copy = copy_bytes(d);
+            // A copy's rows are padded, never cut: the same or more.
+            assert!(copy >= level, "{d:?}");
+            let (texels, block) = texel_block(d.format).unwrap();
+            let row = d.width.div_ceil(texels) * block;
+            assert_eq!(copy == level, row.is_multiple_of(256) || d.height <= texels, "{d:?}");
+            narrower += usize::from(copy > level);
+            for small in [false, true] {
+                let (size, _) = reference_allocation(d, small);
+                assert!(!ends_past(0, level, size), "{d:?}: {level} bytes in an allocation of {size}");
+                if ends_past(0, copy, size) {
+                    by_copy += 1;
+                    by_copy_bc[d.format as usize] += 1;
+                }
+            }
+        }
+        assert!(narrower > 5_000, "{narrower} levels with rows no multiple of 256 bytes");
+        assert!(by_copy > 500, "{by_copy} false alarms by the copy's bytes");
+        for format in [71, 72, 80, 83, 98, 99] {
+            assert!(by_copy_bc[format] > 20, "format {format}: {} false alarms", by_copy_bc[format]);
+        }
+        // Known ones. A strip of 4x4096 in BC7: 16 KiB in memory, in an
+        // allocation of 64 KiB (its 13 levels are 16 KiB and a little);
+        // as a copy 1023 rows of 256 bytes and one of 16.
+        let strip = Seeded { format: 98, width: 4, height: 4096, levels: 13 };
+        assert_eq!((reference_bytes(strip).0, copy_bytes(strip)), (16 << 10, 1023 * 256 + 16));
+        assert_eq!(reference_allocation(strip, false), (64 << 10, 64 << 10));
+        assert!(!ends_past(0, 16 << 10, 64 << 10) && ends_past(0, copy_bytes(strip), 64 << 10));
+        // And the texture of the two device losses the check was ported for
+        // (256x256, block-compressed, 7 levels, 0xa000 into a piece of
+        // 64 KiB by its descriptor, on an AMD card): its rows are 512 bytes,
+        // so both measures say the same of it. Unchanged.
+        let lost = Seeded { format: 71, width: 256, height: 256, levels: 7 };
+        assert_eq!(copy_bytes(lost), 32 << 10);
+        assert!(ends_past(0xa000, level_bytes(71, 256, 256, 1).unwrap(), 64 << 10));
+        assert!(!ends_past(0x8000, 32 << 10, 64 << 10));
+        assert!(ends_past(u64::MAX, 1, 64 << 10), "no wrap");
+    }
+
+    /// The pool's pieces are right places by D3D12's rules for every seeded
+    /// description: each piece cut for the reference allocation is as long
+    /// as it, starts at a multiple of its alignment and ends in its block,
+    /// and holds every byte of the texture; no two pieces overlap.
+    ///
+    /// Negative controls: a pool that cuts a piece for the first level
+    /// alone, one that cuts the allocation less its last 4 KiB, one that
+    /// cuts at any multiple of 4 KiB, and a piece that ends past its block
+    /// are each found out.
+    #[test]
+    fn the_pools_pieces_are_right_places_for_the_textures() {
+        let all = seeded(6_000);
+        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
+        let mut taken: Vec<Piece> = Vec::new();
+        let (mut short_first, mut short_cut, mut unaligned) = (0, 0, 0);
+        for (i, &d) in all.iter().enumerate() {
+            let (size, align) = reference_allocation(d, i % 2 == 0);
+            let (first, bytes) = reference_bytes(d);
+            let Some((piece, ..)) = pool.take(size, align, 0, || Some(0)) else {
+                // (Never pooled: more than half a block.)
+                assert!(size > BLOCK / 2, "{d:?}");
+                continue;
+            };
+            assert_eq!(misplaced(piece, size, align), None, "{d:?}");
+            assert!(piece.len >= bytes && !ends_past(0, first, piece.len), "{d:?}");
+            taken.push(piece);
+            // The broken pools.
+            let first_only = Piece { len: first.next_multiple_of(align), ..piece };
+            short_first += usize::from(misplaced(first_only, size, align) == Some(Misplaced::Short));
+            assert_eq!(misplaced(first_only, size, align).is_some(), first_only.len < size, "{d:?}");
+            let cut = Piece { len: size - (4 << 10), ..piece };
+            assert_eq!(misplaced(cut, size, align), Some(Misplaced::Short), "{d:?}");
+            short_cut += 1;
+            let off = Piece { start: piece.start + (4 << 10), ..piece };
+            let wrong = misplaced(off, size, align);
+            assert_eq!(wrong.is_some(), align > 4 << 10 || off.start + off.len > BLOCK, "{d:?}");
+            unaligned += usize::from(wrong == Some(Misplaced::Unaligned));
+        }
+        assert!(taken.len() > 5_000 && short_first > 1_000 && short_cut > 5_000 && unaligned > 1_000);
+        // No two overlap, block by block.
+        taken.sort_by_key(|p| (p.block, p.start));
+        for pair in taken.windows(2) {
+            assert!(pair[0].block != pair[1].block || pair[0].start + pair[0].len <= pair[1].start, "{pair:?}");
+        }
+        assert!(taken.iter().map(|p| p.block).max().unwrap() > 0, "more than a block of them");
+        // The fixed cases.
+        let piece = |start, len| Piece { block: 0, start, len };
+        assert_eq!(misplaced(piece(0x1_0000, 0x1_0000), 0x1_0000, 0x1_0000), None);
+        assert_eq!(misplaced(piece(0x1_0000, 0xf000), 0x1_0000, 0x1_0000), Some(Misplaced::Short));
+        assert_eq!(misplaced(piece(0x1000, 0x1_0000), 0x1_0000, 0x1_0000), Some(Misplaced::Unaligned));
+        assert_eq!(misplaced(piece(0x1000, 0x1_0000), 0x1_0000, 0x1000), None);
+        assert_eq!(misplaced(piece(BLOCK - 0x1000, 0x2000), 0x2000, 0x1000), Some(Misplaced::PastBlock));
+        assert_eq!(misplaced(piece(BLOCK - 0x2000, 0x2000), 0x2000, 0x1000), None);
+        assert_eq!(misplaced(piece(0x1000, 0x1000), 0x1000, 0), None, "no alignment asked");
+    }
+
+    /// The check by a descriptor's base is made only where a descriptor
+    /// holds the card's address: an AMD card under Windows's own D3D12.
+    #[test]
+    fn a_descriptors_base_is_an_address_on_amd_under_windows_alone() {
+        assert!(descriptors_hold_addresses(Some(0x1002), false));
+        assert!(!descriptors_hold_addresses(Some(0x1002), true), "vkd3d-proton's records");
+        assert!(!descriptors_hold_addresses(Some(0x10de), false));
+        assert!(!descriptors_hold_addresses(Some(0x10de), true));
+        assert!(!descriptors_hold_addresses(Some(0x8086), false));
+        assert!(!descriptors_hold_addresses(None, false));
     }
 
     #[test]

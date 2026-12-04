@@ -432,6 +432,14 @@ pub fn encode(record: &Record, out: &mut Vec<u8>) {
         } => {
             e.u32(chunk.0).u64(key.0).u32(frame).u8(why);
         }
+        Record::StandIn {
+            frame,
+            time_us,
+            cause,
+            shown_ms,
+        } => {
+            e.u32(frame).u64(time_us).u8(cause).u32(shown_ms);
+        }
         Record::Pass {
             frame,
             index,
@@ -714,6 +722,12 @@ pub fn decode(ty: u8, body: &[u8]) -> Option<Record> {
             key: d.key()?,
             frame: d.u32()?,
             why: d.u8()?,
+        },
+        17 => Record::StandIn {
+            frame: d.u32()?,
+            time_us: d.u64()?,
+            cause: d.u8()?,
+            shown_ms: d.u32()?,
         },
         20 => Record::Pass {
             frame: d.u32()?,
@@ -1081,6 +1095,12 @@ pub fn one_of_each() -> Vec<Record> {
             frame: 17,
             why: 1,
         },
+        Record::StandIn {
+            frame: 17,
+            time_us: 99_000_005,
+            cause: 7,
+            shown_ms: 2_500,
+        },
         Record::Pass {
             frame: 18,
             index: 4,
@@ -1188,7 +1208,7 @@ mod tests {
         assert_eq!(
             types,
             [
-                1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+                1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23, 24, 25, 26, 27, 28,
                 30
             ]
         );
@@ -1333,6 +1353,52 @@ mod tests {
         encode(&as_record(ReadBackWhy::LinkBack), &mut encoded);
         assert_eq!(encoded, read_back(3));
         assert_eq!((FORMAT_VERSION, RECORD_VERSION), (1, 1));
+    }
+
+    /// The stand-in record is a new type (17) and nothing else: its bytes are a header of type, record version
+    /// and length and a body of 17 bytes, written and read back as itself, with a cause this version has no
+    /// name for read as its number. A reader from before has no type 17 and skips it by that length, as this
+    /// one skips the same bytes under a type it does not know, reading the records around them. No version
+    /// changes.
+    #[test]
+    fn a_stand_in_record_is_a_new_type_a_reader_from_before_skips() {
+        let stand_in = |kind: u8, cause: u8| {
+            let mut bytes = vec![kind, 1, 17, 0];
+            bytes.extend_from_slice(&21u32.to_le_bytes());
+            bytes.extend_from_slice(&99_000_006u64.to_le_bytes());
+            bytes.push(cause);
+            bytes.extend_from_slice(&4_250u32.to_le_bytes());
+            bytes
+        };
+        let as_record = |cause: u8| Record::StandIn {
+            frame: 21,
+            time_us: 99_000_006,
+            cause,
+            shown_ms: 4_250,
+        };
+        let records = one_of_each();
+        for cause in [1, 14, 99] {
+            let mut encoded = Vec::new();
+            encode(&as_record(cause), &mut encoded);
+            assert_eq!(encoded, stand_in(17, cause));
+            let mut file = header().encode().to_vec();
+            encode(&records[0], &mut file);
+            file.extend(stand_in(17, cause));
+            encode(&records[2], &mut file);
+            let read = read_bytes(&file).unwrap();
+            assert_eq!(read.records, [records[0], as_record(cause), records[2]]);
+            assert_eq!((read.skipped, read.truncated), (0, 0));
+        }
+        // As a reader from before sees it: a type with no name.
+        let mut file = header().encode().to_vec();
+        encode(&records[0], &mut file);
+        file.extend(stand_in(200, 7));
+        encode(&records[2], &mut file);
+        let read = read_bytes(&file).unwrap();
+        assert_eq!(read.records, [records[0], records[2]]);
+        assert_eq!((read.skipped, read.truncated), (1, 0));
+        assert_eq!((FORMAT_VERSION, RECORD_VERSION), (1, 1));
+        assert_eq!(crate::STAND_IN_CAUSES.len(), 14);
     }
 
     /// A file cut at any byte gives every record that was whole before the cut, and says how much was left over.

@@ -11,6 +11,15 @@
 //! that show it and since when; here a word per slot, changed with atomics
 //! where the slot is changed anyway, and counts that are atomics. Nothing
 //! here changes what a slot shows.
+//!
+//! In a diagnostics build each slot also has its cause ([`Cause`]): the
+//! reason told finer, by where in the code the slot was left with the
+//! stand-in (which kind of view waits, why the pass over textures stopped
+//! before it, whether its memory never came or went again, whether the card
+//! was full or its copy was evicted). The slots that show the stand-in are
+//! counted by cause, with the age of the oldest of each, by a walk over the
+//! heaps' words once a window ([`scan`]); nothing is added to a draw's read
+//! of a slot, and a build without the feature has none of it.
 
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 
@@ -54,6 +63,109 @@ pub(crate) const WHYS: [Why; 7] = [
 pub(crate) const NAMES: [&str; 7] = [
     "waits", "away", "room", "upload", "lists", "refused", "stale",
 ];
+
+/// The cause a slot shows the stand-in by: its reason ([`Why`]) told finer,
+/// by the place in the code that left it so. Each belongs to one reason
+/// ([`CAUSE_REASON`]); a slot with no cause noted has its reason's first.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Cause {
+    /// [`Why::Waits`]: a view of a placed texture (the title's memory),
+    /// written into the slot and not looked at by the pass over textures
+    /// picked by index since: new, or behind more slots than a pass takes.
+    Queued = 1,
+    /// [`Why::Waits`]: a view of a texture object that has no host copy
+    /// yet: made when something first uses the texture.
+    Object,
+    /// [`Why::Waits`]: the pass took it and stopped before it, out of its
+    /// time.
+    PassTime,
+    /// [`Why::Waits`]: the same, out of the bytes a frame uploads.
+    PassBytes,
+    /// [`Why::Waits`]: the same, after it had held back as many slots as a
+    /// pass holds back for want of room on the card.
+    PassRoom,
+    /// [`Why::Waits`]: the same, memory refusing an upload (the PC's commit
+    /// reserve, a staging buffer or a block of the pool not to be had).
+    PassMemory,
+    /// [`Why::Away`]: the pass found none of its memory mapped (not
+    /// streamed in yet).
+    Unmapped,
+    /// [`Why::Away`]: it showed its texture, whose memory then went: the
+    /// view was let go.
+    Gone,
+    /// [`Why::Room`]: the pass held it back, the card having no room.
+    CardFull,
+    /// [`Why::Room`]: slot eviction let go of its host copy.
+    Evicted,
+    /// [`Why::Upload`].
+    Upload,
+    /// [`Why::Lists`].
+    Lists,
+    /// [`Why::Refused`]: the host made no view of it (its format, kind or
+    /// size is one no host copy is made of, or the copy could not be made).
+    Refused,
+    /// [`Why::Stale`].
+    Stale,
+}
+
+/// The causes' names, in columns and in the line, in the order of [`Cause`].
+pub(crate) const CAUSE_NAMES: [&str; 14] = [
+    "queued",
+    "object",
+    "pass_time",
+    "pass_bytes",
+    "pass_room",
+    "pass_memory",
+    "unmapped",
+    "gone",
+    "card_full",
+    "evicted",
+    "upload",
+    "lists",
+    "refused",
+    "stale",
+];
+
+/// The place in [`NAMES`] of each cause's reason.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+const CAUSE_REASON: [usize; 14] = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6];
+
+/// The place in [`CAUSE_NAMES`] of each reason's first cause: what a slot of
+/// that reason has when no finer one was noted.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+const FIRST_CAUSE: [usize; 7] = [
+    Cause::Queued as usize - 1,
+    Cause::Unmapped as usize - 1,
+    Cause::CardFull as usize - 1,
+    Cause::Upload as usize - 1,
+    Cause::Lists as usize - 1,
+    Cause::Refused as usize - 1,
+    Cause::Stale as usize - 1,
+];
+
+/// The place in [`CAUSE_NAMES`] of the cause of a slot whose word is `word`
+/// (not 0) and whose noted cause is `noted` (a [`Cause`] as a number, or 0):
+/// the noted one if it is one of the word's reason, else that reason's first
+/// (a cause noted for a reason the slot has left says nothing of it).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn cause_of(word: u32, noted: u8) -> usize {
+    let reason = place(word);
+    match usize::from(noted).checked_sub(1) {
+        Some(cause) if CAUSE_REASON.get(cause) == Some(&reason) => cause,
+        _ => FIRST_CAUSE[reason],
+    }
+}
+
+/// The slots that show the stand-in at one moment, by cause
+/// ([`CAUSE_NAMES`]), and how long the oldest of each has shown it, ms
+/// ([`scan`]). All zeros in a build without the diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Causes {
+    pub(crate) slots: [u64; 14],
+    pub(crate) oldest_ms: [u64; 14],
+}
 
 /// A slot's word: 0 if it does not show the stand-in; else its reason in
 /// the top three bits and when it began to show it, in ms, in the low
@@ -110,6 +222,12 @@ impl Counts {
         }
     }
 
+    /// Whether a slot shows the stand-in now (seven loads).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn any_showing(&self) -> bool {
+        self.showing.iter().any(|n| n.load(Relaxed) > 0)
+    }
+
     /// A slot of reason `from` now has `to` (`None`: not shown).
     fn moved(&self, from: Option<usize>, to: Option<usize>) {
         if from == to {
@@ -143,14 +261,128 @@ pub(crate) struct Taken {
 pub(crate) struct Slots {
     words: Box<[AtomicU32]>,
     counts: &'static Counts,
+    /// Each slot's noted cause ([`Cause`] as a number; 0: none noted), read
+    /// with its word by [`cause_of`].
+    #[cfg(feature = "diagnostics")]
+    causes: Box<[std::sync::atomic::AtomicU8]>,
+}
+
+/// The words and causes of a heap's slots, for [`scan`]: where the boxes of
+/// a [`Slots`] lie (they stay there when it is moved), and its counts.
+#[cfg(feature = "diagnostics")]
+struct Listed {
+    words: *const AtomicU32,
+    causes: *const std::sync::atomic::AtomicU8,
+    n: usize,
+    counts: *const Counts,
+}
+
+// SAFETY: addresses of atomics, read under [`LISTED`]'s lock only, which a
+// `Slots` takes to leave the list before its boxes are freed.
+#[cfg(feature = "diagnostics")]
+unsafe impl Send for Listed {}
+
+/// Every heap's slots alive ([`Slots::new`] to its drop).
+#[cfg(feature = "diagnostics")]
+static LISTED: std::sync::Mutex<Vec<Listed>> = std::sync::Mutex::new(Vec::new());
+
+/// The slots counted in `counts` that show the stand-in at `now` (ms), by
+/// cause, and the age of the oldest of each: a walk over every heap's
+/// words, for once a window of the frame log (a load a slot; a million
+/// slots are 4 MB read).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn scan(counts: &'static Counts, now: u64) -> Causes {
+    let mut out = Causes::default();
+    let listed = LISTED.lock().unwrap_or_else(|e| e.into_inner());
+    for heap in listed.iter().filter(|heap| std::ptr::eq(heap.counts, counts)) {
+        // SAFETY: the boxes of a `Slots` that is alive: it leaves the list,
+        // under the lock held here, before they are freed.
+        let (words, causes) = unsafe {
+            (std::slice::from_raw_parts(heap.words, heap.n), std::slice::from_raw_parts(heap.causes, heap.n))
+        };
+        for (word, noted) in words.iter().zip(causes) {
+            let word = word.load(Relaxed);
+            if word != 0 {
+                let cause = cause_of(word, noted.load(Relaxed));
+                out.slots[cause] += 1;
+                out.oldest_ms[cause] = out.oldest_ms[cause].max(age(word, now));
+            }
+        }
+    }
+    out
+}
+
+/// [`scan`] of all view heaps' title slots, if `taken` says any shows the
+/// stand-in (else, and without the diagnostics, zeros and no walk).
+pub(crate) fn causes(taken: &Taken, now: impl FnOnce() -> u64) -> Causes {
+    #[cfg(feature = "diagnostics")]
+    if taken.showing.iter().any(|&n| n != 0) {
+        return scan(&COUNTS, now());
+    }
+    let _ = (taken, now);
+    Causes::default()
 }
 
 impl Slots {
     /// For `n` title slots (none of a sampler heap).
     pub(crate) fn new(n: usize, counts: &'static Counts) -> Slots {
-        Slots {
+        let slots = Slots {
             words: (0..n).map(|_| AtomicU32::new(0)).collect(),
             counts,
+            #[cfg(feature = "diagnostics")]
+            causes: (0..n).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
+        };
+        #[cfg(feature = "diagnostics")]
+        if n != 0 {
+            LISTED.lock().unwrap_or_else(|e| e.into_inner()).push(Listed {
+                words: slots.words.as_ptr(),
+                causes: slots.causes.as_ptr(),
+                n,
+                counts,
+            });
+        }
+        slots
+    }
+
+    /// A slot's reason was `old`'s (0: it did not show the stand-in) and is
+    /// the one at `to` in [`NAMES`] now: a cause noted for another reason
+    /// is forgotten; one of the same reason stays (a slot whose memory went
+    /// is told "away" at every look after, and is still one that went).
+    #[cfg(feature = "diagnostics")]
+    fn reason_is(&self, index: u32, old: u32, to: usize) {
+        if (old == 0 || place(old) != to)
+            && let Some(noted) = self.causes.get(index as usize)
+        {
+            noted.store(0, Relaxed);
+        }
+    }
+
+    /// Slot `index` shows the stand-in by `cause`, if it shows it by that
+    /// cause's reason (else nothing: a cause is noted right after its
+    /// reason was given or told, and the slot may have changed since).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn cause(&self, index: u32, cause: Cause) {
+        let (Some(at), Some(noted)) = (self.words.get(index as usize), self.causes.get(index as usize)) else {
+            return;
+        };
+        let word = at.load(Relaxed);
+        if word != 0 && place(word) == CAUSE_REASON[cause as usize - 1] {
+            noted.store(cause as u8, Relaxed);
+        }
+    }
+
+    /// The pass over textures picked by index took slot `index` and stopped
+    /// before it, by `cause` (one of the pass's): noted of a slot that waits
+    /// ([`Why::Waits`]) with no cause but the queue's or a pass's (a texture
+    /// object that waits for its first use is not the pass's to make).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn cut(&self, index: u32, cause: Cause) {
+        let (Some(at), Some(noted)) = (self.words.get(index as usize), self.causes.get(index as usize)) else {
+            return;
+        };
+        let word = at.load(Relaxed);
+        if word != 0 && place(word) == 0 && noted.load(Relaxed) != Cause::Object as u8 {
+            noted.store(cause as u8, Relaxed);
         }
     }
 
@@ -164,6 +396,8 @@ impl Slots {
         let Ok(old) = at.fetch_update(Relaxed, Relaxed, to) else {
             return;
         };
+        #[cfg(feature = "diagnostics")]
+        self.reason_is(index, old, why as usize - 1);
         self.counts
             .moved((old != 0).then(|| place(old)), Some(why as usize - 1));
     }
@@ -186,6 +420,8 @@ impl Slots {
         else {
             return;
         };
+        #[cfg(feature = "diagnostics")]
+        self.reason_is(index, old, why as usize - 1);
         self.counts.moved(Some(place(old)), Some(why as usize - 1));
         self.counts.longest.fetch_max(age(old, now()), Relaxed);
     }
@@ -203,7 +439,18 @@ impl Slots {
         let old = at.swap(0, Relaxed);
         if old != 0 {
             self.counts.moved(Some(place(old)), None);
+            #[cfg(not(feature = "diagnostics"))]
             self.counts.longest.fetch_max(age(old, now()), Relaxed);
+            // And for the harness: by which cause it had shown it at its
+            // end, and for how long.
+            #[cfg(feature = "diagnostics")]
+            {
+                let shown = age(old, now());
+                self.counts.longest.fetch_max(shown, Relaxed);
+                if let Some(noted) = self.causes.get(index as usize) {
+                    crate::re_mem::stood_in(cause_of(old, noted.load(Relaxed)), shown);
+                }
+            }
         }
     }
 
@@ -230,9 +477,26 @@ impl Slots {
     }
 }
 
+#[cfg(all(test, feature = "diagnostics"))]
+impl Slots {
+    /// The name of the cause slot `index` shows the stand-in by; `None`:
+    /// it does not show it.
+    pub(crate) fn cause_now(&self, index: u32) -> Option<&'static str> {
+        let word = self.words.get(index as usize)?.load(Relaxed);
+        (word != 0).then(|| CAUSE_NAMES[cause_of(word, self.causes[index as usize].load(Relaxed))])
+    }
+}
+
 impl Drop for Slots {
     /// A heap that goes takes its slots out of the counts.
     fn drop(&mut self) {
+        // (Out of the list before the boxes go: [`scan`] reads them under
+        // this lock.)
+        #[cfg(feature = "diagnostics")]
+        LISTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|heap| !std::ptr::eq(heap.words, self.words.as_ptr()));
         for at in &self.words {
             let w = at.load(Relaxed);
             if w != 0 {
@@ -266,6 +530,22 @@ pub(crate) fn line(t: &Taken, frames: f64) {
         t.longest_ms,
         by(&t.showing, &|n| n.to_string()),
     );
+}
+
+/// The line of the slots that show the stand-in by cause, with the oldest
+/// of each, if any does (a diagnostics build's: [`causes`]).
+pub(crate) fn causes_line(c: &Causes) {
+    if c.slots.iter().all(|&n| n == 0) {
+        return;
+    }
+    let by = CAUSE_NAMES
+        .iter()
+        .zip(c.slots.iter().zip(&c.oldest_ms))
+        .filter(|(_, (n, _))| **n != 0)
+        .map(|(name, (n, ms))| format!("{name} {n} (the oldest {ms} ms)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    tracing::info!("stand-ins by cause, the slots that show it now: {by}");
 }
 
 #[cfg(test)]
@@ -498,5 +778,358 @@ mod tests {
         slots.cleared(2, || start + 30);
         let t = counts.take();
         assert_eq!((t.longest_ms, t.showing), (30, [0, 0, 0, 1, 0, 0, 0]));
+    }
+
+    /// The slots as they were before causes were noted: `given`, `told`,
+    /// `cleared` and `read` word for word as they stood, on words and
+    /// counts of their own.
+    #[cfg(feature = "diagnostics")]
+    struct Before {
+        words: Box<[AtomicU32]>,
+        counts: &'static Counts,
+    }
+
+    #[cfg(feature = "diagnostics")]
+    impl Before {
+        fn given(&self, index: u32, why: Why, now: u64) {
+            let Some(at) = self.words.get(index as usize) else {
+                return;
+            };
+            let to = |old: u32| Some(word(why, if old == 0 { now as u32 } else { old }));
+            let Ok(old) = at.fetch_update(Relaxed, Relaxed, to) else {
+                return;
+            };
+            self.counts
+                .moved((old != 0).then(|| place(old)), Some(why as usize - 1));
+        }
+
+        fn told(&self, index: u32, why: Why, now: impl FnOnce() -> u64) {
+            let Some(at) = self.words.get(index as usize) else {
+                return;
+            };
+            let Ok(old) = at.fetch_update(Relaxed, Relaxed, |old| (old != 0).then(|| word(why, old)))
+            else {
+                return;
+            };
+            self.counts.moved(Some(place(old)), Some(why as usize - 1));
+            self.counts.longest.fetch_max(age(old, now()), Relaxed);
+        }
+
+        fn cleared(&self, index: u32, now: impl FnOnce() -> u64) {
+            let Some(at) = self.words.get(index as usize) else {
+                return;
+            };
+            if at.load(Relaxed) == 0 {
+                return;
+            }
+            let old = at.swap(0, Relaxed);
+            if old != 0 {
+                self.counts.moved(Some(place(old)), None);
+                self.counts.longest.fetch_max(age(old, now()), Relaxed);
+            }
+        }
+
+        fn read(&self, index: u32, now: impl FnOnce() -> u64) {
+            let Some(at) = self.words.get(index as usize) else {
+                return;
+            };
+            let w = at.load(Relaxed);
+            if w == 0 {
+                return;
+            }
+            self.counts.reads[place(w)].fetch_add(1, Relaxed);
+            self.counts.longest.fetch_max(age(w, now()), Relaxed);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    const CAUSES: [Cause; 14] = [
+        Cause::Queued,
+        Cause::Object,
+        Cause::PassTime,
+        Cause::PassBytes,
+        Cause::PassRoom,
+        Cause::PassMemory,
+        Cause::Unmapped,
+        Cause::Gone,
+        Cause::CardFull,
+        Cause::Evicted,
+        Cause::Upload,
+        Cause::Lists,
+        Cause::Refused,
+        Cause::Stale,
+    ];
+
+    /// The tables of causes agree with each other and with the reasons:
+    /// every cause is at its number's place, each reason's first cause is
+    /// one of that reason, and every reason has one.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_causes_tables_agree() {
+        for (i, cause) in CAUSES.iter().enumerate() {
+            assert_eq!(*cause as usize, i + 1);
+        }
+        for (reason, &first) in FIRST_CAUSE.iter().enumerate() {
+            assert_eq!(CAUSE_REASON[first], reason);
+            assert_eq!(CAUSE_REASON.iter().position(|&r| r == reason), Some(first));
+            // No cause noted, and one noted of another reason: the first.
+            let w = word(WHYS[reason], 5);
+            assert_eq!(cause_of(w, 0), first);
+            assert_eq!(cause_of(w, 200), first);
+            for (cause, &of) in CAUSE_REASON.iter().enumerate() {
+                assert_eq!(cause_of(w, cause as u8 + 1), if of == reason { cause } else { first });
+            }
+        }
+        // The names: the reasons' own where a reason has one cause.
+        assert_eq!(CAUSE_NAMES[10..], NAMES[3..]);
+    }
+
+    /// With causes noted, the words and the counts are what they were
+    /// before: the same seeded events on the slots and on a copy of the old
+    /// code (which hears nothing of causes) leave every word and every take
+    /// the same, at every step.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_words_and_counts_are_the_old_codes() {
+        let mut takes = 0;
+        for seed in 1..=20u64 {
+            let n = 12;
+            let slots = Slots::new(n, counts());
+            let before = Before { words: (0..n).map(|_| AtomicU32::new(0)).collect(), counts: counts() };
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut now = u64::from(SINCE) - 2_000 + rng.below(1_000);
+            for step in 0..5_000 {
+                now += if rng.below(20) == 0 { 5_000 + rng.below(100_000) } else { rng.below(40) };
+                let index = rng.below(n as u64 + 1) as u32;
+                let why = WHYS[rng.below(7) as usize];
+                let cause = CAUSES[rng.below(14) as usize];
+                match rng.below(12) {
+                    0 | 1 => {
+                        slots.given(index, why, now);
+                        before.given(index, why, now);
+                    }
+                    2 => {
+                        slots.told(index, why, || now);
+                        before.told(index, why, || now);
+                    }
+                    3 | 4 => {
+                        slots.cleared(index, || now);
+                        before.cleared(index, || now);
+                    }
+                    5..=7 => {
+                        slots.read(index, || now);
+                        before.read(index, || now);
+                    }
+                    8 | 9 => slots.cause(index, cause),
+                    10 => slots.cut(index, cause),
+                    _ => {
+                        assert_eq!(slots.counts.take(), before.counts.take(), "seed {seed} step {step}");
+                        takes += 1;
+                    }
+                }
+                let words = |w: &[AtomicU32]| w.iter().map(|w| w.load(Relaxed)).collect::<Vec<_>>();
+                assert_eq!(words(&slots.words), words(&before.words), "seed {seed} step {step}");
+            }
+            assert_eq!(slots.counts.take(), before.counts.take(), "seed {seed}");
+        }
+        assert!(takes > 1_000, "{takes} takes compared");
+    }
+
+    #[cfg(feature = "diagnostics")]
+    type Cut = dyn Fn(&Slots, u32, Cause);
+
+    /// A seeded run of events on two heaps' slots, with causes noted as the
+    /// layer notes them, against a model that keeps for each slot its
+    /// reason, since when, and the cause noted of that reason (none: the
+    /// reason's first): after every step [`scan`] gives the model's slots by
+    /// cause and the model's oldest of each. Returns how many causes had a
+    /// slot at some step, and the oldest age seen.
+    #[cfg(feature = "diagnostics")]
+    fn run_causes(seed: u64, steps: usize, given: &Given, cut: &Cut) -> Result<(usize, u64), String> {
+        let counts = counts();
+        let n = 9usize;
+        let heaps = [Slots::new(n, counts), Slots::new(n, counts)];
+        // (reason, since, the cause noted)
+        let mut model: Vec<Option<(usize, u64, Option<usize>)>> = vec![None; 2 * n];
+        let mut rng = Rng(seed);
+        let mut now = u64::from(SINCE) - 2_000 + rng.below(1_000);
+        let (mut seen, mut oldest) = ([false; 14], 0);
+        for step in 0..steps {
+            now += match rng.below(20) {
+                0 => 5_000 + rng.below(100_000),
+                1..=10 => 0,
+                _ => rng.below(40),
+            };
+            let heap = rng.below(2) as usize;
+            let index = rng.below(n as u64 + 1) as usize;
+            let why = rng.below(7) as usize;
+            // Mostly a cause of the slot's own reason, as the layer notes
+            // them; now and then any.
+            let at = (index < n).then(|| heap * n + index);
+            let own = at.and_then(|at| model[at]).map(|(reason, ..)| reason);
+            let cause = match own {
+                Some(reason) if rng.below(4) != 0 => {
+                    let of: Vec<usize> = (0..14).filter(|&c| CAUSE_REASON[c] == reason).collect();
+                    of[rng.below(of.len() as u64) as usize]
+                }
+                _ => rng.below(14) as usize,
+            };
+            let slots = &heaps[heap];
+            match rng.below(10) {
+                0 | 1 => {
+                    given(slots, index as u32, WHYS[why], now);
+                    if let Some(at) = at {
+                        model[at] = Some(match model[at] {
+                            Some((reason, since, noted)) => (why, since, noted.filter(|_| reason == why)),
+                            None => (why, now, None),
+                        });
+                    }
+                }
+                2 => {
+                    slots.told(index as u32, WHYS[why], || now);
+                    if let Some((reason, since, noted)) = at.and_then(|at| model[at]) {
+                        model[at.unwrap()] = Some((why, since, noted.filter(|_| reason == why)));
+                    }
+                }
+                3 => {
+                    slots.cleared(index as u32, || now);
+                    if let Some(at) = at {
+                        model[at] = None;
+                    }
+                }
+                4..=6 => {
+                    slots.cause(index as u32, CAUSES[cause]);
+                    if let Some((reason, since, _)) = at.and_then(|at| model[at])
+                        && CAUSE_REASON[cause] == reason
+                    {
+                        model[at.unwrap()] = Some((reason, since, Some(cause)));
+                    }
+                }
+                _ => {
+                    // (Of the pass's own causes: the slots it stopped before.)
+                    let cause = 2 + rng.below(4) as usize;
+                    cut(slots, index as u32, CAUSES[cause]);
+                    if let Some((0, since, noted)) = at.and_then(|at| model[at])
+                        && noted != Some(Cause::Object as usize - 1)
+                    {
+                        model[at.unwrap()] = Some((0, since, Some(cause)));
+                    }
+                }
+            }
+            let mut want = Causes::default();
+            for (reason, since, noted) in model.iter().flatten() {
+                let cause = noted.unwrap_or(FIRST_CAUSE[*reason]);
+                want.slots[cause] += 1;
+                want.oldest_ms[cause] = want.oldest_ms[cause].max(now - since);
+            }
+            let got = scan(counts, now);
+            if got != want {
+                return Err(format!("seed {seed} step {step}: scanned {got:?}, the model {want:?}"));
+            }
+            for (seen, &n) in seen.iter_mut().zip(&got.slots) {
+                *seen |= n != 0;
+            }
+            oldest = oldest.max(got.oldest_ms.into_iter().max().unwrap_or(0));
+        }
+        // A heap gone is not walked any more.
+        let [first, second] = heaps;
+        drop(first);
+        let left: u64 = model[n..].iter().flatten().count() as u64;
+        if scan(counts, now).slots.iter().sum::<u64>() != left {
+            return Err(format!("seed {seed}: a heap gone is still scanned"));
+        }
+        drop(second);
+        if scan(counts, now) != Causes::default() {
+            return Err(format!("seed {seed}: heaps gone are still scanned"));
+        }
+        Ok((seen.iter().filter(|s| **s).count(), oldest))
+    }
+
+    /// The slots by cause and the oldest of each are a seeded model's, at
+    /// every step of thousands, over many seeds; every cause had its slots.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_causes_are_the_models() {
+        for seed in 1..=30u64 {
+            let (causes, oldest) = run_causes(
+                seed.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                4_000,
+                &|s, i, w, now| s.given(i, w, now),
+                &|s, i, c| s.cut(i, c),
+            )
+            .unwrap();
+            assert!(causes == 14 && oldest > 5_000, "seed {seed}: {causes} causes, the oldest {oldest} ms");
+        }
+    }
+
+    /// Negative controls: slots that keep a cause noted for a reason they
+    /// have left (found again when they come back to it), and a pass that
+    /// notes its cause of a texture object's slot, fail the same comparison.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_cause_kept_past_its_reason_and_a_cut_of_an_object_fail_the_model() {
+        let seeds = || (1..=10u64).map(|seed| seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let keeps: &Given = &|s, i, w, now| {
+            let noted = s.causes.get(i as usize).map(|c| c.load(Relaxed));
+            s.given(i, w, now);
+            if let (Some(at), Some(noted)) = (s.causes.get(i as usize), noted) {
+                at.store(noted, Relaxed);
+            }
+        };
+        let failed = seeds().filter(|&seed| run_causes(seed, 4_000, keeps, &|s, i, c| s.cut(i, c)).is_err()).count();
+        assert_eq!(failed, 10);
+        let any: &Cut = &|s, i, c| {
+            if s.of(i).is_some_and(|(why, _)| why == Why::Waits) {
+                s.causes[i as usize].store(c as u8, Relaxed);
+            }
+        };
+        let failed =
+            seeds().filter(|&seed| run_causes(seed, 4_000, &|s, i, w, now| s.given(i, w, now), any).is_err()).count();
+        assert_eq!(failed, 10);
+    }
+
+    /// The fixed cases of causes: the reason's first with none noted; one
+    /// noted stays while the reason does and goes with it; a cause of
+    /// another reason is not noted; `causes` walks only when a slot shows
+    /// the stand-in.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn fixed_cases_of_causes() {
+        let counts = counts();
+        let slots = Slots::new(4, counts);
+        let by = |now: u64| {
+            let c = scan(counts, now);
+            CAUSE_NAMES
+                .iter()
+                .zip(c.slots.iter().zip(&c.oldest_ms))
+                .filter(|(_, (n, _))| **n != 0)
+                .map(|(name, (n, ms))| (*name, *n, *ms))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(by(50), []);
+        slots.given(0, Why::Waits, 100);
+        slots.given(1, Why::Waits, 150);
+        assert_eq!(by(200), [("queued", 2, 100)]);
+        slots.cause(1, Cause::Object);
+        slots.cause(0, Cause::Gone); // not its reason's
+        slots.cut(0, Cause::PassTime);
+        slots.cut(1, Cause::PassTime); // an object's: not the pass's
+        slots.cut(2, Cause::PassTime); // shows no stand-in
+        assert_eq!(by(200), [("object", 1, 50), ("pass_time", 1, 100)]);
+        // Found away, let go, told away again: still one that went.
+        slots.told(0, Why::Away, || 300);
+        assert_eq!(by(300), [("object", 1, 150), ("unmapped", 1, 200)]);
+        slots.cause(0, Cause::Gone);
+        slots.told(0, Why::Away, || 400);
+        assert_eq!(by(400), [("object", 1, 250), ("gone", 1, 300)]);
+        // Given another reason and the first again: the cause is forgotten.
+        slots.given(0, Why::Room, 500);
+        slots.given(0, Why::Away, 600);
+        assert_eq!(by(600), [("object", 1, 450), ("unmapped", 1, 500)]);
+        slots.cleared(1, || 700);
+        slots.given(1, Why::Waits, 700);
+        assert_eq!(by(800), [("queued", 1, 100), ("unmapped", 1, 700)]);
+        // `causes`: nothing showing it, nothing walked (the clock not asked).
+        assert_eq!(causes(&Taken::default(), || unreachable!("no walk")), Causes::default());
     }
 }
