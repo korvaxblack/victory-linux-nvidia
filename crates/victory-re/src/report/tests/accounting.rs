@@ -137,7 +137,7 @@ fn a_per_frame_figure_is_over_the_in_world_frames() {
         (ledger::processor(&data).mechanisms[0], data.world_frames),
         (4_000_000, 2)
     );
-    let wrong = Data::read(&inputs, Reading { every_frame: true });
+    let wrong = Data::read(&inputs, Reading { every_frame: true, ..Reading::default() });
     assert_eq!(
         (ledger::processor(&wrong).mechanisms[0], wrong.world_frames),
         (54_000_000, 100)
@@ -218,5 +218,155 @@ fn a_declared_span_is_not_link_traffic() {
     assert_eq!(ranked.len(), 1);
     assert!(ranked[0].what.starts_with("defer the read-back"), "{ranked:?}");
     assert_eq!((ranked[0].link_up, ranked[0].span_back, ranked[0].score), (0, 4 << 20, 1.0));
+}
+
+/// Defect 3. The memory ledger counts bytes a chunk holds itself, once: physical pages and committed private
+/// memory. A reservation, and a range physical pages are mapped into, hold none of their own (the range's
+/// bytes are the pages'); a chunk inside another adds nothing. Here the title holds 4 GiB of physical pages
+/// shown through a 16 GiB range (mapped as it is made, remapped later), a 2 GiB commit in an 8 GiB
+/// reservation, and a heap with a placed buffer in the commit: 6 GiB, not 16 + 8 + 4 (or more).
+#[test]
+fn memory_is_the_bytes_a_chunk_holds_itself_not_address_space() {
+    const COMMIT: u32 = 0x1000;
+    const RESERVE: u32 = 0x2000;
+    let mut r = frames(0, 4, 2000);
+    let map = |frame, source| Record::Map {
+        chunk: ChunkId(2),
+        frame,
+        kind: MapKind::Map,
+        address: 0,
+        length: 4 * GIB,
+        source: ChunkId(source),
+        count: 1,
+    };
+    r.extend([
+        chunk_of(1, 0xA1, 4 * GIB, 0, Entry::PhysicalPages, 0),
+        // The range the pages are shown in: the title asks for it committed, and maps the pages over it.
+        chunk_of(2, 0xA2, 16 * GIB, 0, Entry::VirtualAlloc, COMMIT | RESERVE),
+        map(0, 1),
+        map(2, 1),
+        chunk_of(3, 0xA3, 8 * GIB, 0, Entry::VirtualAlloc, RESERVE),
+        chunk_of(4, 0xA4, 2 * GIB, 3, Entry::VirtualAlloc, COMMIT),
+        chunk_of(5, 0xA5, GIB, 4, Entry::Heap, 0),
+        chunk_of(6, 0xA6, GIB / 2, 5, Entry::Placed, 0),
+        // The card reads the range and the placed buffer; each has a copy on the card.
+        made(2, 0, CopyPlace::CardCopy, GIB),
+        made(6, 0, CopyPlace::CardCopy, GIB / 2),
+        access(2, 1, |a| (a.cpu_written_bytes, a.sent_bytes) = (4096, 4096)),
+        access(6, 1, |a| (a.cpu_written_bytes, a.sent_bytes) = (4096, 4096)),
+    ]);
+    let inputs = of(vec![scene("a.vre", "play", r)]);
+    let data = Data::new(&inputs);
+    let memory = ledger::memory(&data);
+    assert_eq!(memory.pc_today, 6 * GIB, "PC memory today: the pages and the commit");
+    assert_eq!(memory.card_today, GIB + GIB / 2);
+    // Area by area: the bytes it holds itself, and its address span.
+    let held = |key: u64| {
+        let row = memory.rows.iter().find(|r| r.area == Some(ContextKey(key))).unwrap();
+        (row.held.own, row.held.span)
+    };
+    assert_eq!(held(0xA1), (4 * GIB, 4 * GIB), "the pages");
+    assert_eq!(held(0xA2), (0, 16 * GIB), "the range that shows them");
+    assert_eq!(held(0xA3), (0, 8 * GIB), "the reservation");
+    assert_eq!(held(0xA4), (2 * GIB, 2 * GIB), "the commit in it");
+    assert_eq!(held(0xA5), (0, GIB), "the heap in the commit");
+    assert_eq!(held(0xA6), (0, GIB / 2), "the buffer in the heap");
+    // The range is class 3 (written, read by the card, remapped). Its target keeps its card copy and moves no
+    // address space onto the card; the pages stay in their own row. Nothing is stored that is not held today.
+    let range = memory.rows.iter().find(|r| r.area == Some(ContextKey(0xA2))).unwrap();
+    assert_eq!(range.class, Class::CpuWritesCardReadsRemapped);
+    assert_eq!((range.pc_today, range.pc_target, range.card_today, range.card_target), (0, 0, GIB, GIB));
+    assert_eq!((memory.pc_target, memory.card_target), (6 * GIB, GIB + GIB / 2));
+    // The wrong reading (every chunk that lies in no other holds its range): 4 + 16 + 8 GiB of "PC memory",
+    // and a target that puts the range's 16 GiB of address space on the card.
+    let wrong = Data::read(&inputs, Reading { address_space: true, ..Reading::default() });
+    let counted = ledger::memory(&wrong);
+    assert_eq!((counted.pc_today, counted.card_target), (28 * GIB, 16 * GIB + GIB / 2));
+    let doc = build(&inputs);
+    let totals = table_of(&doc, "The memory ledger", "Totals");
+    assert_eq!(cell(&totals, "PC memory", "Today"), "6.00 GiB (d)");
+    assert_eq!(cell(&totals, "Card memory", "Stored-once target"), "1.50 GiB");
+    let rows = table_of(&doc, "The memory ledger", "Copies of each byte");
+    assert_eq!(cell(&rows, "00000000000000a2", "Own bytes"), "0 B");
+    assert_eq!(cell(&rows, "00000000000000a2", "Address span"), "16.00 GiB");
+}
+
+/// Defect 3, the model's controls: a chunk that holds bytes of its own is counted when its parent is a plain
+/// reservation, and is not when its parent already holds them (the same range committed again).
+#[test]
+fn a_commit_counts_once() {
+    const COMMIT: u32 = 0x1000;
+    const RESERVE: u32 = 0x2000;
+    let mut r = frames(0, 2, 2000);
+    r.extend([
+        chunk_of(1, 0xB1, 8 * GIB, 0, Entry::VirtualAlloc, RESERVE),
+        chunk_of(2, 0xB2, GIB, 1, Entry::VirtualAlloc, COMMIT),
+        // The same range committed again: nothing new is held.
+        chunk_of(3, 0xB2, GIB, 2, Entry::VirtualAlloc, COMMIT),
+        chunk_of(4, 0xB4, 3 * GIB, 0, Entry::VirtualAlloc, COMMIT | RESERVE),
+    ]);
+    let inputs = of(vec![scene("a.vre", "play", r)]);
+    let memory = ledger::memory(&Data::new(&inputs));
+    assert_eq!(memory.pc_today, 4 * GIB);
+}
+
+/// The audit's finding of the same kind. The layer attributes an access to the innermost chunk at the address,
+/// and a host copy to the chunk at the copy's start: a heap whose buffers the card reads gets the copy's
+/// bytes and no Access record, so its key is class 5, "not read by the card". The report must not take that
+/// as "the card does not use it": no step frees its card copy, and it is not listed as held without use.
+/// Physical pages likewise: no access can name them, and they are used through the ranges that show them. A
+/// class 5 area with nothing inside it keeps its step.
+#[test]
+fn an_area_used_through_others_is_not_unused() {
+    let mut r = frames(0, 4, 2000);
+    r.extend([
+        chunk_of(1, 0xD1, GIB, 0, Entry::Heap, 0),
+        chunk_of(2, 0xD2, GIB / 2, 1, Entry::Placed, 0),
+        made(1, 0, CopyPlace::CpuSide, GIB),
+        made(1, 0, CopyPlace::CardCopy, GIB),
+        access(2, 1, |a| (a.cpu_written_bytes, a.sent_bytes) = (4096, 4096)),
+        // Pages shown in a range the card reads.
+        chunk_of(3, 0xD3, GIB, 0, Entry::PhysicalPages, 0),
+        chunk_of(4, 0xD4, 4 * GIB, 0, Entry::VirtualAlloc, 0x2000),
+        Record::Map {
+            chunk: ChunkId(4),
+            frame: 0,
+            kind: MapKind::Map,
+            address: 0,
+            length: GIB,
+            source: ChunkId(3),
+            count: 1,
+        },
+        access(4, 1, |a| a.sent_bytes = 4096),
+        // Memory nothing uses, with a copy on the card.
+        chunk_of(5, 0xD5, GIB, 0, Entry::Committed, 0),
+        made(5, 0, CopyPlace::CardCopy, GIB),
+    ]);
+    let inputs = of(vec![scene("a.vre", "play", r)]);
+    let data = Data::new(&inputs);
+    assert_eq!(data.verdicts.class(ContextKey(0xD1)), Class::NotReadByCard);
+    assert_eq!(data.verdicts.class(ContextKey(0xD3)), Class::NotReadByCard);
+    assert_eq!(data.through, [ContextKey(0xD1), ContextKey(0xD3)].into());
+    let memory = ledger::memory(&data);
+    let row = |key: u64| memory.rows.iter().find(|r| r.area == Some(ContextKey(key))).unwrap();
+    // The heap and the pages: as today. The unused area: its card copy goes.
+    assert_eq!((row(0xD1).pc_target, row(0xD1).card_target), (2 * GIB, GIB));
+    assert_eq!((row(0xD3).pc_target, row(0xD3).card_target), (GIB, 0));
+    assert_eq!((row(0xD5).pc_target, row(0xD5).card_target), (GIB, 0));
+    let steps = |data: &Data| -> Vec<String> {
+        let memory = ledger::memory(data);
+        let processor = ledger::processor(data);
+        ledger::steps(data, &memory, &processor).0.into_iter().map(|s| s.what).collect()
+    };
+    let listed = steps(&data);
+    assert!(listed.iter().any(|s| s.contains("00000000000000d5") && s.contains("class 5")), "{listed:?}");
+    assert!(listed.iter().all(|s| !s.contains("00000000000000d1")), "{listed:?}");
+    let views = ledger::card_views(&data, &memory);
+    let unused: Vec<_> = views[1].holders.iter().filter(|h| !h.used).map(|h| h.area).collect();
+    assert_eq!(unused, [Some(ContextKey(0xD5))]);
+    // The wrong reading (a container judged alone) frees the heap's card copy.
+    let wrong = Data::read(&inputs, Reading { containers_alone: true, ..Reading::default() });
+    let listed = steps(&wrong);
+    assert!(listed.iter().any(|s| s.contains("00000000000000d1") && s.contains("class 5")), "{listed:?}");
 }
 

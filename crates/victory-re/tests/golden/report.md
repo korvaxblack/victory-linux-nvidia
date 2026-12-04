@@ -15,7 +15,7 @@ The end state: the title fits the card at low VRAM and the processor does only t
 | Resource | Today | Stored-once target | Gap | The ranked steps that close it |
 |---|---|---|---|---|
 | Card memory | 20.50 GiB (m) | 14.50 GiB (d) | 6.00 GiB (d) | 1. place area 0000000000000033 as class 5 (not read by the card); 2. place area 0000000000000011 (streamed textures) as class 1 (card-only) |
-| PC memory | 27.00 GiB (m) | 5.00 GiB (d) | 22.00 GiB (d) | 1. place area 0000000000000011 (streamed textures) as class 1 (card-only); 2. place area 0000000000000022 as class 2 (CPU writes, card reads); 3. place area 0000000000000044 as class 4 (shader writes or card reads, CPU reads at few sites) |
+| PC memory | 23.00 GiB (d) | 1.00 GiB (d) | 22.00 GiB (d) | 1. place area 0000000000000011 (streamed textures) as class 1 (card-only); 2. place area 0000000000000022 as class 2 (CPU writes, card reads); 3. place area 0000000000000044 as class 4 (shader writes or card reads, CPU reads at few sites) |
 | Processor time a frame (every thread group, over the frames each Thread row spans) | 11.000 ms (m) | 10.177 ms (d) | 0.823 ms (d) | 1. place area 0000000000000022 as class 2 (CPU writes, card reads); 2. place area 0000000000000011 (streamed textures) as class 1 (card-only) |
 | Link bytes a frame, each way | 65.92 KiB to the card; back: not recorded (m) | 33.37 KiB to the card; back: not recorded (d) | 32.55 KiB to the card; back: not known (d) | 1. place area 0000000000000011 (streamed textures) as class 1 (card-only) |
 
@@ -38,33 +38,39 @@ Bytes back over the link are not recorded. What a landing records is the span th
 
 ## The memory ledger
 
-Taken at frame 5 of re-memory.vre: the frame at whose end the session with the highest peak holds the most bytes (title chunks that lie in no other chunk, plus host copies). On the console one budget holds what the PC splits into PC memory and card memory: the larger console's profile, about 13.5 GB for a title (13.50 GiB).
+Taken at frame 5 of re-memory.vre: the frame at whose end the session with the highest peak holds the most bytes (the bytes the title's chunks hold themselves, plus host copies). On the console one budget holds what the PC splits into PC memory and card memory: the larger console's profile, about 13.5 GB for a title (13.50 GiB).
 
-Stored-once target, by the area's class: classes 1 to 3 once, on the card; class 5 once, in PC memory; class 4 on the card with a read-back window in PC memory (the largest span handed back to it in one frame); mixed and unknown areas, the key 0 and host-only objects as today. An area that lies inside another chunk keeps its title bytes in that chunk's row.
+Stored-once target, by the area's class: classes 1 to 3 once, on the card; class 5 once, in PC memory; class 4 on the card with a read-back window in PC memory (the largest span handed back to it in one frame); mixed and unknown areas, the key 0, host-only objects and areas the card uses only through other areas as today.
+
+Own bytes: the memory a chunk holds itself, counted once. Physical pages hold their size. A virtual allocation holds its size if the title asked for it committed and maps no pages into it; one that is only reserved, or that pages are mapped into, holds none (its range is address space: the bytes it shows are the pages', in their own row). A heap or a resource holds its size if it lies in no other chunk and no pages are mapped into it; inside another chunk it adds nothing (the bytes are that chunk's row). PC memory today is the own bytes plus the host copies in PC memory. The address span is the lengths of the live instances' ranges, summed: instances overlap and nest, so it is not memory and is in no total.
+
+Own bytes are committed or allocated memory, not memory in use: no record says which of a chunk's pages the title touched (a count of resident pages per chunk, sampled from the process's working set, would). Nor do the records say which pages a range shows at a moment (Map records are merged by frame), so a range that is partly committed memory and partly mapped pages counts as mapped, and the target leaves pages where their own row puts them: where the card uses a range, its card copies stay in the target beside the pages, which makes the target an upper bound.
 
 **Copies of each byte, by area**
 
 *Built from: Chunk, ChunkEnd, HostCopy; the class from the classifier (Access, View, Map, ReadFault, AccessSample); 2 sessions.*
 
-| Area | Entry | Kind | Size class | Class (d) | Title bytes (m) | CPU side (m) | Staging (m) | Snapshots (m) | Read-back buffers (m) | Card copy (m) | BAR window (m) | Host texture (m) | Pool piece (m) | Expanded formats (d) | Targets, own memory (m) | Targets, shared pages (m) | Twins (m) | Upload and scratch (m) | Copies (d) | Stored-once target (d) | Saving, PC memory (d) | Saving, card (d) |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 0000000000000011 (streamed textures) | committed | 3 | 33 | 1 (card-only) | 8.00 GiB | 8.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 10.00 GiB | 0 B | 2.00 GiB | 0 B | 0 B | 0 B | 0 B | 3.25 | card | 16.00 GiB | 2.00 GiB |
-| 0000000000000033 | virtual alloc | 3 | 32 | 5 (not read by the card) | 4.00 GiB | 0 B | 0 B | 0 B | 0 B | 4.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 2.00 | PC memory | 0 B | 4.00 GiB |
-| 0000000000000022 | heap | 3 | 31 | 2 (CPU writes, card reads) | 2.00 GiB | 0 B | 1.00 GiB | 2.00 GiB | 0 B | 2.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 3.50 | card | 5.00 GiB | 0 B |
-| 0000000000000044 | committed | 3 | 30 | 4 (shader writes or card reads, CPU reads at few sites) | 1.00 GiB | 0 B | 0 B | 0 B | 1.00 MiB | 1.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 2.00 | card, and a read-back window in PC memory | 1.00 GiB | 0 B |
-| 0000000000000055 | committed | 3 | 30 | 6 (mixed) | 1.00 GiB | 0 B | 0 B | 0 B | 0 B | 1.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 2.00 | as today (no class) | 0 B | 0 B |
-| host-only objects | - | - | - | 0 (unknown) | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 1.00 GiB | 0 B | 512.00 MiB | 0 B | n/a | as today (no class) | 0 B | 0 B |
-| 0000000000000066 | placed | 3 | 30 | 1 (card-only) | 1.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 1.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 2.00 | card | 0 B | 0 B |
+| Area | Entry | Kind | Size class | Class (d) | Own bytes, committed (d) | Address span of live instances (m) | CPU side (m) | Staging (m) | Snapshots (m) | Read-back buffers (m) | Card copy (m) | BAR window (m) | Host texture (m) | Pool piece (m) | Expanded formats (d) | Targets, own memory (m) | Targets, shared pages (m) | Twins (m) | Upload and scratch (m) | Copies (d) | Stored-once target (d) | Saving, PC memory (d) | Saving, card (d) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0000000000000011 (streamed textures) | committed | 0x3 | 33 | 1 (card-only) | 8.00 GiB | 8.00 GiB | 8.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 10.00 GiB | 0 B | 2.00 GiB | 0 B | 0 B | 0 B | 0 B | 3.25 | card | 16.00 GiB | 2.00 GiB |
+| 0000000000000022 | heap | 0x3 | 31 | 2 (CPU writes, card reads) | 2.00 GiB | 2.00 GiB | 0 B | 1.00 GiB | 2.00 GiB | 0 B | 2.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 3.50 | card | 5.00 GiB | 0 B |
+| 0000000000000033 | virtual alloc | 0x3000 | 32 | 5 (not read by the card) | 0 B | 4.00 GiB | 0 B | 0 B | 0 B | 0 B | 4.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | n/a | nowhere of its own (it holds no bytes itself): its copies go | 0 B | 4.00 GiB |
+| 0000000000000044 | committed | 0x3 | 30 | 4 (shader writes or card reads, CPU reads at few sites) | 1.00 GiB | 1.00 GiB | 0 B | 0 B | 0 B | 1.00 MiB | 1.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 2.00 | card, and a read-back window in PC memory | 1.00 GiB | 0 B |
+| 0000000000000055 | committed | 0x3 | 30 | 6 (mixed) | 1.00 GiB | 1.00 GiB | 0 B | 0 B | 0 B | 0 B | 1.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 2.00 | as today (no class) | 0 B | 0 B |
+| host-only objects | - | - | - | 0 (unknown) | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 1.00 GiB | 0 B | 512.00 MiB | 0 B | n/a | as today (no class) | 0 B | 0 B |
+| 0000000000000066 | placed | 0x3 | 30 | 1 (card-only) | 0 B | 1.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | 1.00 GiB | 0 B | 0 B | 0 B | 0 B | 0 B | 0 B | n/a | card | 0 B | 0 B |
 
 **Totals, against the console's budget line**
 
 *Built from: the table above; the budget line is a public figure (a constant in victory-re, with its sources).*
 
-| Memory | Today (m) | Stored-once target (d) | Saving (d) | Budget line | Today against it (d) | Target against it (d) |
+| Memory | Today | Stored-once target (d) | Saving (d) | Budget line | Today against it (d) | Target against it (d) |
 |---|---|---|---|---|---|---|
-| PC memory | 27.00 GiB | 5.00 GiB | 22.00 GiB | 13.50 GiB | 13.50 GiB over | 8.50 GiB under |
-| Card memory | 20.50 GiB | 14.50 GiB | 6.00 GiB | 13.50 GiB | 7.00 GiB over | 1.00 GiB over |
-| Both (the console's one budget) | 47.50 GiB | 19.50 GiB | 28.00 GiB | 13.50 GiB | 34.00 GiB over | 6.00 GiB over |
+| PC memory: own bytes and copies | 23.00 GiB (d) | 1.00 GiB | 22.00 GiB | 13.50 GiB | 9.50 GiB over | 12.50 GiB under |
+| Card memory | 20.50 GiB (m) | 14.50 GiB | 6.00 GiB | 13.50 GiB | 7.00 GiB over | 1.00 GiB over |
+| Both (the console's one budget) | 43.50 GiB (d) | 15.50 GiB | 28.00 GiB | 13.50 GiB | 30.00 GiB over | 2.00 GiB over |
+
+Of the stored-once target, 1.00 GiB of PC memory and 2.50 GiB of card memory are today's figures carried over: areas with no placement (mixed and unknown areas, the key 0, host-only objects, areas the card uses only through others). They are not stored once yet; a class for them would lower the target.
 
 **Two cards**
 
@@ -210,15 +216,17 @@ Which of ours can go is the last column: by a placement (sends, compares and ali
 
 *Built from: Chunk, ChunkEnd, Map, ResourceDesc; 2 sessions.*
 
-| Area | Who allocates it (entry) | Kind | Size class | Instances (m) | Bytes, all instances (m) | Largest instance (m) | Median lifetime, frames (m) | Never ended (m) | Inside another chunk (m) | Asked write-combined (m) | Remaps after creation (m) | Most common resource (dimension, format) |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 0000000000000011 (streamed textures) | committed | 3 | 33 | 2 | 8.06 GiB | 8.00 GiB | - | 2 | 0 | 0 | 0 | 3, 67 |
-| 0000000000000033 | virtual alloc | 3 | 32 | 1 | 4.00 GiB | 4.00 GiB | - | 1 | 0 | 1 | 3 | - |
-| 0000000000000022 | heap | 3 | 31 | 1 | 2.00 GiB | 2.00 GiB | - | 1 | 0 | 0 | 0 | - |
-| 0000000000000077 | virtual alloc | 3 | 31 | 1 | 2.00 GiB | 2.00 GiB | 4 | 0 | 0 | 0 | 0 | - |
-| 0000000000000044 | committed | 3 | 30 | 1 | 1.00 GiB | 1.00 GiB | - | 1 | 0 | 0 | 0 | - |
-| 0000000000000055 | committed | 3 | 30 | 1 | 1.00 GiB | 1.00 GiB | - | 1 | 0 | 0 | 0 | - |
-| 0000000000000066 | placed | 3 | 30 | 1 | 1.00 GiB | 1.00 GiB | - | 1 | 1 | 0 | 0 | - |
+| Area | Who allocates it (entry) | Kind | Size class | Instances (m) | Address span, all instances (m) | Own bytes, all instances (d) | Largest instance (m) | Median lifetime, frames (m) | Never ended (m) | Inside another chunk (m) | Ranges pages are mapped into (m) | Asked write-combined (m) | Remaps after creation (m) | Most common resource (dimension, format) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0000000000000011 (streamed textures) | committed | 0x3 | 33 | 2 | 8.06 GiB | 8.06 GiB | 8.00 GiB | - | 2 | 0 | 0 | 0 | 0 | 3, 67 |
+| 0000000000000033 | virtual alloc | 0x3000 | 32 | 1 | 4.00 GiB | 0 B | 4.00 GiB | - | 1 | 0 | 1 | 1 | 3 | - |
+| 0000000000000022 | heap | 0x3 | 31 | 1 | 2.00 GiB | 2.00 GiB | 2.00 GiB | - | 1 | 0 | 0 | 0 | 0 | - |
+| 0000000000000077 | virtual alloc | 0x3000 | 31 | 1 | 2.00 GiB | 2.00 GiB | 2.00 GiB | 4 | 0 | 0 | 0 | 0 | 0 | - |
+| 0000000000000044 | committed | 0x3 | 30 | 1 | 1.00 GiB | 1.00 GiB | 1.00 GiB | - | 1 | 0 | 0 | 0 | 0 | - |
+| 0000000000000055 | committed | 0x3 | 30 | 1 | 1.00 GiB | 1.00 GiB | 1.00 GiB | - | 1 | 0 | 0 | 0 | 0 | - |
+| 0000000000000066 | placed | 0x3 | 30 | 1 | 1.00 GiB | 0 B | 1.00 GiB | - | 1 | 1 | 0 | 0 | 0 | - |
+
+The address span is the lengths of every instance's range over every session, summed: instances of one key overlap in time and in address, lie inside other chunks and show pages that are other chunks', so it is not memory. Own bytes are what the instances hold themselves (the memory ledger says how they are counted), also summed over every instance and session: a size of the allocations made, not of what is held at one time. An instance pages are mapped into (or into a chunk inside it) is a range that shows pages: it holds none of its own.
 
 **How deep a chain a key needs**
 

@@ -20,6 +20,16 @@ fn class_cell(class: Class) -> Cell {
     }
 }
 
+/// A chunk's kind: the console's bits as passed (an allocation's type, a resource's dimension), in hex so the
+/// bits read off (0x1000 commits, 0x2000 reserves).
+fn kind_cell(kind: u32) -> Cell {
+    Cell {
+        text: format!("{kind:#x}"),
+        sort: Some(f64::from(kind)),
+        basis: None,
+    }
+}
+
 fn yes_no(yes: bool) -> Cell {
     Cell::text(if yes { "yes" } else { "no" })
 }
@@ -86,10 +96,12 @@ pub fn gap(
             Cell::text("absent"),
         ]
     };
-    let memory_row = |name: &str, (today, target): (u64, u64), steps: Cell| {
+    // (Card memory today is the host copies' sizes as recorded; PC memory today adds the bytes the title's
+    // chunks hold themselves, which is a reading of the Chunk and Map records: derived.)
+    let memory_row = |name: &str, (today, target): (u64, u64), basis: Basis, steps: Cell| {
         let mut row = vec![Cell::text(name)];
         if has_memory {
-            row.push(Cell::bytes(today.into()).on(Basis::Measured));
+            row.push(Cell::bytes(today.into()).on(basis));
             row.push(Cell::bytes(target.into()).on(Basis::Derived));
             row.push(Cell::bytes(i128::from(today) - i128::from(target)).on(Basis::Derived));
         } else {
@@ -99,8 +111,18 @@ pub fn gap(
         row
     };
     if !data.inputs.sessions.is_empty() {
-        table.row(memory_row("Card memory", gap.card, top(&|s| s.card as f64)));
-        table.row(memory_row("PC memory", gap.pc, top(&|s| s.pc as f64)));
+        table.row(memory_row(
+            "Card memory",
+            gap.card,
+            Basis::Measured,
+            top(&|s| s.card as f64),
+        ));
+        table.row(memory_row(
+            "PC memory",
+            gap.pc,
+            Basis::Derived,
+            top(&|s| s.pc as f64),
+        ));
         let mut row = vec![Cell::text(if gap.cpu_from_threads {
             "Processor time a frame (every thread group, over the frames each Thread row spans)"
         } else {
@@ -189,8 +211,8 @@ pub fn memory(data: &Data, memory: &Memory, views: &[CardView; 2]) -> Section {
     let (budget_name, budget) = ledger::console_budget(data);
     section.text(format!(
         "Taken at frame {} of {}: the frame at whose end the session with the highest peak holds the most \
-         bytes (title chunks that lie in no other chunk, plus host copies). On the console one budget holds \
-         what the PC splits into PC memory and card memory: {} ({}).",
+         bytes (the bytes the title's chunks hold themselves, plus host copies). On the console one budget \
+         holds what the PC splits into PC memory and card memory: {} ({}).",
         data.snapshot.frame,
         reference.name,
         budget_name,
@@ -199,8 +221,26 @@ pub fn memory(data: &Data, memory: &Memory, views: &[CardView; 2]) -> Section {
     section.text(
         "Stored-once target, by the area's class: classes 1 to 3 once, on the card; class 5 once, in PC memory; \
          class 4 on the card with a read-back window in PC memory (the largest span handed back to it in one \
-         frame); mixed and unknown areas, the key 0 and host-only objects as today. An area that lies inside \
-         another chunk keeps its title bytes in that chunk's row.",
+         frame); mixed and unknown areas, the key 0, host-only objects and areas the card uses only through \
+         other areas as today.",
+    );
+    section.text(
+        "Own bytes: the memory a chunk holds itself, counted once. Physical pages hold their size. A virtual \
+         allocation holds its size if the title asked for it committed and maps no pages into it; one that is \
+         only reserved, or that pages are mapped into, holds none (its range is address space: the bytes it \
+         shows are the pages', in their own row). A heap or a resource holds its size if it lies in no other \
+         chunk and no pages are mapped into it; inside another chunk it adds nothing (the bytes are that \
+         chunk's row). PC memory today is the own bytes plus the host copies in PC memory. The address span \
+         is the lengths of the live instances' ranges, summed: instances overlap and nest, so it is not \
+         memory and is in no total.",
+    );
+    section.text(
+        "Own bytes are committed or allocated memory, not memory in use: no record says which of a chunk's \
+         pages the title touched (a count of resident pages per chunk, sampled from the process's working \
+         set, would). Nor do the records say which pages a range shows at a moment (Map records are merged \
+         by frame), so a range that is partly committed memory and partly mapped pages counts as mapped, and \
+         the target leaves pages where their own row puts them: where the card uses a range, its card copies \
+         stay in the target beside the pages, which makes the target an upper bound.",
     );
     let mut table = Table::new(
         "Copies of each byte, by area",
@@ -214,7 +254,8 @@ pub fn memory(data: &Data, memory: &Memory, views: &[CardView; 2]) -> Section {
             "Kind",
             "Size class",
             "Class (d)",
-            "Title bytes (m)",
+            "Own bytes, committed (d)",
+            "Address span of live instances (m)",
             "CPU side (m)",
             "Staging (m)",
             "Snapshots (m)",
@@ -241,10 +282,11 @@ pub fn memory(data: &Data, memory: &Memory, views: &[CardView; 2]) -> Section {
         table.row(vec![
             Cell::text(data.name(row.area)),
             Cell::text(evidence.map_or("-", |e| entry_name(e.entry))),
-            evidence.map_or(Cell::text("-"), |e| Cell::count(e.kind.into())),
+            evidence.map_or(Cell::text("-"), |e| kind_cell(e.kind)),
             evidence.map_or(Cell::text("-"), |e| Cell::count(e.size_class().into())),
             class_cell(row.class),
-            Cell::bytes(row.held.title.into()),
+            Cell::bytes(row.held.own.into()),
+            Cell::bytes(row.held.span.into()),
             place(row, CopyPlace::CpuSide),
             place(row, CopyPlace::Staging),
             place(row, CopyPlace::Snapshot),
@@ -279,7 +321,7 @@ pub fn memory(data: &Data, memory: &Memory, views: &[CardView; 2]) -> Section {
         "the table above; the budget line is a public figure (a constant in victory-re, with its sources)",
         &[
             "Memory",
-            "Today (m)",
+            "Today",
             "Stored-once target (d)",
             "Saving (d)",
             "Budget line",
@@ -292,10 +334,25 @@ pub fn memory(data: &Data, memory: &Memory, views: &[CardView; 2]) -> Section {
         memory.pc_today + memory.card_today,
         memory.pc_target + memory.card_target,
     );
-    for (name, today, target) in [
-        ("PC memory", memory.pc_today, memory.pc_target),
-        ("Card memory", memory.card_today, memory.card_target),
-        ("Both (the console's one budget)", both.0, both.1),
+    for (name, today, target, basis) in [
+        (
+            "PC memory: own bytes and copies",
+            memory.pc_today,
+            memory.pc_target,
+            Basis::Derived,
+        ),
+        (
+            "Card memory",
+            memory.card_today,
+            memory.card_target,
+            Basis::Measured,
+        ),
+        (
+            "Both (the console's one budget)",
+            both.0,
+            both.1,
+            Basis::Derived,
+        ),
     ] {
         let against = |held: u64| {
             let over = i128::from(held) - i128::from(budget);
@@ -312,7 +369,7 @@ pub fn memory(data: &Data, memory: &Memory, views: &[CardView; 2]) -> Section {
         };
         totals.row(vec![
             Cell::text(name),
-            Cell::bytes(today.into()),
+            Cell::bytes(today.into()).on(basis),
             Cell::bytes(target.into()),
             Cell::bytes(i128::from(today) - i128::from(target)),
             Cell::bytes(budget.into()),
@@ -321,6 +378,24 @@ pub fn memory(data: &Data, memory: &Memory, views: &[CardView; 2]) -> Section {
         ]);
     }
     section.table(totals);
+    // What of the target is today's figure carried over, for want of a placement.
+    let kept = |held: &dyn Fn(&ledger::MemRow) -> u64| -> u64 {
+        memory
+            .rows
+            .iter()
+            .filter(|r| {
+                r.through || matches!(r.class, Class::Mixed | Class::Unknown) || r.area.is_none()
+            })
+            .map(held)
+            .sum()
+    };
+    section.text(format!(
+        "Of the stored-once target, {} of PC memory and {} of card memory are today's figures carried over: \
+         areas with no placement (mixed and unknown areas, the key 0, host-only objects, areas the card uses \
+         only through others). They are not stored once yet; a class for them would lower the target.",
+        bytes(kept(&|r| r.pc_target).into()),
+        bytes(kept(&|r| r.card_target).into())
+    ));
     let mut cards = Table::new(
         "Two cards",
         "HostCopy (card places); budgets: the framelog's vram_budget_mb where a framelog was given, else the card's nominal size",
@@ -925,6 +1000,8 @@ fn memory_map(data: &Data) -> Section {
     struct Area {
         lifetimes: Vec<u64>,
         live: u64,
+        own: u64,
+        mapped: u64,
         inside: u64,
         combined: u64,
         desc: BTreeMap<(u8, u16), u64>,
@@ -940,6 +1017,8 @@ fn memory_map(data: &Data) -> Section {
                     .push(u64::from(end.saturating_sub(chunk.frame))),
                 None => area.live += 1,
             }
+            area.own += chunk.own;
+            area.mapped += u64::from(chunk.mapped);
             area.inside += u64::from(chunk.parent != 0);
             area.combined += u64::from(chunk.protection & super::data::WRITE_COMBINED != 0);
             area.chains
@@ -972,11 +1051,13 @@ fn memory_map(data: &Data) -> Section {
             "Kind",
             "Size class",
             "Instances (m)",
-            "Bytes, all instances (m)",
+            "Address span, all instances (m)",
+            "Own bytes, all instances (d)",
             "Largest instance (m)",
             "Median lifetime, frames (m)",
             "Never ended (m)",
             "Inside another chunk (m)",
+            "Ranges pages are mapped into (m)",
             "Asked write-combined (m)",
             "Remaps after creation (m)",
             "Most common resource (dimension, format)",
@@ -1001,10 +1082,11 @@ fn memory_map(data: &Data) -> Section {
         table.row(vec![
             Cell::text(data.name(Some(**key))),
             Cell::text(entry_name(e.entry)),
-            Cell::count(e.kind.into()),
+            kind_cell(e.kind),
             Cell::count(e.size_class().into()),
             Cell::count(e.instances.into()),
             Cell::bytes(e.bytes.into()),
+            Cell::bytes(area.own.into()),
             Cell::bytes(e.max_size.into()),
             if area.lifetimes.is_empty() {
                 Cell::text("-")
@@ -1013,6 +1095,7 @@ fn memory_map(data: &Data) -> Section {
             },
             Cell::count(area.live),
             Cell::count(area.inside),
+            Cell::count(area.mapped),
             Cell::count(area.combined),
             Cell::count(e.remaps),
             Cell::text(desc.map_or("-".to_owned(), |((dimension, format), _)| {
@@ -1021,6 +1104,14 @@ fn memory_map(data: &Data) -> Section {
         ]);
     }
     section.table(table);
+    section.text(
+        "The address span is the lengths of every instance's range over every session, summed: instances of \
+         one key overlap in time and in address, lie inside other chunks and show pages that are other \
+         chunks', so it is not memory. Own bytes are what the instances hold themselves (the memory ledger \
+         says how they are counted), also summed over every instance and session: a size of the allocations \
+         made, not of what is held at one time. An instance pages are mapped into (or into a chunk inside \
+         it) is a range that shows pages: it holds none of its own.",
+    );
     // How many distinct full chains share each key's chain cut to depths 1 to 5.
     let full: BTreeSet<(u16, Vec<u32>, ContextKey)> = data
         .verdicts
@@ -1104,7 +1195,16 @@ fn classes(data: &Data) -> Section {
         table.row(vec![
             Cell::text(data.name(Some(*key))),
             class_cell(v.class),
-            Cell::text(v.evidence.reason()),
+            Cell::text(if v.class == Class::NotReadByCard && data.through.contains(key) {
+                format!(
+                    "{}; but the card uses it through other areas (areas inside its chunks, or ranges that \
+                     show its pages), which is where the layer records the access: no placement follows \
+                     from this class",
+                    v.evidence.reason()
+                )
+            } else {
+                v.evidence.reason()
+            }),
             Cell::text(v.evidence.stronger_if()),
             Cell::count(v.evidence.sessions.into()),
             yes_no(v.agree()),

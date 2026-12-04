@@ -1,12 +1,12 @@
 //! What a report is built from (sessions, side files, the optional table, framelog, profile and roles), and the
 //! per-area figures every section shares: the classifier's verdicts and the memory held at the reference frame.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::classify::{Class, Evidence, Rules, Verdict, Verdicts, classify, evidence_in};
 use crate::format::File;
 use crate::table::Table;
-use crate::{ContextKey, CopyEvent, CopyPlace, Phase, Record};
+use crate::{ContextKey, CopyEvent, CopyPlace, Entry, Phase, Record};
 
 /// A frame with fewer draws than this is not in the world (a loading screen, a menu, the title screen): the
 /// threshold `scripts/bench/frames.py` compares runs with (`AB_WORLD_DRAWS`).
@@ -306,12 +306,25 @@ pub const PLACES: [CopyPlace; 12] = [
     CopyPlace::Snapshot,
 ];
 
+/// The commit bit of an allocation's kind, as the title passes it (a virtual allocation without it reserves
+/// address space and holds no memory).
+pub const MEM_COMMIT: u32 = 0x1000;
+
 /// One chunk of one session.
 #[derive(Clone, Copy, Debug)]
 pub struct ChunkInfo {
     pub key: ContextKey,
+    pub entry: Entry,
+    /// The console's kind: for a virtual allocation, the allocation type the title asked for.
+    pub kind: u32,
     pub frame: u32,
+    /// The length of its address range (or, for physical pages, of the pages).
     pub size: u64,
+    /// Whether the title maps pages into it, or into a chunk inside it (a Map record names one of them): its
+    /// range shows pages that are another chunk's.
+    pub mapped: bool,
+    /// The bytes it holds itself, once ([`own_bytes`]): `size` or nothing.
+    pub own: u64,
     pub parent: u32,
     /// The frame it ended in.
     pub end: Option<u32>,
@@ -324,8 +337,61 @@ pub struct ChunkInfo {
 /// The write-combined bit of a page protection, as the title passes it.
 pub const WRITE_COMBINED: u32 = 0x400;
 
+/// The bytes chunk `id` holds itself: memory that is this chunk's and no other's, counted once.
+///
+/// - Physical pages hold their size: they are the memory the title maps into ranges.
+/// - A virtual allocation holds its size if the title asked for it committed ([`MEM_COMMIT`]) and maps no
+///   pages into it. Without the commit bit it is reserved address space. With pages mapped into it (or into a
+///   chunk inside it) its range shows those pages: the bytes are the pages' own chunk's, and counting the
+///   range too would count them twice, or count address space no memory stands behind.
+/// - A heap, a committed or a placed resource that lies in no other chunk, and that no pages are mapped into,
+///   holds its size.
+/// - A mapping that is a chunk of its own (a view) holds nothing: its bytes are its source's.
+///
+/// And only where no chunk around it holds the same bytes already: every chunk it lies in must be a plain
+/// reservation (a virtual allocation without the commit bit that no pages are mapped into). So a commit inside
+/// a reservation counts, the same range committed again does not, and a heap or a resource in committed
+/// memory or in a range of mapped pages does not.
+///
+/// These are bytes the title committed or allocated. Whether it touched them is in no record.
+fn own_bytes(chunks: &HashMap<u32, ChunkInfo>, id: u32) -> u64 {
+    let Some(chunk) = chunks.get(&id) else {
+        return 0;
+    };
+    let reservation = |c: &ChunkInfo| {
+        c.entry == Entry::VirtualAlloc && c.kind & MEM_COMMIT == 0 && !c.mapped
+    };
+    let holds = match chunk.entry {
+        Entry::PhysicalPages => true,
+        Entry::VirtualAlloc => chunk.kind & MEM_COMMIT != 0 && !chunk.mapped,
+        Entry::Heap | Entry::Committed | Entry::Placed => !chunk.mapped,
+        Entry::Map
+        | Entry::ScatterMap
+        | Entry::Alias
+        | Entry::PageMappingCopy
+        | Entry::StorageDestination
+        | Entry::Reader => false,
+    };
+    if !holds {
+        return 0;
+    }
+    let mut parent = chunk.parent;
+    // (A chain of parents is as long as chunks nest; the bound only guards a record set that loops.)
+    for _ in 0..64 {
+        if parent == 0 {
+            return chunk.size;
+        }
+        match chunks.get(&parent) {
+            Some(around) if reservation(around) => parent = around.parent,
+            // In a chunk that holds the bytes, in a range of mapped pages, or in a chunk no record describes.
+            _ => return 0,
+        }
+    }
+    0
+}
+
 /// A session's chunks by id.
-pub fn chunks_of(records: &[Record]) -> HashMap<u32, ChunkInfo> {
+pub fn chunks_of(records: &[Record], reading: Reading) -> HashMap<u32, ChunkInfo> {
     let mut chunks = HashMap::new();
     for record in records {
         match *record {
@@ -333,6 +399,8 @@ pub fn chunks_of(records: &[Record]) -> HashMap<u32, ChunkInfo> {
                 id,
                 frame,
                 key,
+                entry,
+                kind,
                 size,
                 parent,
                 chain,
@@ -342,8 +410,12 @@ pub fn chunks_of(records: &[Record]) -> HashMap<u32, ChunkInfo> {
             } => {
                 chunks.entry(id.0).or_insert(ChunkInfo {
                     key,
+                    entry,
+                    kind,
                     frame,
                     size,
+                    mapped: false,
+                    own: 0,
                     parent: parent.0,
                     end: None,
                     chain,
@@ -359,15 +431,44 @@ pub fn chunks_of(records: &[Record]) -> HashMap<u32, ChunkInfo> {
             _ => {}
         }
     }
+    // Pages mapped (or unmapped: only a range of mapped pages is asked to) into a chunk make it, and every
+    // chunk it lies in, a range that shows pages.
+    for record in records {
+        if let Record::Map { chunk, .. } = *record {
+            let mut id = chunk.0;
+            for _ in 0..64 {
+                match chunks.get_mut(&id) {
+                    Some(c) if !c.mapped => {
+                        c.mapped = true;
+                        id = c.parent;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    let ids: Vec<u32> = chunks.keys().copied().collect();
+    for id in ids {
+        let own = if reading.address_space {
+            chunks.get(&id).map_or(0, |c| if c.parent == 0 { c.size } else { 0 })
+        } else {
+            own_bytes(&chunks, id)
+        };
+        if let Some(chunk) = chunks.get_mut(&id) {
+            chunk.own = own;
+        }
+    }
     chunks
 }
 
 /// What one area holds at the reference frame.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Held {
-    /// The area as the title allocated it: every live instance, and those that lie in no other chunk.
-    pub title: u64,
-    pub title_root: u64,
+    /// The lengths of its live instances' ranges, summed: address space. Instances can overlap, lie in other
+    /// chunks or show pages that are another chunk's, so this is not memory.
+    pub span: u64,
+    /// The bytes its live instances hold themselves ([`own_bytes`]): what the totals count.
+    pub own: u64,
     /// Host copies by place (index: the place's number).
     pub place: [u64; 13],
     /// Bytes by which host copies in a wider host format exceed the same content in the title's layout.
@@ -403,15 +504,14 @@ pub struct Snapshot {
     pub held: BTreeMap<AreaKey, Held>,
 }
 
-/// The frame at whose end a session holds the most bytes (title chunks that lie in no other, and host copies),
-/// and how many.
-fn peak(records: &[Record]) -> (u32, i128) {
+/// The frame at whose end a session holds the most bytes (the bytes its chunks hold themselves, and host
+/// copies), and how many.
+fn peak(records: &[Record], chunks: &HashMap<u32, ChunkInfo>) -> (u32, i128) {
     let mut events: Vec<(u32, i128)> = Vec::new();
-    let chunks = chunks_of(records);
-    for chunk in chunks.values().filter(|c| c.parent == 0) {
-        events.push((chunk.frame, i128::from(chunk.size)));
+    for chunk in chunks.values().filter(|c| c.own > 0) {
+        events.push((chunk.frame, i128::from(chunk.own)));
         if let Some(end) = chunk.end {
-            events.push((end, -i128::from(chunk.size)));
+            events.push((end, -i128::from(chunk.own)));
         }
     }
     for record in records {
@@ -449,16 +549,17 @@ fn peak(records: &[Record]) -> (u32, i128) {
 }
 
 /// What each area holds at the end of `frame` of a session.
-fn held_at(records: &[Record], frame: u32) -> BTreeMap<AreaKey, Held> {
-    let chunks = chunks_of(records);
+fn held_at(
+    records: &[Record],
+    chunks: &HashMap<u32, ChunkInfo>,
+    frame: u32,
+) -> BTreeMap<AreaKey, Held> {
     let mut held: BTreeMap<AreaKey, Held> = BTreeMap::new();
     for chunk in chunks.values() {
         if chunk.frame <= frame && chunk.end.is_none_or(|end| end > frame) {
             let h = held.entry(Some(chunk.key)).or_default();
-            h.title += chunk.size;
-            if chunk.parent == 0 {
-                h.title_root += chunk.size;
-            }
+            h.span += chunk.size;
+            h.own += chunk.own;
         }
     }
     // Made minus dropped, by area and place; what is dropped more than made counts as nothing.
@@ -503,6 +604,12 @@ fn held_at(records: &[Record], frame: u32) -> BTreeMap<AreaKey, Held> {
 pub struct Reading {
     /// Wrong: a per-frame figure is over every Frame record and every frame's records, in the world or not.
     pub every_frame: bool,
+    /// Wrong: a chunk that lies in no other holds its range's length, whatever it is (a reservation, a range
+    /// pages are mapped into): address space counted as memory.
+    pub address_space: bool,
+    /// Wrong: an area nothing touched directly is taken as unused by the card, though the card uses areas
+    /// inside it or ranges that show its pages.
+    pub containers_alone: bool,
 }
 
 /// The inputs with what every section shares worked out once.
@@ -526,6 +633,12 @@ pub struct Data<'a> {
     nothing: Evidence,
     /// Every session's chunks by id.
     pub chunks: Vec<HashMap<u32, ChunkInfo>>,
+    /// Keys the card uses through other areas: an area inside one of their chunks is read or shader-written
+    /// by the card, or (physical pages) the title maps them into a range. No Access record can name such a
+    /// chunk where a chunk inside it covers the bytes touched (the layer attributes an access to the innermost
+    /// chunk at the address), and none ever names physical pages (they have no address). So "nothing read
+    /// it" says nothing of them, and the ledgers recommend no placement for them ([`Data::placement`]).
+    pub through: BTreeSet<ContextKey>,
 }
 
 impl<'a> Data<'a> {
@@ -542,10 +655,47 @@ impl<'a> Data<'a> {
             .collect();
         sets.push(&inputs.side);
         let verdicts = classify(&sets);
+        let chunks: Vec<HashMap<u32, ChunkInfo>> = inputs
+            .sessions
+            .iter()
+            .map(|s| chunks_of(&s.file.records, reading))
+            .collect();
+        let mut through = BTreeSet::new();
+        let used = |key: ContextKey| {
+            verdicts
+                .keys
+                .get(&key)
+                .is_some_and(|v| v.evidence.card_reads() || v.evidence.shader_writes())
+        };
+        for (session, chunks) in inputs.sessions.iter().zip(&chunks) {
+            if reading.containers_alone {
+                break;
+            }
+            for chunk in chunks.values().filter(|c| c.parent != 0 && used(c.key)) {
+                let mut parent = chunk.parent;
+                for _ in 0..64 {
+                    let Some(around) = chunks.get(&parent) else {
+                        break;
+                    };
+                    if around.key != chunk.key {
+                        through.insert(around.key);
+                    }
+                    parent = around.parent;
+                }
+            }
+            for record in &session.file.records {
+                if let Record::Map { source, .. } = *record
+                    && let Some(pages) = chunks.get(&source.0)
+                    && pages.entry == Entry::PhysicalPages
+                {
+                    through.insert(pages.key);
+                }
+            }
+        }
         let mut snapshot = Snapshot::default();
         let mut most = -1;
         for (i, session) in inputs.sessions.iter().enumerate() {
-            let (frame, bytes) = peak(&session.file.records);
+            let (frame, bytes) = peak(&session.file.records, &chunks[i]);
             if bytes > most {
                 most = bytes;
                 snapshot = Snapshot {
@@ -556,7 +706,11 @@ impl<'a> Data<'a> {
             }
         }
         if let Some(session) = inputs.sessions.get(snapshot.session) {
-            snapshot.held = held_at(&session.file.records, snapshot.frame);
+            snapshot.held = held_at(
+                &session.file.records,
+                &chunks[snapshot.session],
+                snapshot.frame,
+            );
         }
         let counted: u64 = inputs
             .sessions
@@ -570,11 +724,6 @@ impl<'a> Data<'a> {
             })
             .sum();
         let spanned: u64 = inputs.sessions.iter().map(|s| span(&s.file.records)).sum();
-        let chunks = inputs
-            .sessions
-            .iter()
-            .map(|s| chunks_of(&s.file.records))
-            .collect();
         // Which frames are in the world, by session; and whether any is.
         let mut world: Vec<Option<Vec<bool>>> = inputs
             .sessions
@@ -634,6 +783,18 @@ impl<'a> Data<'a> {
             amounts,
             nothing: Evidence::default(),
             chunks,
+            through,
+        }
+    }
+
+    /// The class the ledgers place a key by: its class, but unknown (no placement, everything as today) for
+    /// the key 0 and for a key of class 5 that the card uses through other areas ([`Data::through`]).
+    pub fn placement(&self, key: ContextKey) -> Class {
+        let class = self.verdicts.class(key);
+        if key.0 == 0 || (class == Class::NotReadByCard && self.through.contains(&key)) {
+            Class::Unknown
+        } else {
+            class
         }
     }
 

@@ -69,19 +69,29 @@ pub struct MemRow {
     pub card_today: u64,
     pub pc_target: u64,
     pub card_target: u64,
+    /// The card uses it through other areas ([`Data::through`]), and its class is 5 only because nothing
+    /// touched it directly: no placement, everything as today.
+    pub through: bool,
 }
 
 impl MemRow {
-    /// Every byte held for the area over the area as the title allocated it.
+    /// Every byte held for the area over the bytes it holds itself (none where it holds none: its bytes are
+    /// another row's).
     pub fn copies(&self) -> Option<f64> {
-        let all = self.held.title + self.held.pc_copies() + self.held.card();
-        (self.held.title > 0).then(|| all as f64 / self.held.title as f64)
+        let all = self.held.own + self.held.pc_copies() + self.held.card();
+        (self.held.own > 0).then(|| all as f64 / self.held.own as f64)
     }
     /// Where the one copy should be.
     pub fn target_place(&self) -> &'static str {
+        if self.through {
+            return "as today (the card uses it through the areas inside it or the ranges that show it)";
+        }
         match self.class {
             Class::CardOnly | Class::CpuWritesCardReads | Class::CpuWritesCardReadsRemapped => {
                 "card"
+            }
+            Class::NotReadByCard if self.held.own == 0 => {
+                "nowhere of its own (it holds no bytes itself): its copies go"
             }
             Class::NotReadByCard => "PC memory",
             Class::ShaderWritesCpuReads => "card, and a read-back window in PC memory",
@@ -104,8 +114,17 @@ pub struct Memory {
 ///
 /// **Stored-once targets.** An area of classes 1 to 3 is held once, on the card; of class 5 once, in PC memory;
 /// of class 4 on the card with a read-back window in PC memory (the largest span handed back to it in one frame).
-/// A mixed or unknown area, the key 0 and host-only objects stay as today. An area that lies inside another
-/// chunk keeps its title bytes in that chunk's row: its own row counts only its copies.
+/// A mixed or unknown area, the key 0, host-only objects and an area the card uses only through others
+/// ([`Data::through`]) stay as today.
+///
+/// **What is counted.** PC memory today is the bytes the title's chunks hold themselves
+/// (`data::own_bytes`: physical pages, committed private memory, heaps and resources that lie in no other
+/// chunk) plus the host copies in PC memory. An area whose instances hold no bytes of their own (they lie in
+/// another chunk, or their range shows pages mapped into it) adds only its copies: its bytes are in the row
+/// of the chunk that holds them, and that row's class places them. So the target of a class 1 to 3 area that
+/// holds none keeps its card copies (at most its range) and drops its PC copies; the pages it shows stay
+/// where their own row puts them. The records do not say which pages a range shows at a moment, so the
+/// target cannot move them to the card with the range: it is an upper bound of the stored-once state.
 pub fn memory(data: &Data) -> Memory {
     // The largest span handed back to an area in one frame: from its copies in the card's memory (Access
     // `fetched_bytes`) and from those in PC memory (`landed_bytes`); a copy is in one or the other.
@@ -129,11 +148,13 @@ pub fn memory(data: &Data) -> Memory {
             Some(key) if key.0 != 0 => data.verdicts.class(key),
             _ => Class::Unknown,
         };
-        let (pc_today, card_today) = (held.title_root + held.pc_copies(), held.card());
-        let root = held.title_root;
-        let inside = held.title - held.title_root;
+        let placement = area.map_or(Class::Unknown, |key| data.placement(key));
+        let (pc_today, card_today) = (held.own + held.pc_copies(), held.card());
+        let root = held.own;
+        // The length of the ranges whose bytes are another row's.
+        let inside = held.span - held.own;
         let window = area.and_then(|k| window.get(&k).copied()).unwrap_or(0);
-        let (pc_target, card_target) = match class {
+        let (pc_target, card_target) = match placement {
             Class::CardOnly | Class::CpuWritesCardReads | Class::CpuWritesCardReadsRemapped => {
                 (0, root + card_today.min(inside))
             }
@@ -156,6 +177,7 @@ pub fn memory(data: &Data) -> Memory {
             card_today,
             pc_target,
             card_target,
+            through: placement != class,
         });
     }
     memory
@@ -228,9 +250,10 @@ pub fn card_views(data: &Data, memory: &Memory) -> [CardView; 2] {
             .iter()
             .filter(|r| r.card_today > 0)
             .map(|r| {
-                let used = data
-                    .verdict(r.area)
-                    .is_none_or(|v| v.evidence.card_reads() || v.evidence.shader_writes());
+                let used = r.through
+                    || data
+                        .verdict(r.area)
+                        .is_none_or(|v| v.evidence.card_reads() || v.evidence.shader_writes());
                 Holder {
                     area: r.area,
                     class: r.class,
@@ -316,11 +339,7 @@ impl Processor {
 pub fn processor(data: &Data) -> Processor {
     let mut p = Processor::default();
     for (key, verdict) in &data.verdicts.keys {
-        let class = if key.0 == 0 {
-            Class::Unknown
-        } else {
-            verdict.class
-        };
+        let class = data.placement(*key);
         let spent = &data.amount(*key).nanos;
         let removed = removed_nanos(class, verdict.evidence.cpu_reads(), spent);
         for i in 0..6 {
@@ -455,11 +474,7 @@ pub fn steps(data: &Data, memory: &Memory, processor: &Processor) -> (Vec<Step>,
     for (&key, verdict) in &data.verdicts.keys {
         // The class and what was seen: every record. The amounts: the frames the per-frame figures are over.
         let (e, a) = (&verdict.evidence, data.amount(key));
-        let class = if key.0 == 0 {
-            Class::Unknown
-        } else {
-            verdict.class
-        };
+        let class = data.placement(key);
         link.up += a.sent;
         link.span_back += a.fetched;
         // To the card: what the processor newly wrote and the card read, once. Back: what the title consumed.
