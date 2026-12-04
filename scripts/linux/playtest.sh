@@ -19,6 +19,13 @@
 #             check lines, not timed
 #   cardwindows, native1440: whether the card waits for the bus or is held back by
 #             pixels (an eGPU's narrow link: notes/PLAYTEST-2026-11-30-5090.md)
+#   4knative, 4kdlssq, 4kdlssb, 4kdlssp: the render size and the upscaler at the
+#             3840x2160 output (docs/linux-proton.md, "Render size and upscaler"):
+#             the scene at the output's own size with no DLSS, and DLSS quality,
+#             balanced and performance (2560x1440, 2227x1252 and 1920x1080 scenes)
+#             through play.sh's PLAY_RES and PLAY_DLSS. The DLSS runs need NVIDIA's
+#             files (scripts/linux/get-dlss.sh, once); each report's "picture" and
+#             "DLSS" lines say what the run drew
 #   nobar     windows back in the PC's memory: what play.sh's default of keeping
 #             them in card memory through the resizable BAR buys, and its RAM
 #   base2     the baseline again, last: what two runs with nothing changed differ
@@ -123,7 +130,11 @@ cardwindows|VICTORY_CARD_WINDOWS_MB=4096|no|up to 4 GB of the title memory its d
 nobar|VICTORY_WINDOWS_BAR_MB=0|no|windows back in the PC memory, as before 2026-12-01 (play.sh keeps them in card memory the processor writes through a resizable BAR, where the card offers it): what that default buys on this PC, and the RAM it saves (frames.py windows on the framelog: ram_resident_mb)
 alias1|VICTORY_ALIAS_TARGETS=1|no|short-lived render targets and UAV textures sharing 64 KiB pages, as the layer does by default on a card of 20 GB or less (on a larger one it gives each memory of its own): do the coloured strips and the glitter on the boat come back; the card memory it saves (frames.py windows: vram_used_mb)
 alias0|VICTORY_ALIAS_TARGETS=0|no|short-lived targets each in memory of their own on a card of 20 GB or less, where the layer shares their pages by default: the strips, glitter and face mosaic gone, against a world-entry freeze when the 3 GB more puts the textures over their budget (confirmations/025): the first minutes in the world and the report texture queue lines
-native1440|VICTORY_NATIVE_1440P=1|no|the picture made at 2560x1440, not 3840x2160 (less than half the pixels): whether the card is held back by pixels; fps and card idle
+native1440|VICTORY_NATIVE_1440P=1|no|the output made at 2560x1440, not 3840x2160 (less than half its pixels; the scene is 2560x1440 either way, so only the passes at the output size shrink): whether the card is held back by pixels; fps and card idle
+4knative|PLAY_RES=4k PLAY_DLSS=off VICTORY_SCENE_NATIVE=1|no|the 3840x2160 output from a scene of the same size, through the title own temporal pass, with no DLSS (the default draws the scene at 2560x1440: 2.25 times its pixels here): what the scene pixels alone cost the card; the report picture line, fps, the card time and the picture
+4kdlssq|PLAY_RES=4k PLAY_DLSS=quality|no|DLSS quality at the 3840x2160 output: a 2560x1440 scene, as the default has, upscaled by DLSS in place of the title own temporal pass (NVIDIA files: scripts/linux/get-dlss.sh): what the upscaler alone changes; the report picture and DLSS lines, fps, the card time, and the picture (edges, hair, water, trails behind moving things)
+4kdlssb|PLAY_RES=4k PLAY_DLSS=balanced|no|DLSS balanced at the 3840x2160 output: a 2227x1252 scene, three quarters of the default scene pixels: the report picture and DLSS lines, fps, the card time, and the picture
+4kdlssp|PLAY_RES=4k PLAY_DLSS=performance|no|DLSS performance at the 3840x2160 output: a 1920x1080 scene, 56 percent of the default scene pixels: the report picture and DLSS lines, fps, the card time, and the picture
 unpaired|VICTORY_PAIRED_FOR=|no|the two reflection programs in their own form again, as before session G (the play.sh default pairs them: 6.5 percent more fps there, no glowing eyes, no mosaic on faces, no glitter on glass): the picture at glass, glasses, faces and eyes; the two are translated again
 pairedest|VICTORY_RAYMISS_KEEP=1 VICTORY_AMBIENT_SPECULAR=1 VICTORY_AMBIENT_SPECULAR_BOUND=1|no|the reflection estimate written over the miss program sky light, with the miss program run, on the paired default (notes/REFLECTIONS-INPUTS-PLAN.md A1): reflections back with no sky glare and no white grain, and no green or purple vehicles; runtime switches only
 gputiming|VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1|no|each list of a submission run and timed on its own, every command noted: the card time by command and by pipeline in the report, the heaviest first; slow (the lists do not overlap, and every command is written out), so not timed|-

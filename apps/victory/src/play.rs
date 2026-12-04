@@ -1308,6 +1308,54 @@ mod tests {
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
     }
 
+    /// `scripts/linux/play.sh` turns its `PLAY_RES` and `PLAY_DLSS` into switches as
+    /// `settings` turns `--res` and `--dlss` into them. Both are held to one list,
+    /// `scripts/linux/play-choices.txt`: here `settings`, for every console, picture size and
+    /// DLSS mode, with NVIDIA's files and without; the script by `scripts/bench/test_frames.py`.
+    /// A line is `<console> <res> <dlss> <files|nofiles>:` and the switches beyond [`SETTINGS`]
+    /// (`DIR`: the folder of NVIDIA's files); the menu's own names and the frame interval
+    /// (`--fps`, which the script sets by itself) are not picture choices and are left out.
+    #[test]
+    fn the_linux_launchers_choices_are_this_launchers() {
+        let list = include_str!("../../../scripts/linux/play-choices.txt");
+        let lines: Vec<(&str, &str)> =
+            list.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).map(|l| l.split_once(':').expect("a colon")).collect();
+        let mut seen = 0;
+        for console in ["series-x", "series-s"] {
+            for res in RESOLUTIONS {
+                for dlss in DLSS_MODES {
+                    for files in ["files", "nofiles"] {
+                        let named = format!("{console} {res} {dlss} {files}");
+                        let listed: Vec<&(&str, &str)> = lines.iter().filter(|(n, _)| *n == named).collect();
+                        assert_eq!(listed.len(), 1, "{named}: once in the list");
+                        let mut wanted: Vec<&str> = listed[0].1.split_whitespace().collect();
+                        wanted.sort_unstable();
+                        let o = Play { series_s: console == "series-s", res: res.to_owned(), dlss: dlss.to_owned(), ..options() };
+                        let (s, series_s) = settings(&o, &[], (files == "files").then_some(Path::new("DIR")));
+                        assert_eq!(series_s, o.series_s);
+                        let mut got: Vec<String> = s
+                            .iter()
+                            .filter(|(k, _)| {
+                                !SETTINGS.iter().any(|(name, _)| name == k)
+                                    && !k.starts_with("VICTORY_MENU_")
+                                    && k.as_str() != "VICTORY_FRAME_INTERVAL_US"
+                            })
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect();
+                        got.sort_unstable();
+                        assert_eq!(got, wanted, "{named}");
+                        // (The table's own switches stay as they are under every choice.)
+                        for (k, v) in SETTINGS {
+                            assert_eq!(s.get(*k).map(String::as_str), Some(*v), "{named}: {k}");
+                        }
+                        seen += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(seen, lines.len(), "every line of the list is a combination");
+    }
+
     #[test]
     fn without_nvidias_files_there_is_no_dlss() {
         let (s, _) = settings(&options(), &[], None);
