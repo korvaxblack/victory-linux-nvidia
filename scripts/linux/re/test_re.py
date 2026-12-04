@@ -3,6 +3,7 @@
 import contextlib
 import io
 import os
+import re
 import shutil
 import stat
 import struct
@@ -169,6 +170,42 @@ class Session(unittest.TestCase):
         done = run(["bash", SESSION, "--spot", "a", "--scene", "b", "--frame", "--dir", self.dir], env, 1)
         self.assertIn("VICTORY_RE_MEM", done.stderr)
         self.assertFalse(os.path.exists(seen))
+
+    def test_play_shs_own_variables_reach_it_as_the_caller_set_them(self):
+        # FRAMES=1 is what makes play.sh write the frame log and the threads file the report reads. session.sh
+        # once kept --frames in a variable of that name and emptied it, so no session had either (session J).
+        seen = os.path.join(self.d, "env.txt")
+        play = write(self.d, "play.sh", "#!/usr/bin/env bash\n"
+                     "for v in FRAMES PRELOAD PROTON GAME_EXE VICTORY_RE_FRAMES; do echo \"$v=${!v-unset}\"; done"
+                     f" > {seen}\n")
+        os.chmod(play, 0o755)
+        env = dict(self.env, PLAY_SH=play, RE_STAMP="t", FRAMES="1", PRELOAD="0", PROTON="/p", GAME_EXE="/g")
+        run(["bash", SESSION, "--spot", "a", "--scene", "b", "--mem", "--frames", "every:60", "--dir", self.dir],
+            env, 0)
+        with open(seen) as f:
+            self.assertEqual(f.read().splitlines(), ["FRAMES=1", "PRELOAD=0", "PROTON=/p", "GAME_EXE=/g",
+                                                     "VICTORY_RE_FRAMES=every:60"])
+
+    def test_no_name_session_sh_sets_is_one_play_sh_takes_from_its_caller(self):
+        # A variable the caller exported keeps its export when a script assigns it: every name session.sh (or
+        # lib.sh) sets reaches play.sh with session.sh's value. Only names play.sh sets itself before it reads
+        # them may be shared (DRY, SCRIPT_DIR and STAMP; VL_HOME, set alike in both from the same default).
+        def assigned(text):
+            return set(re.findall(r"^\s*([A-Z_][A-Z0-9_]*)=", text, re.M))
+        with open(SESSION) as f:
+            ours = assigned(f.read())
+        with open(os.path.join(HERE, "lib.sh")) as f:
+            lib = f.read()
+        ours |= assigned(lib)
+        with open(os.path.join(REPO, "scripts", "linux", "play.sh")) as f:
+            play = f.read()
+        read = set(re.findall(r"\$\{?([A-Z_][A-Z0-9_]*)", play))
+        shared = ours & read
+        self.assertLessEqual(shared, assigned(play), shared - assigned(play))
+        self.assertEqual(shared, {"DRY", "SCRIPT_DIR", "STAMP", "VL_HOME"})
+        line = 'VL_HOME="${VL_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/victory-linux}"'
+        self.assertIn("\n" + line + "\n", lib)
+        self.assertIn("\n" + line + "\n", play)
 
 
 class PlaySh(unittest.TestCase):
