@@ -24,7 +24,8 @@ re_need_ghidra() {
 # compiled copy) lands there and not in the checkout.
 re_sync_scripts() {
     local f
-    for f in facts.py fpcore.py ghidra_glue.py fingerprint.py functions.py xrefs.py pointer_use.py wait_loop.py; do
+    for f in facts.py fpcore.py ghidra_glue.py fingerprint.py functions.py xrefs.py pointer_use.py wait_loop.py \
+            dccore.py decompile.py; do
         cp -f "$GHIDRA_DIR/$f" "$SCRIPTS_DIR/$f"
     done
 }

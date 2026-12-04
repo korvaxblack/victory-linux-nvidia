@@ -4,7 +4,8 @@ The harness records, while the title runs, what it does with its memory and its 
 records into reports: what should live on the card, what our layer spends today, and what each placement would
 cost in card memory. It places nothing. This page starts with the sessions of a first use, in order, then covers
 the scripts under `scripts/linux/re/` one by one: recording a session, the measurements beside one, reading the
-reports, check mode, the placement switch, the replay proof, function fingerprints, the Ghidra fact passes, the optional agent setup,
+reports, check mode, the placement switch, the replay proof, function fingerprints, the Ghidra fact passes, the
+decompile pass for the functions the harness names, the optional agent setup,
 and what stays on your machine.
 
 **Anything an AI agent reads is sent to its model provider.** A fact file, a report, a log line, a decompiled
@@ -167,7 +168,8 @@ the rule broken and the frame, and that area's class is not yet to be trusted.
 4. **Section 15, the ranked recommendations**: each candidate change with what it moves in each ledger and what
    is still unproved.
 5. **Section 14, contradictions** (with `--table`): what a check-mode session found against the table.
-6. **Section 16, open questions**: the offsets a static pass should look at, each with its question.
+6. **Section 16, open questions**: the offsets a static pass should look at, each with its question. The
+   functions holding them can be decompiled for an agent to read ("Decompiling the functions the harness names").
 
 The three ledgers (memory, processor, GPU) and sections 2 to 13 are the detail behind those. Every figure says
 whether it was measured or derived, and from how many sessions.
@@ -195,7 +197,7 @@ and changes nothing that is there.
 | `sessions/<stamp>-<spot>-<scene>/` | one recorded session: `.vre` record files, `session.toml`, `perf` data, thread side files, fault books, captures |
 | `builds/<build id>/` | one build of the title, named by the first 16 bytes of the executable's BLAKE3 (the build hash in every record file): `facts/` (the static passes' files), `functions.tsv`, `contexts.tsv` |
 | `reports/` | `victory re report` output |
-| `ghidra/` | the Ghidra project (`re`), the copies of the passes it runs, and Ghidra's logs |
+| `ghidra/` | the Ghidra project (`re`), the copies of the passes it runs, Ghidra's logs, and `decompiled/`: the decompile pass's last run |
 | `notes/` | prose in our own words |
 | `roles.tsv` | our role word for a function identity (length, masked hash) |
 | `thread-groups.tsv` | thread-name patterns for `threads.sh` (the title's own thread names stay here) |
@@ -424,6 +426,7 @@ runs it under Proton's Wine in `play.sh`'s prefix, with no network, and hands ab
 | `victory re diff <a.vre> <b.vre>` | areas whose class or accesses differ between two sessions |
 | `victory re attribute <file.vre> -o <out.vre>` | the record file again with every chunk's key as the reports read it ("What a key is"), for tools that read record files themselves: the `perf mem` join |
 | `victory re hazards <file.vre> [--frame n]` | each barrier and queue wait of the recorded frames needed or redundant, by pass; overlap candidates; dead work |
+| `victory re sites <files...> --keys <keys file> -o <offsets file>` | for the keys of a keys file, the title offsets the records hold: their allocations' call chains and the load and store sites seen, as the offsets file of the decompile pass ("Decompiling the functions the harness names") |
 | `victory re fingerprint <executable> -o functions.tsv` | the unmasked function fingerprints (below), as a fact file |
 | `victory replay <capture> --prune-check` | the replay proof on a captured frame (below) |
 
@@ -629,13 +632,17 @@ callees.
 The questions a trace cannot settle (is this area ever read here; what does this loop wait for; is this the
 same function in the new build) go to a handful of headless passes. **They return facts only**: offsets,
 lengths, counts, hashes and yes/no. None prints or writes instruction text, decompiled text, strings or names.
+That is the default. One separate pass, `decompile`, writes code text, by the owner's decision of 2026-12-04; it
+has its own section below ("Decompiling the functions the harness names").
 
 Setup, once: your own Ghidra (11.3 or later runs the passes with PyGhidra; set `GHIDRA_PY=jython` for an older
-one's Jython), `GHIDRA_HOME` pointing at it, and the knowledge base. PyGhidra installs itself on its first start,
-which needs the network once; start `$GHIDRA_HOME/support/pyghidraRun` yourself for that.
+one's Jython), `GHIDRA_HOME` pointing at it, and the knowledge base. On Arch, `sudo pacman -S ghidra` installs it
+to `/opt/ghidra` with the JDK it needs; anywhere else, unpack the official release and have JDK 21 installed.
+PyGhidra installs itself on its first start, which needs the network once; start
+`$GHIDRA_HOME/support/pyghidraRun` yourself for that.
 
 ```sh
-export GHIDRA_HOME=~/ghidra
+export GHIDRA_HOME=/opt/ghidra                                # Arch's package; else where you unpacked it
 scripts/linux/re/ghidra/import.sh /path/to/the/title.exe      # prints the build id; analysis takes long
 scripts/linux/re/ghidra/pass.sh <build id> fingerprint
 scripts/linux/re/ghidra/pass.sh <build id> functions
@@ -669,7 +676,8 @@ How the rule is kept:
   was there. Every pass writes through it; `python3 scripts/linux/re/ghidra/facts.py check FILE...` checks any
   file.
 - **To see code**, open the project in Ghidra yourself (`$GHIDRA_HOME/ghidraRun`, the project in
-  `$VL_RE/ghidra`). No script here shows it; an agent never gets it from these passes.
+  `$VL_RE/ghidra`), or run the `decompile` pass below. No fact pass shows it; an agent never gets it from the
+  fact passes.
 
 **Status.** The passes' pure parts (the fact format, BLAKE3, the `.pdata` walk, masking, the call graph, the
 pointer slice, the wait-loop rules, the build diff) are tested by `scripts/linux/re/test_re.py`. Their Ghidra side
@@ -678,11 +686,78 @@ it in; the tests check its arithmetic against a stand-in of the few classes it u
 around a stand-in launcher. Its first run on your machine is its first test against Ghidra itself. If a pass
 fails, its log in `ghidra/logs/` says where.
 
+### Decompiling the functions the harness names
+
+**The owner's decision, 2026-12-04.** An agent may read the decompiled code of the specific functions the
+harness names: the ones holding the offsets of report section 16 and of the records behind it (the instructions
+seen to load and store in the costliest memory areas, and the callers that allocated those areas). It is for
+understanding only. The text stays on the owner's machine, in the knowledge base, and in the lead agent's chat
+where the owner attaches it; it never goes into the repository, in any form. Nothing else of the title is
+decompiled for an agent, and facts-only remains the default: the fact passes above are unchanged, and code text
+comes only from this one pass, run on purpose. What an agent learns from it goes into the tree only as our own
+words and our own code. As the top of this page says, a file an agent reads goes to its model provider.
+
+The steps, after the import above:
+
+```sh
+# 1. The keys to ask about: a file with one key a line, as the report writes them (16 hex characters; the rest
+#    of a line, and anything after #, is passed over, so a cell pasted from the report reads as its key).
+$EDITOR $VL_RE/keys.txt
+
+# 2. Their offsets, from the sessions' records: the return addresses of the allocations' call chains, and the
+#    instructions seen to load or store in that memory (read-watch faults, perf samples).
+scripts/linux/re/victory.sh re sites $S/re-*.vre --keys $VL_RE/keys.txt -o $VL_RE/offsets.txt
+
+# 3. The functions holding them, decompiled, each once.
+scripts/linux/re/ghidra/pass.sh <build id> decompile $VL_RE/offsets.txt
+scripts/linux/re/ghidra/pass.sh <build id> decompile $VL_RE/offsets.txt --callers 1    # their callers too
+
+# 4. Attach the .c files of $VL_RE/ghidra/decompiled/ (and index.tsv) to the lead agent's chat.
+ls $VL_RE/ghidra/decompiled/
+```
+
+- **`victory re sites <files...> --keys <keys file> -o <offsets file>`** takes the files `report` takes (record
+  files and side files of access samples; give the join's `re-<stamp>.samples.vre` beside the session's file to
+  get the sampled sites). It writes one offset a line, `+0x...`, with the word `ret` after a return address and,
+  after `#`, the key and what was seen there (a chain's place, loads, stores). It refuses a path inside the
+  checkout, sessions of two builds, and says which keys it found nothing for. An offsets file can also be
+  written by hand from section 16's "Image offset" column: the pass reads `+0x...` or `0x...` lines.
+- **`pass.sh <build id> decompile <offsets file> [--callers N] [--timeout SECONDS]`** finds the function holding
+  each offset (for a `ret` line, the function holding the call before it), decompiles each function once with
+  Ghidra's decompiler (at most `--timeout` seconds a function, default 120), and writes
+  `$VL_RE/ghidra/decompiled/<function entry offset>.c` and `index.tsv` (offset, function, size, lines, status:
+  `ok`, `timeout`, `failed`, `no-function`). `--callers N` adds the callers of each function, N calls up (1 to
+  3; at most 8 callers of one function and 256 functions a run; what was left out is counted in the index), for
+  "what does this write produce" questions. Each run empties the folder of the run before it.
+- **A `.c` file** opens with our comment: the function's entry offset, its size, the offsets asked that lie in
+  it with the lines they are on, for a caller whom it calls, and the status. It names no module, file or
+  program. In the text, `/* <== +0x... */` at a line's end marks an offset asked for, placed by the address
+  Ghidra's decompiler gives the line (`near` when no line holds the offset exactly).
+- **Where it writes.** Only into a folder of a knowledge base (`.victory-kb` above it) that is not inside the
+  checkout (`.victory-root` above it): `dccore.py` refuses anything else before it writes, and `pass.sh`
+  refuses an offsets file inside the checkout. The terminal and Ghidra's log get counts, never code text.
+
+**Status.** `dccore.py` (the offsets file, which functions and callers, the files, the refusals) and
+`victory re sites` are tested without Ghidra. `decompile.py`, the lines that ask Ghidra (the function holding an
+address, its callers, the decompiler and its tokens' addresses), was written against Ghidra's API and has only
+run against a stand-in in the tests. Its first run on your machine is its first test against Ghidra itself; in
+particular, check a few `<==` marks against Ghidra's own window before trusting them. If the marks cannot be read
+from Ghidra, the text is written without them.
+
 ## An agent and the static view (optional)
 
-Without anything more, an agent can run `pass.sh` and read the fact files: that is the default, and the only
-way that keeps code text from it. Anything it reads goes to its model provider, as said at the top: facts,
-reports, logs.
+Without anything more, an agent can run the fact passes of `pass.sh` and read the fact files: that is the
+default, and the only way that keeps code text from it. Anything it reads goes to its model provider, as said at
+the top: facts, reports, logs.
+
+**Code text, by the owner's decision of 2026-12-04.** An agent may read decompiled code of the functions the
+harness names (report section 16 and the offsets `victory re sites` lists for its keys), for understanding only.
+The owner runs the `decompile` pass ("Decompiling the functions the harness names" above) and attaches the `.c`
+files to the lead agent's chat. The scope is those named functions and, where asked, their callers: no other
+part of the title. The text is local only: the knowledge base and that chat, never the repository, a commit
+message, a note in the tree or a pull request. An agent that has read it writes findings in its own words and
+its own code. Facts-only remains the default for everything else, and for any agent the owner has not handed the
+files to.
 
 A Ghidra MCP server lets an agent ask the project questions directly. If you set one up:
 
@@ -695,8 +770,9 @@ A Ghidra MCP server lets an agent ask the project questions directly. If you set
   that only speaks TCP binds to `127.0.0.1`, and the agent's client runs in the same namespace.
 - **Facts only.** Allow, in the agent's tool permissions, only the server's tools that return addresses,
   counts and cross-references (functions, callers, callees, references to and from an address). Leave out
-  decompiling, disassembling, strings, data listings, renaming, comments and script running until you decide
-  otherwise. Changes to the project (names, comments) go through our own reviewed scripts, not the server.
+  decompiling, disassembling, strings, data listings, renaming, comments and script running: the decision above
+  covers the files the `decompile` pass writes for named functions, not a server that decompiles whatever it is
+  asked. Changes to the project (names, comments) go through our own reviewed scripts, not the server.
 - **Read-only.** Point it at the project in the knowledge base, never at anything in the checkout; the server's
   own logs and caches go to the knowledge base too.
 
@@ -710,6 +786,7 @@ documentation for how to select stdio, open a project read-only and turn tools o
 | All code and tests of the harness; this page | `.vre` files, `perf` data, fault books, captures, `session.toml` |
 | Later, by the owner's decision: placement tables (hashes and classes only) | `functions.tsv`, `roles.tsv`, `contexts.tsv` (the chains behind keys), `thread-groups.tsv`, `questions.md`, notes |
 | Synthetic fixtures our own code makes | The Ghidra project, its logs, any listing, the executable |
+| | Keys files, offsets files (`victory re sites`), and `ghidra/decompiled/`: the decompiled text of the named functions |
 | | Reports (`report.md`, `report.html`): they hold image offsets and behaviour |
 
 What enforces it:
@@ -719,8 +796,9 @@ What enforces it:
 - CI's "no title names" step covers notes and docs: role words are generic ("constants ring writer").
 - `docs/asset-policy.md`: build identities and per-build offsets under our names are allowed; any part of the
   executable, and anything disassembled or decompiled, is not. The fingerprints store no byte pattern at all.
-- The record writer, `kb-init.sh`, `session.sh`, `threads.sh`, `perf_mem.sh` and the fact writer refuse a path
-  inside a directory that holds `.victory-root`.
+- The record writer, `kb-init.sh`, `session.sh`, `threads.sh`, `perf_mem.sh`, the fact writer and
+  `victory re sites` refuse a path inside a directory that holds `.victory-root`. The decompile pass's writer
+  refuses that too, and any folder that is not inside a knowledge base.
 
 ## Files
 
@@ -737,6 +815,7 @@ What enforces it:
 | `scripts/linux/re/ghidra/import.sh`, `pass.sh`, `common.sh` | Ghidra headless: import, and one fact pass |
 | `scripts/linux/re/ghidra/fingerprint.py`, `functions.py`, `xrefs.py`, `pointer_use.py`, `wait_loop.py` | the passes (Ghidra scripts) |
 | `scripts/linux/re/ghidra/ghidra_glue.py` | what the passes ask of Ghidra |
+| `scripts/linux/re/ghidra/decompile.py`, `dccore.py` | the decompile pass (the one that writes code text, into the knowledge base only): what asks Ghidra, and its pure part |
 | `scripts/linux/re/ghidra/fpcore.py` | the passes' pure parts: BLAKE3, `.pdata`, masking, call graph, pointer slice, wait loops |
 | `scripts/linux/re/ghidra/facts.py` | the fact format, its parser and writer |
 | `scripts/linux/re/ghidra/diff_builds.py` | two builds' identities compared (no Ghidra) |
