@@ -50,9 +50,11 @@ pub fn on() -> bool {
     ON.load(Relaxed)
 }
 
-/// Frames of ours between the title's call and `victory_re::context_key` (as `crate::re_mem`'s: the walk keeps
-/// only the title's frames, so this only spares it some).
-const SKIP: u32 = 2;
+/// Frames skipped before the walk: none. The walk passes over our own frames by address (`chain_of`), and how many
+/// of them sit above the title's call depends on inlining, which differs between this hook and the other
+/// (`crate::re_mem`, `crate::re_place`). A fixed count of 2 swallowed the title's innermost frame in one of the
+/// two and not the other, so the placer's keys never met the table's. Both must stay at 0 to agree.
+const SKIP: u32 = 0;
 
 /// The unit the system hands virtual memory out on, and the least alignment of a heap.
 const K64: u64 = 64 << 10;

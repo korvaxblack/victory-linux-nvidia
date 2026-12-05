@@ -90,9 +90,11 @@ fn chain_maps() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RE_CHAIN_MAPS").is_some_and(|v| v == "1"))
 }
 
-/// Frames of ours between the title's call and `victory_re::context_key` (its walk keeps only the title's frames,
-/// so this only spares it some).
-const SKIP: u32 = 2;
+/// Frames skipped before the walk: none. The walk passes over our own frames by address (`chain_of`), and how many
+/// of them sit above the title's call depends on inlining, which differs between this hook and the other
+/// (`crate::re_mem`, `crate::re_place`). A fixed count of 2 swallowed the title's innermost frame in one of the
+/// two and not the other, so the placer's keys never met the table's. Both must stay at 0 to agree.
+const SKIP: u32 = 0;
 
 /// The watch's page and the kernel's (`crate::watch`).
 const PAGE: u64 = crate::watch::PAGE as u64;
